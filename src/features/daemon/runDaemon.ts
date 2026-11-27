@@ -212,7 +212,8 @@ export async function startDaemon(options: {
     const idle = (): boolean => !stopping && !slack?.listening && input.attachmentCount === 0
       && ipc?.initializingCount === 0 && !dispatcher.hasPendingEvents && !waitCommands.hasWork;
     // 起動元が接続する猶予は旧 daemon と同じ500msにする。
-    const idleAfter = Date.now() + 500;
+    // Windows は起動元のプロセス確認（PowerShell 起動、約1.7秒）が先に走るため、数秒に延ばす。
+    const idleAfter = Date.now() + (process.platform === 'win32' ? 5000 : 500);
     idleCheck = startWatchLoop(500, async () => {
       if (Date.now() < idleAfter || !idle()) return;
       const attachmentGeneration = input.attachmentGeneration;
