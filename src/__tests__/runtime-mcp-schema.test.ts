@@ -289,3 +289,31 @@ describe('RuntimeProviderFileSchema — mcp section (MCP-SCHEMA)', () => {
     expect(result.success).toBe(false);
   });
 });
+
+describe('RuntimeProviderFileSchema — mcp.servers.<name>.guidance', () => {
+  function withServer(server: unknown) {
+    return RuntimeProviderFileSchema.safeParse({ version: 1, mcp: { servers: { kb: server } } });
+  }
+
+  it.each([
+    ['stdio', { command: 'kb-srv' }],
+    ['sse', { type: 'sse', url: 'http://kb.local/sse' }],
+    ['http', { type: 'http', url: 'http://kb.local/mcp' }],
+  ])('accepts inline guidance on a %s server', (_label, base) => {
+    expect(withServer({ ...base, guidance: 'Use kb for lookups.' }).success).toBe(true);
+  });
+
+  it('accepts a file reference guidance', () => {
+    expect(withServer({ command: 'kb-srv', guidance: { file: 'guides/kb.md' } }).success).toBe(true);
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['whitespace only', '  \n '],
+    ['empty file path', { file: '' }],
+    ['unknown key in file reference', { file: 'a.md', extra: 1 }],
+    ['non-string value', 42],
+  ])('rejects guidance given as %s', (_label, guidance) => {
+    expect(withServer({ command: 'kb-srv', guidance }).success).toBe(false);
+  });
+});

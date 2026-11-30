@@ -495,6 +495,24 @@ combine with logical AND, so a global `false` cannot be re-enabled by a project
 setting. See [docs/configuration.md](docs/configuration.md) for the schema, the
 migration table, and companion policy details.
 
+A server defined under `mcp.servers` in `runtime.yaml` can carry a `guidance`
+(inline text or `{ file: path }`) that is added to the Phase 1 instruction of
+workflow steps and to the manager system prompt when that server is in the
+agent's effective set:
+
+```yaml
+mcp:
+  servers:
+    ai-knowledge:
+      command: ai-knowledge-mcp
+      guidance:
+        file: guidance/ai-knowledge.md   # relative to this runtime.yaml
+  defaults:
+    servers: [ai-knowledge]
+```
+
+See [docs/configuration.md](docs/configuration.md) for the rules and errors.
+
 ## Customization
 
 ### Custom workflows
