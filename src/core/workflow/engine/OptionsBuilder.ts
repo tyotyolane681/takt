@@ -36,7 +36,7 @@ import type {
   StreamCallback,
 } from '../../../shared/types/provider.js';
 import { buildMcpServerSetIdentity } from '../../../infra/config/runtime-provider/mcp-schema.js';
-import { resolveMcpAssignment, type AgentExecutionContext } from '../../../infra/config/runtime-provider/mcp-assignment.js';
+import { resolveMcpAssignment, type AgentExecutionContext, type McpServerGuidance } from '../../../infra/config/runtime-provider/mcp-assignment.js';
 import type {
   WorkflowEngineOptions,
   PhaseName,
@@ -659,6 +659,18 @@ export class OptionsBuilder {
       return undefined;
     }
     return resolved.servers;
+  }
+
+  /**
+   * Guidance of the runtime MCP servers effective for a step, ordered by server name.
+   * Uses the same resolution as the servers handed to the provider.
+   */
+  resolveMcpGuidanceForStep(step: WorkflowStep): McpServerGuidance[] {
+    const section = this.engineOptions.mcpAssignment;
+    if (section === undefined) {
+      return [];
+    }
+    return resolveMcpAssignment(section, this.buildMcpAgentExecutionContext(step)).guidance ?? [];
   }
 
   private buildMcpAgentExecutionContext(step: WorkflowStep): AgentExecutionContext {
