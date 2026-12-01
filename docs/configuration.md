@@ -1496,9 +1496,34 @@ Server entries:
 
 | Transport | Required fields | Optional fields |
 |---|---|---|
-| `stdio` | `command` | `args`, `env` |
-| `sse` | `url` | `headers` |
-| `http` | `url` | `headers` |
+| `stdio` | `command` | `args`, `env`, `guidance` |
+| `sse` | `url` | `headers`, `guidance` |
+| `http` | `url` | `headers`, `guidance` |
+
+### MCP server guidance
+
+A server entry may carry `guidance`: usage instructions for the agent. It is not part of the MCP configuration passed to the provider and does not affect the server identity (session resume). Write it inline, or reference a file with `{ file: ... }`.
+
+```yaml
+mcp:
+  servers:
+    ai-knowledge:
+      command: ai-knowledge-mcp
+      guidance: |
+        Search the knowledge base before answering questions about this project.
+    team-notes:
+      type: http
+      url: https://notes.example.com/mcp
+      guidance:
+        file: guidance/team-notes.md   # relative to the directory of this runtime.yaml; `~/` is expanded
+  defaults:
+    servers: [ai-knowledge, team-notes]
+```
+
+- Only servers in the effective set (`defaults` + matched `targets` − `exclude`) contribute guidance. Each guidance appears once, ordered by server name.
+- Guidance is added to the Phase 1 instruction of workflow steps (not the report or status-judgment phases) and to the manager system prompt. `selector` and `assistant` do not receive it.
+- An empty or whitespace-only `guidance`, a missing file, or an empty file fails when `runtime.yaml` is loaded, naming the server and the path.
+- A file reference is read at load time, relative to the `runtime.yaml` that declares it (global and project files each use their own directory). Editing the file takes effect the next time `runtime.yaml` is loaded.
 
 ### Effective server resolution
 

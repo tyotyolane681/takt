@@ -1652,6 +1652,7 @@ export class StepExecutor {
         ? state.previousResponseSourcePath
         : undefined,
       fallbackContext,
+      mcpGuidance: this.deps.optionsBuilder.resolveMcpGuidanceForStep(step),
       workflowState: state,
       ...(step.engineSynthesized === true ? {} : { workflowRules: this.deps.getWorkflowRules() }),
       companion: buildCompanionInstructionContext({

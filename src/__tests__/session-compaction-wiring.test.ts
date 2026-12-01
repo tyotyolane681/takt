@@ -192,6 +192,7 @@ function makeNormalDeps(
         provider: 'opencode',
         model: 'opencode/big-pickle',
       }),
+      resolveMcpGuidanceForStep: vi.fn().mockReturnValue([]),
     } as unknown as StepExecutorDeps['optionsBuilder'],
     getCwd: () => cwd,
     getProjectCwd: () => cwd,

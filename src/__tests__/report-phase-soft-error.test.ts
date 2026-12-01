@@ -82,6 +82,7 @@ function makeStepExecutor(workflowSteps: Array<{
       buildProgressNotesRequest: vi.fn(),
       buildAgentOptions: vi.fn().mockReturnValue({}),
       buildPhaseRunnerContext: vi.fn().mockReturnValue({}),
+      resolveMcpGuidanceForStep: vi.fn().mockReturnValue([]),
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'claude', model: 'claude-sonnet' }),
     } as unknown as StepExecutorDeps['optionsBuilder'],
     getCwd: () => '/tmp/project',

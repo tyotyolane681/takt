@@ -82,6 +82,8 @@ export interface InstructionContext {
   knowledgeContents?: readonly ResolvedFacetContent[];
   /** Source path for knowledge snapshot */
   knowledgeSourcePath?: string;
+  /** Guidance of the effective MCP servers for this step, ordered by server name (Phase 1 only). */
+  mcpGuidance?: readonly { name: string; text: string }[];
   /** Workflow state for context/structured/effect interpolation */
   workflowState?: WorkflowState;
   /** Resolved workflow-wide rules for Phase 1 only. */

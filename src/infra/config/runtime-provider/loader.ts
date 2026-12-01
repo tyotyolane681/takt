@@ -62,8 +62,35 @@ function parseRuntimeProviderFile(filePath: string, source: string): RuntimeProv
   }
   if (result.data.mcp !== undefined) {
     validateMcpSectionReferences(result.data.mcp);
+    resolveMcpGuidanceFiles(result.data.mcp, filePath);
   }
   return result.data;
+}
+
+/**
+ * Replace each `guidance: { file }` with the file's text. The base directory is the runtime.yaml that
+ * declared it, which is only known here, before the global and project layers are merged.
+ */
+function resolveMcpGuidanceFiles(mcp: McpSection, runtimeFilePath: string): void {
+  for (const [serverName, server] of Object.entries(mcp.servers ?? {})) {
+    if (typeof server.guidance !== 'object') {
+      continue;
+    }
+    const guidancePath = resolve(dirname(runtimeFilePath), expandHomePath(server.guidance.file));
+    let text: string;
+    try {
+      text = readFileSync(guidancePath, 'utf-8');
+    } catch (error) {
+      throw new Error(
+        `Invalid ${runtimeFilePath}: mcp.servers.${serverName}.guidance file "${guidancePath}" cannot be read: ${errorMessage(error)}`,
+        { cause: error },
+      );
+    }
+    if (text.trim().length === 0) {
+      throw new Error(`Invalid ${runtimeFilePath}: mcp.servers.${serverName}.guidance file "${guidancePath}" is empty`);
+    }
+    server.guidance = text.trim();
+  }
 }
 
 function errorMessage(error: unknown): string {

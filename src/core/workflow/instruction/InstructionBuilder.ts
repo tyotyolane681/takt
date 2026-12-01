@@ -272,6 +272,13 @@ export class InstructionBuilder {
       ? prepareReferenceContent(knowledgeJoined, this.context.knowledgeSourcePath, language)
       : '';
 
+    // MCP server guidance (text from runtime.yaml, inserted verbatim like other reference material)
+    const mcpGuidance = this.context.mcpGuidance ?? [];
+    const hasMcpGuidance = mcpGuidance.length > 0;
+    const mcpGuidanceContent = hasMcpGuidance
+      ? mcpGuidance.map(({ name, text }) => `### ${name}\n\n${text}`).join('\n\n')
+      : '';
+
     // Quality gates injection (AI directives for step completion)
     const aiQualityGates = this.step.qualityGates?.filter((gate): gate is string => typeof gate === 'string') ?? [];
     const hasQualityGates = aiQualityGates.length > 0;
@@ -308,6 +315,8 @@ export class InstructionBuilder {
       policyContent,
       hasKnowledge,
       knowledgeContent,
+      hasMcpGuidance,
+      mcpGuidanceContent,
       hasQualityGates,
       qualityGatesContent,
       beforeReportGates: renderBeforeReportGates(this.step, this.context.cwd),

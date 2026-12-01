@@ -714,6 +714,22 @@ describe('manager conversation configuration and provider boundary', () => {
     });
   });
 
+  it('passes the guidance of the effective manager MCP servers into the system prompt once each', () => {
+    writeFileSync(join(cwd, '.takt', 'runtime.yaml'), [
+      'version: 1', 'mcp:', '  servers:',
+      '    common:', '      command: /common', '      guidance: COMMON-GUIDE',
+      '    browser:', '      command: /browser', '      guidance: BROWSER-GUIDE',
+      '    removed:', '      command: /removed', '      guidance: REMOVED-GUIDE',
+      '  defaults:', '    servers: [common, removed]',
+      '  targets:', '    personas:', '      manager:', '        servers: [browser]', '        exclude: [removed]',
+    ].join('\n'));
+    const prompt = createManagerConversationPlan(cwd, {}).strategy.systemPrompt;
+    const countOf = (needle: string): number => prompt.split(needle).length - 1;
+    expect(countOf('COMMON-GUIDE')).toBe(1);
+    expect(countOf('BROWSER-GUIDE')).toBe(1);
+    expect(prompt).not.toContain('REMOVED-GUIDE');
+  });
+
   it('rejects unknown manager MCP references before provider setup', () => {
     writeFileSync(join(cwd, '.takt', 'runtime.yaml'), 'version: 1\nmcp:\n  targets:\n    personas:\n      manager:\n        servers: [unknown]\n');
     const setup = vi.spyOn(providers.getProvider('mock'), 'setup');

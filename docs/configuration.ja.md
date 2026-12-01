@@ -1475,9 +1475,34 @@ server エントリのフィールドは次のとおりです。
 
 | transport | 必須フィールド | 任意フィールド |
 |---|---|---|
-| `stdio` | `command` | `args`, `env` |
-| `sse` | `url` | `headers` |
-| `http` | `url` | `headers` |
+| `stdio` | `command` | `args`, `env`, `guidance` |
+| `sse` | `url` | `headers`, `guidance` |
+| `http` | `url` | `headers`, `guidance` |
+
+### MCP server の guidance
+
+server エントリには、agent 向けの使い方を書く `guidance` を指定できます。provider へ渡す MCP 設定や server identity（セッション再開の判定）には影響しません。文字列を直接書くか、`{ file: ... }` でファイルを参照します。
+
+```yaml
+mcp:
+  servers:
+    ai-knowledge:
+      command: ai-knowledge-mcp
+      guidance: |
+        このプロジェクトについて答える前に、ナレッジベースを検索してください。
+    team-notes:
+      type: http
+      url: https://notes.example.com/mcp
+      guidance:
+        file: guidance/team-notes.md   # この runtime.yaml のあるディレクトリが基準。`~/` は展開されます
+  defaults:
+    servers: [ai-knowledge, team-notes]
+```
+
+- 実効 server 集合（`defaults` + 一致した `targets` − `exclude`）に含まれる server の guidance だけが対象です。各 guidance は server 名順に 1 回ずつ追加されます。
+- guidance は workflow step の Phase 1 指示と manager の system prompt に追加されます（レポート出力・ステータス判定のフェーズには入りません）。`selector` と `assistant` には追加されません。
+- 空文字・空白のみの `guidance`、存在しないファイル、空のファイルは、`runtime.yaml` のロード時に server 名とパスを示してエラーになります。
+- ファイル参照はロード時に、その参照を書いた `runtime.yaml` のあるディレクトリを基準に読み込みます（global と project はそれぞれ自分のディレクトリが基準）。ファイルを編集した場合、次に `runtime.yaml` をロードしたときに反映されます。
 
 ### 実効 server 解決
 

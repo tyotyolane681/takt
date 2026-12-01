@@ -501,6 +501,7 @@ describe('StepExecutor dynamic facet integration', () => {
           buildAgentOptions: vi.fn().mockReturnValue({}),
           buildPhaseRunnerContext: vi.fn().mockReturnValue({ childProcessEnv: undefined }),
           resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
+          resolveMcpGuidanceForStep: vi.fn().mockReturnValue([]),
         } as unknown as StepExecutorDeps['optionsBuilder'],
         getCwd: () => cwd,
         getProjectCwd: () => cwd,
@@ -550,5 +551,59 @@ describe('StepExecutor dynamic facet integration', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+});
+
+describe('StepExecutor MCP guidance wiring', () => {
+  const guidance = [
+    { name: 'alpha', text: 'ALPHA-GUIDE' },
+    { name: 'beta', text: 'BETA-GUIDE' },
+  ];
+
+  function buildWith(resolved: ReadonlyArray<{ name: string; text: string }>): { text: string; resolve: ReturnType<typeof vi.fn> } {
+    const cwd = mkdtempSync(join(tmpdir(), 'takt-mcp-guidance-'));
+    try {
+      const runPaths = buildRunPaths(cwd, 'test-run');
+      mkdirSync(join(cwd, runPaths.contextPreviousResponsesRel), { recursive: true });
+      const step = makeStep({ name: 'implement', personaDisplayName: 'coder', instruction: 'Implement it' });
+      const resolve = vi.fn().mockReturnValue(resolved);
+      const executor = new StepExecutor({
+        optionsBuilder: { resolveMcpGuidanceForStep: resolve } as unknown as StepExecutorDeps['optionsBuilder'],
+        getCwd: () => cwd,
+        getProjectCwd: () => cwd,
+        getReportDir: () => '.takt/reports',
+        getRunPaths: () => runPaths,
+        getLanguage: () => 'en',
+        getInteractive: () => false,
+        getWorkflowSteps: () => [{ name: 'implement' }],
+        getWorkflowName: () => 'test-workflow',
+        getWorkflowRules: () => undefined,
+        getInheritedReportInputs: () => undefined,
+        resolveDeclaredReportInputs: () => undefined,
+        getRetryNote: () => undefined,
+        getReviewScope: () => ({ kind: 'not_a_git_repository' } as const),
+      } as unknown as StepExecutorDeps);
+      const { text } = executor.prepareInstruction(step, 1, makeState(), 'task', 5);
+      expect(resolve).toHaveBeenCalledWith(step);
+      return { text, resolve };
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+
+  const countOf = (text: string, needle: string): number => text.split(needle).length - 1;
+
+  it('passes the guidance of the effective servers into the Phase 1 instruction once each, in order', () => {
+    const { text } = buildWith(guidance);
+    expect(countOf(text, 'ALPHA-GUIDE')).toBe(1);
+    expect(countOf(text, 'BETA-GUIDE')).toBe(1);
+    expect(text.indexOf('ALPHA-GUIDE')).toBeLessThan(text.indexOf('BETA-GUIDE'));
+  });
+
+  it('adds neither guidance nor server names when no guidance is resolved', () => {
+    const { text } = buildWith([]);
+    expect(text).not.toContain('GUIDE');
+    expect(text).not.toContain('alpha');
+    expect(text).not.toContain('beta');
   });
 });

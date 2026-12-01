@@ -15,11 +15,16 @@ interface ManagerSystemPromptInput {
   mainMerge: string;
   concurrency: number;
   runtimeAssignments: readonly { repositoryDirectory: string; assignments: readonly ManagerRuntimeAssignment[] }[];
+  mcpGuidance?: readonly { name: string; text: string }[];
 }
 
 export function buildManagerSystemPrompt(input: ManagerSystemPromptInput): string {
   const { lang, facets, specificationConfiguration } = input;
   const settings = Array.isArray(specificationConfiguration) ? specificationConfiguration : [specificationConfiguration];
+  const mcpGuidance = input.mcpGuidance ?? [];
+  const guidanceSection = mcpGuidance.length === 0 ? [] : [
+    [loadTemplate('manager_mcp_guidance', lang).trim(), ...mcpGuidance.map(({ name, text }) => `### ${name}\n\n${text}`)].join('\n\n'),
+  ];
   return [
     loadTemplate('manager_system_context', lang).trim(),
     facets.persona.trim(), facets.policy.trim(), facets.knowledge.trim(),
@@ -35,6 +40,7 @@ export function buildManagerSystemPrompt(input: ManagerSystemPromptInput): strin
       concurrency: String(input.concurrency),
       runtimeAssignments: JSON.stringify(input.runtimeAssignments),
     }).trim(),
+    ...guidanceSection,
   ].join('\n\n');
 }
 

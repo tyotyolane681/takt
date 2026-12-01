@@ -6,7 +6,7 @@
         hasFallbackNotice, fallbackNotice,
         hasReport, reportInfo, hasTaskSection, userRequest, hasPreviousResponse,
         previousResponse, hasUserInputs, userInputs, hasRetryNote, retryNote, hasPrContext, prContext, hasPolicy,
-        policyContent, hasKnowledge, knowledgeContent, hasQualityGates, qualityGatesContent,
+        policyContent, hasKnowledge, knowledgeContent, hasMcpGuidance, mcpGuidanceContent, hasQualityGates, qualityGatesContent,
         beforeReportGates, beforeReportGateFailed, failedGateGuidance,
         hasWorkflowRulesAfterExecution, workflowRulesNoticeAfterExecution, workflowRulesAfterExecution,
         hasWorkflowRulesBeforeInstruction, workflowRulesNoticeBeforeInstruction, workflowRulesBeforeInstruction,
@@ -47,6 +47,13 @@
 以下は判断に利用できるドメイン固有の情報です。内容が省略されている場合は、示された元ファイルを判断前に確認してください。
 
 {{knowledgeContent}}
+{{/if}}
+{{#if hasMcpGuidance}}
+
+## MCP サーバーの利用ガイダンス
+この実行で利用できる MCP サーバーの使い方です。各サーバーを使うときは従ってください。
+
+{{mcpGuidanceContent}}
 {{/if}}
 
 {{#if hasReport}}

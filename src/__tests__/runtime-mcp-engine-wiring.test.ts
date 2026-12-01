@@ -287,3 +287,62 @@ describe('OptionsBuilder.resolveMcpServersForStep: runtime MCP mode + step.mcpSe
     expect(() => builder.resolveMcpServersForStep(step, 'claude-sdk')).not.toThrow();
   });
 });
+
+describe('OptionsBuilder MCP guidance for a step', () => {
+  function guidedSection(): McpAssignmentSection {
+    return {
+      servers: {
+        'common-tools': { type: 'stdio', command: 'srv', guidance: 'COMMON-GUIDE' },
+        github: { type: 'http', url: 'https://example.com/mcp', guidance: 'GITHUB-GUIDE' },
+        unassigned: { type: 'stdio', command: 'other', guidance: 'UNASSIGNED-GUIDE' },
+      },
+      defaults: { servers: ['common-tools'] },
+      targets: { steps: { 'leaf/execute': { servers: ['github'] } } },
+    } as unknown as McpAssignmentSection;
+  }
+
+  function buildGuidanceBuilder(options: Partial<WorkflowEngineOptions>): OptionsBuilder {
+    return new OptionsBuilder(
+      options as WorkflowEngineOptions,
+      () => '/tmp/project',
+      () => '/tmp/project',
+      () => undefined,
+      () => '/tmp/report',
+      () => undefined,
+      () => 'leaf',
+      () => undefined,
+      () => 'task',
+      () => ({ kind: 'not_a_git_repository' }) as const,
+    );
+  }
+
+  it('returns guidance of the servers effective for the step, ordered by name', () => {
+    const builder = buildGuidanceBuilder({ mcpAssignment: guidedSection() });
+    const step = { name: 'execute', persona: 'coder' } as unknown as WorkflowStep;
+    expect(builder.resolveMcpGuidanceForStep(step)).toEqual([
+      { name: 'common-tools', text: 'COMMON-GUIDE' },
+      { name: 'github', text: 'GITHUB-GUIDE' },
+    ]);
+  });
+
+  it('uses the same step-qualified target as the provider server set (non-matching step gets defaults only)', () => {
+    const builder = buildGuidanceBuilder({ mcpAssignment: guidedSection() });
+    const step = { name: 'other', persona: 'coder' } as unknown as WorkflowStep;
+    expect(builder.resolveMcpGuidanceForStep(step)).toEqual([{ name: 'common-tools', text: 'COMMON-GUIDE' }]);
+  });
+
+  it('returns no guidance when mcpAssignment is not configured', () => {
+    const builder = buildGuidanceBuilder({});
+    const step = { name: 'execute', persona: 'coder' } as unknown as WorkflowStep;
+    expect(builder.resolveMcpGuidanceForStep(step)).toEqual([]);
+  });
+
+  it('does not put guidance into the servers handed to the provider', () => {
+    const builder = buildGuidanceBuilder({ mcpAssignment: guidedSection() });
+    const step = { name: 'execute', persona: 'coder' } as unknown as WorkflowStep;
+    const servers = builder.resolveMcpServersForStep(step, 'claude-sdk') ?? {};
+    for (const server of Object.values(servers)) {
+      expect(Object.keys(server)).not.toContain('guidance');
+    }
+  });
+});

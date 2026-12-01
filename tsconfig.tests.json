@@ -737,6 +737,7 @@
     "src/__tests__/runtime-internal-agent-assistant.test.ts",
     "src/__tests__/runtime-mcp-engine-wiring.test.ts",
     "src/__tests__/runtime-mcp-env-interpolation.test.ts",
+    "src/__tests__/runtime-mcp-guidance.test.ts",
     "src/__tests__/runtime-mcp-legacy-mix.test.ts",
     "src/__tests__/runtime-mcp-merge.test.ts",
     "src/__tests__/runtime-mcp-schema.test.ts",
