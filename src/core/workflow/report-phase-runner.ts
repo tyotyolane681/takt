@@ -177,6 +177,7 @@ async function executeReportPhase(
       targetFile: fileName,
       lastResponse,
       phase1ExecutionLog: ctx.phase1ExecutionLog,
+      beforeReportGateEvidence: ctx.beforeReportGateEvidence,
       injectedReports: ctx.injectedReports,
       completionRetryDiagnostic: ctx.completionRetryDiagnostic,
     }).build();
@@ -248,6 +249,7 @@ async function executeReportPhase(
       targetFile: fileName,
       lastResponse,
       phase1ExecutionLog: ctx.phase1ExecutionLog,
+      beforeReportGateEvidence: ctx.beforeReportGateEvidence,
       injectedReports: ctx.injectedReports,
       completionRetryDiagnostic: ctx.completionRetryDiagnostic,
     }).build();
@@ -460,7 +462,8 @@ export type ReportRetryFailureReason =
   | 'tool_call'
   | 'empty_output'
   | 'provider_error'
-  | 'invalid_output';
+  | 'invalid_output'
+  | 'context_compacted';
 
 function isFreshPhase1RecoveryFailure(
   failureReason: ReportRetryFailureReason,
@@ -498,6 +501,22 @@ async function runSingleReportAttempt(
   const attemptProviderInfo = resolveReportAttemptProviderInfo(step, options, ctx);
   const allowedTools = new Set(reportPhaseEventTools(attemptProviderInfo.provider));
   const allowedCalls = new Map<string, string>();
+  let compactionDetected = false;
+  let compactionSessionId: string | undefined;
+  const classifyAttemptFailure = (result: AgentResponse): ReportRetryableFailure | undefined => {
+    const responseSessionId = result.sessionId ?? options.sessionId;
+    const compactionMatchesResponse = compactionSessionId === undefined
+      || compactionSessionId === responseSessionId;
+    const outputFailure = classifyRetryableFailure(step, result, validateReportContent);
+    if (result.status === 'done' && compactionDetected && compactionMatchesResponse
+      && (validateReportContent === undefined || outputFailure !== undefined)) {
+      return {
+        failureReason: 'context_compacted',
+        errorMessage: buildRetryableFailureEventError('context_compacted', result.status),
+      };
+    }
+    return outputFailure;
+  };
   const callOptions: RunAgentOptions = {
     ...options,
     onPromptResolved: (promptParts) => {
@@ -506,6 +525,10 @@ async function runSingleReportAttempt(
       didEmitPhaseStart = true;
     },
     onStream: (event) => {
+      if (event.type === 'context_compacted') {
+        compactionDetected = true;
+        compactionSessionId = event.data.sessionId;
+      }
       const detected = detectReportPhaseToolCall(event, allowedTools, allowedCalls);
       if (detected !== undefined) {
         reportToolCallError ??= detected;
@@ -546,11 +569,7 @@ async function runSingleReportAttempt(
       return result;
     }, (result) => {
       didClassifySpanOutcome = true;
-      classifiedFailure = classifyRetryableFailure(
-        step,
-        result,
-        validateReportContent,
-      );
+      classifiedFailure = classifyAttemptFailure(result);
       return buildReportAttemptSpanOutcome(
         result,
         reportToolCallError,
@@ -558,11 +577,7 @@ async function runSingleReportAttempt(
       );
     });
     if (!didClassifySpanOutcome) {
-      classifiedFailure = classifyRetryableFailure(
-        step,
-        response,
-        validateReportContent,
-      );
+      classifiedFailure = classifyAttemptFailure(response);
     }
     didRecordProviderAttempt = true;
     ctx.onProviderAttempt?.(
@@ -819,6 +834,9 @@ function buildRetryableFailureEventError(
   }
   if (failureReason === 'invalid_output') {
     return 'Report output failed deterministic validation';
+  }
+  if (failureReason === 'context_compacted') {
+    return 'Report phase context was compacted';
   }
   return `Report phase provider returned status "${status}"`;
 }

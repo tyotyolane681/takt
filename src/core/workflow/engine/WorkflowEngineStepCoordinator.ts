@@ -20,7 +20,7 @@ import type {
 } from '../types.js';
 import type { WorkflowStepAbortSignalContext } from './step-deadline.js';
 import type { PreparedNormalStepExecution } from './StepExecutor.js';
-import type { PreparedInstruction } from '../instruction/prepared-instruction.js';
+import type { PreparedStepInstruction } from '../instruction/prepared-instruction.js';
 import type { WorkflowCallExecutionToken } from './WorkflowCallRunner.js';
 import { determineRuleTransition, type WorkflowRuleTransition } from './transitions.js';
 import { RuleDetectionExhaustedError } from '../evaluation/RuleDetectionExhaustedError.js';
@@ -53,7 +53,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       task: string,
       maxSteps: WorkflowMaxSteps,
       updateSession: (persona: string, sessionId: string | undefined) => void,
-      prebuiltInstruction?: PreparedInstruction,
+      prebuiltInstruction?: PreparedStepInstruction,
       runtime?: RuntimeStepResolution,
       preparedExecution?: PreparedNormalStepExecution,
     ) => Promise<StepRunResult>;
@@ -72,7 +72,7 @@ interface WorkflowEngineStepCoordinatorDeps {
       task: string,
       maxSteps: WorkflowMaxSteps,
       fallbackContext?: FallbackContext,
-    ) => PreparedInstruction;
+    ) => PreparedStepInstruction;
     buildPhase1Instruction: (instruction: string, step: WorkflowStep, runtime?: RuntimeStepResolution) => string;
     drainReportFiles: () => Array<{
       step: WorkflowStep;
@@ -294,6 +294,11 @@ export class WorkflowEngineStepCoordinator {
         executionUnitKey,
         providerInfo,
       ),
+      finish: (executionUnitKey) => {
+        const key = this.stepDeadlineKey(step, stepIteration, executionUnitKey);
+        this.stepDeadlines.get(key)?.dispose();
+        this.stepDeadlines.delete(key);
+      },
       runWith: <T>(deadline: WorkflowStepInactivityDeadline, operation: () => Promise<T>): Promise<T> => {
         if (this.deps.stepAbortSignalContext === undefined) {
           return operation();
@@ -336,7 +341,7 @@ export class WorkflowEngineStepCoordinator {
 
   async runStep(
     step: WorkflowStep,
-    prebuiltInstruction?: PreparedInstruction,
+    prebuiltInstruction?: PreparedStepInstruction,
     runtime?: RuntimeStepResolution,
     stepIteration?: number,
     preparedExecution?: PreparedNormalStepExecution,
@@ -424,7 +429,9 @@ export class WorkflowEngineStepCoordinator {
           parallelParentStepName,
         );
       }
-      completed = result.response.status === 'done';
+      completed = result.response.status === 'done'
+        && result.response.beforeReportGateFailed !== true
+        && result.response.parallelBeforeReportGateFailures === undefined;
       return result;
     } finally {
       this.deps.persistResults?.();
@@ -460,7 +467,7 @@ export class WorkflowEngineStepCoordinator {
     step: WorkflowStep,
     stepIteration: number,
     fallbackContext?: FallbackContext,
-  ): PreparedInstruction {
+  ): PreparedStepInstruction {
     return this.deps.stepExecutor.prepareInstruction(
       step,
       stepIteration,

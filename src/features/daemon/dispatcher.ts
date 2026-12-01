@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { isDirectorDelegation, type ManagerDelegationRef, type ManagerResultEvent } from '../../core/daemon/managerResult.js';
+import { assertDirectorManagerHumanMessage, isDirectorHumanInstruction } from '../../core/daemon/directorAuthorization.js';
+import { getErrorMessage } from '../../shared/utils/error.js';
 import type { AcceptedEvent, Admission, ControlEvent, ControlReceipt, EventInput } from '../../core/daemon/events.js';
 import type { ConversationSnapshot, RuntimeMessage, TurnIdentity, TurnOutcome, TurnResult } from '../../core/daemon/messages.js';
 import type {
@@ -6,12 +9,10 @@ import type {
   DaemonStateOwner, EventStore, StoredEvent, TurnRunner,
 } from '../../core/daemon/ports.js';
 import type { DaemonStateRequest, DaemonStateReply } from '../../core/daemon/processProtocol.js';
-import { MAX_PROCESS_PENDING_REQUESTS } from '../../core/daemon/processProtocol.js';
 import { effect, reply, type DispatcherEffect, type DispatcherNotice, type Reply } from './dispatcherMailbox.js';
 import { createTurnQueues } from './turnQueues.js';
 import { conversationId } from '../../infra/conversations/identity.js';
 import type { ConversationProgress } from '../../shared/types/conversation-activity.js';
-import { ToolHistoryPersistenceError } from '../../core/daemon/toolHistoryPersistenceError.js';
 
 export interface DispatcherDependencies {
   store: EventStore;
@@ -37,13 +38,12 @@ interface ActiveTurn {
   interruption: 'requested' | 'shutdown' | 'restart' | undefined;
   launchPending: boolean;
   requests: Map<number, Reply<DaemonStateReply>>;
-  progress: Map<number, { reply: Reply<void>; message: ConversationProgress; ordered: boolean }>;
+  progress: Map<number, { reply: Reply<void>; message: ConversationProgress }>;
   phase: 'starting' | 'reading' | 'running' | 'settling';
   result?: TurnResult;
   save: 'waiting' | 'saving' | 'failed';
   saveAttempt: number;
   finishReply?: Reply<void>;
-  historyFailure?: ToolHistoryPersistenceError;
 }
 
 interface Shutdown {
@@ -114,9 +114,9 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     return response.promise;
   }
 
-  snapshot(conversationId: string): Promise<ConversationSnapshot> {
+  snapshot(conversationId: string, request?: { toolHistory: boolean; capture?: (snapshot: ConversationSnapshot) => void }): Promise<ConversationSnapshot> {
     const response = reply<ConversationSnapshot>();
-    this.send({ kind: 'snapshot', conversationId, reply: response });
+    this.send({ kind: 'snapshot', conversationId, toolHistory: request?.toolHistory === true, capture: request?.capture, reply: response });
     return response.promise;
   }
 
@@ -178,14 +178,11 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         if (active === undefined || response === undefined) break;
         active.progress.delete(notice.id);
         if (!notice.result.ok) {
-          if (notice.result.error instanceof ToolHistoryPersistenceError) active.historyFailure ??= notice.result.error;
           this.failure('progress', active.event, notice.result.error, effects);
         }
         response.reply.resolve();
-        if (response.ordered) {
-          const next = [...active.progress.entries()].find(([, pending]) => pending.ordered);
-          if (next !== undefined) this.deliverProgress(active, effects, next[0]);
-        }
+        const next = active.progress.keys().next().value;
+        if (next !== undefined) this.deliverProgress(active, effects, next);
         break;
       }
       case 'request': this.handleRequest(notice, effects); break;
@@ -206,18 +203,17 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         const { conversationId, reply: response } = notice;
         const id = ++this.nextId;
         this.ancillaryEffects.add(id);
-        effects.push(effect(() => this.dependencies.conversations.snapshot(conversationId),
-          (result) => ({ kind: 'snapshot_read', id, conversationId, reply: response, result })));
+        effects.push(effect(() => this.dependencies.conversations.snapshot(conversationId, { toolHistory: notice.toolHistory, capture: (snapshot) => {
+          snapshot.queuedMessageCount = this.queues.pending(conversationId).filter((event) => event.lane === 'human' && event.operationId !== snapshot.operationId).length;
+          notice.capture?.(snapshot);
+        } }), (result) => ({ kind: 'snapshot_read', id, conversationId, reply: response, result })));
         break;
       }
       case 'snapshot_read': {
         this.ancillaryEffects.delete(notice.id);
         if (!notice.result.ok) notice.reply.reject(notice.result.error);
         else {
-          const active = this.active.get(notice.conversationId);
-          const running = active?.phase === 'settling' ? undefined : active;
-          notice.reply.resolve({ ...notice.result.value, operationId: running?.turn.operationId ?? null, generation: running?.turn.generation ?? null,
-            queuedMessageCount: this.queues.pending(notice.conversationId).filter((event) => event.lane === 'human' && event.operationId !== active?.turn.operationId).length });
+          notice.reply.resolve(notice.result.value);
         }
         break;
       }
@@ -260,7 +256,10 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         }
         break;
     }
-    for (const active of this.active.values()) this.beginSettlement(active, effects);
+    // Settlement can publish additional events. Finish enumerating saved events first.
+    if (!this.restoring) {
+      for (const active of this.active.values()) this.beginSettlement(active, effects);
+    }
     this.schedule(effects);
     this.advanceShutdown(effects);
     if (!this.busy() && this.idleReplies.length > 0) {
@@ -319,18 +318,22 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
 
   private admit(notice: Extract<DispatcherNotice, { kind: 'accept' }>, effects: DispatcherEffect[]): void {
     const { input, response } = notice;
-    if (this.shutdown !== undefined) { response.reply.resolve({ kind: 'rejected', reason: 'stopping' }); return; }
+    const settlementEvent = input.event.kind === 'manager_result';
+    // A delegation result is part of settling an already accepted request, including at shutdown.
+    if (this.shutdown !== undefined && !settlementEvent) { response.reply.resolve({ kind: 'rejected', reason: 'stopping' }); return; }
     const duplicate = this.admissions.get(this.requestKey(input)) ?? this.eventAdmissions.get(input.eventId);
     if (duplicate !== undefined) { response.reply = duplicate.reply; return; }
     const event: AcceptedEvent = {
       ...input, operationId: notice.operationId, acceptedSequence: ++this.sequence,
       lane: input.event.kind === 'human_command' || input.event.kind === 'inquiry_answer' ? 'human' : 'other',
     };
-    const pending = this.queues.pending(input.conversationId);
-    if (pending.length >= this.dependencies.limits.maxPendingEvents
-      || Buffer.byteLength(JSON.stringify([...pending, event])) > this.dependencies.limits.maxPendingBytes) {
-      response.reply.resolve({ kind: 'rejected', reason: 'capacity' });
-      return;
+    if (!settlementEvent) {
+      const pending = this.queues.pending(input.conversationId).filter(({ event }) => event.kind !== 'manager_result');
+      if (pending.length >= this.dependencies.limits.maxPendingEvents
+        || Buffer.byteLength(JSON.stringify([...pending, event])) > this.dependencies.limits.maxPendingBytes) {
+        response.reply.resolve({ kind: 'rejected', reason: 'capacity' });
+        return;
+      }
     }
     this.queues.add(event);
     const admission: PendingAdmission = { event, reply: response.reply, phase: 'saving' };
@@ -390,7 +393,7 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       const turn = { conversationId: event.conversationId, operationId: event.operationId, generation: ++this.generation };
       this.active.set(event.conversationId, this.newTurn(event, turn));
       this.queues.markStarted(event.eventId);
-      effects.push(effect(() => this.dependencies.store.markStarted(event.eventId, turn), (result) => ({ kind: 'start_saved', turn, result })));
+      effects.push(effect(async () => { await this.dependencies.conversations.begin(turn); await this.dependencies.store.markStarted(event.eventId, turn); }, (result) => ({ kind: 'start_saved', turn, result })));
     }
   }
 
@@ -415,15 +418,32 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     if (notice.kind === 'start_saved') {
       active.phase = 'reading';
       effects.push(effect(async () => {
-        const snapshot = await this.dependencies.conversations.snapshot(event.conversationId);
+        const snapshot = await this.dependencies.conversations.snapshot(event.conversationId, { toolHistory: false });
         try { return snapshot.turnState; } finally { snapshot.cancel(); }
       }, (result) => ({ kind: 'turn_state_read', turn, result })));
     } else if (notice.kind === 'turn_state_read') {
       active.phase = 'running';
       active.launchPending = true;
       const state = notice.result.value;
-      effects.push(effect(() => this.dependencies.runner.start({ event, turn, state }, abort.signal), (result) => ({ kind: 'process_started', turn, result })));
+      const candidates = state.assignment.kind === 'daemon' && event.event.kind === 'human_command' && event.event.command.kind === 'message'
+        ? this.managerResultCandidates(event.conversationId) : [];
+      effects.push(effect(() => this.dependencies.runner.start({ event, turn, state,
+        ...(candidates.length === 0 ? {} : { managerResultCandidates: candidates }) },
+      abort.signal), (result) => ({ kind: 'process_started', turn, result })));
     }
+  }
+
+  private managerResultCandidates(directorId: string): ManagerDelegationRef[] {
+    const candidates = new Map<string, ManagerDelegationRef>();
+    for (const active of this.active.values()) {
+      if (active.result !== undefined && active.result.outcome.kind !== 'deferred' && isDirectorDelegation(active.event)) {
+        candidates.set(active.turn.operationId, { operationId: active.turn.operationId, managerId: active.turn.conversationId });
+      }
+    }
+    for (const { event } of this.queues.pending(directorId)) {
+      if (event.kind === 'manager_result') candidates.set(event.operationId, { operationId: event.operationId, managerId: event.managerId });
+    }
+    return [...candidates.values()];
   }
 
   private runtime(notice: Extract<DispatcherNotice, { kind: 'runtime' }>, effects: DispatcherEffect[]): void {
@@ -440,14 +460,8 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       response.resolve();
     } else {
       const id = ++this.nextId;
-      const waiting = [...active.progress.values()].some((pending) => pending.ordered);
-      const ordered = waiting || typeof message.message !== 'string'
-        && (message.message.kind === 'turn_text' || message.message.kind === 'tool_event');
-      if (ordered && active.progress.size >= MAX_PROCESS_PENDING_REQUESTS) {
-        response.reject(new Error('Turn progress capacity exceeded'));
-        return;
-      }
-      active.progress.set(id, { reply: response, message: message.message, ordered });
+      const waiting = active.progress.size > 0;
+      active.progress.set(id, { reply: response, message: message.message });
       if (!waiting) this.deliverProgress(active, effects, id);
     }
   }
@@ -469,10 +483,30 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       return;
     }
     if (signal.aborted) { response.reject(signal.reason); return; }
+    const event = active.event.event;
+    if (request.kind === 'add_director_manager') {
+      try { assertDirectorManagerHumanMessage(event); }
+      catch (error) {
+        response.resolve({ kind: 'error', code: 'forbidden', message: getErrorMessage(error) });
+        return;
+      }
+    }
+    if (request.kind === 'fire_director_manager' && (event.kind !== 'human_command' || event.command.kind !== 'message')) {
+      response.resolve({ kind: 'error', code: 'forbidden', message: 'Manager changes require a human message turn' });
+      return;
+    }
+    if (event.kind === 'manager_result' && request.kind === 'accept_director_message' && request.origin === 'human') {
+      response.resolve({ kind: 'error', code: 'forbidden', message: 'A manager result does not authorize a human instruction' });
+      return;
+    }
     const id = ++this.nextId;
     active.requests.set(id, response);
     const requestSignal = AbortSignal.any([signal, active.abort.signal, active.requestAbort.signal]);
-    effects.push(effect(() => this.dependencies.stateRequests.handle(turn, request, requestSignal), (result) => ({ kind: 'request_completed', turn, id, result })));
+    const context = event.kind === 'manager_result' && request.kind === 'notify_director' ? [event] as const
+      : request.kind === 'accept_director_message' && request.origin === 'human' && isDirectorHumanInstruction(active.event)
+        ? [{ kind: 'human_instruction', occurredAt: active.event.occurredAt }] as const : [];
+    effects.push(effect(() => this.dependencies.stateRequests.handle(turn, request, requestSignal, ...context),
+      (result) => ({ kind: 'request_completed', turn, id, result })));
   }
 
   private finish(active: ActiveTurn, outcome: TurnOutcome, effects: DispatcherEffect[], preserveOutcome = false): void {
@@ -485,9 +519,10 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       && event.kind === 'human_command' && event.command.kind === 'message'
       && (event.command.text.trim() !== '/verify' || active.turn.conversationId === conversationId({ kind: 'daemon' }))) {
       outcome = { ...outcome, change: {
-        // 子の変更結果がなくても、保存時に最新の版へ載せ直す本文だけの変更を確定する。
+        // 子の変更結果がなくても、本文と画像参照を保存時に最新の版へ載せ直す。
         operationId: active.turn.operationId, expectedVersion: 0, ...outcome.change,
         interruptedMessage: event.command.text,
+        ...(event.command.imageAttachmentIds === undefined ? {} : { interruptedImageAttachmentIds: event.command.imageAttachmentIds }),
       } };
     }
     active.phase = 'settling';
@@ -499,10 +534,6 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
   private beginSettlement(active: ActiveTurn, effects: DispatcherEffect[]): void {
     if (active.phase !== 'settling' || active.save !== 'waiting' || active.requests.size > 0 || active.progress.size > 0) return;
     if (active.result === undefined) throw new Error('Missing turn result');
-    if (active.result.outcome.kind === 'completed' && active.historyFailure !== undefined) {
-      active.result = { ...active.result, outcome: { kind: 'failed', message: active.historyFailure.message,
-        ...(active.result.outcome.change === undefined ? {} : { change: active.result.outcome.change }) } };
-    }
     const result = active.result;
     active.save = 'saving';
     const attempt = ++active.saveAttempt;
@@ -529,7 +560,10 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     const { attempt } = notice;
     switch (notice.kind) {
       case 'result_saved':
-        effects.push(effect(() => this.dependencies.conversations.apply(result), (completion) => ({ kind: 'result_applied', turn, attempt, result: completion })));
+        effects.push(effect(async () => {
+          await this.dependencies.conversations.apply(result);
+          await this.publishManagerResult(result);
+        }, (completion) => ({ kind: 'result_applied', turn, attempt, result: completion })));
         break;
       case 'result_applied':
         effects.push(effect(() => this.dependencies.store.markSettled(event.eventId, result), (completion) => ({ kind: 'result_settled', turn, attempt, result: completion })));
@@ -538,6 +572,9 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         effects.push(effect(() => this.dependencies.runner.resultCommitted(turn), (completion) => ({ kind: 'result_committed', turn, attempt, result: completion })));
         break;
       case 'result_committed':
+        if (event.event.kind === 'manager_result' && result.outcome.kind !== 'deferred') {
+          this.ancillary(() => this.dependencies.conversations.deliverSettledResult?.(result), effects);
+        }
         if (result.outcome.kind === 'deferred') {
           // 起動時は queued と同じ順序で戻し、停止中は次の起動まで実行しない。
           if (active.interruption === 'restart') this.queues.confirm(event.eventId);
@@ -556,6 +593,21 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         active.finishReply?.resolve();
         break;
     }
+  }
+
+  private async publishManagerResult(result: TurnResult): Promise<void> {
+    const { event: request, outcome } = result;
+    if (!isDirectorDelegation(request) || outcome.kind === 'deferred') return;
+    const id = `manager-result-${result.operationId}`;
+    const status = outcome.kind === 'completed' && outcome.result.kind === 'error'
+      ? outcome.result.code === 'interrupted' ? 'interrupted' : 'failed'
+      : outcome.kind;
+    const event: ManagerResultEvent = {
+      kind: 'manager_result', managerId: result.conversationId, operationId: result.operationId, outcome: status,
+    };
+    const admission = await this.accept({ eventId: id, requestId: randomUUID(), conversationId: request.event.directorConversationId,
+      source: 'daemon', occurredAt: new Date().toISOString(), event });
+    if (admission.kind !== 'accepted') throw new Error(`Manager result event was not accepted: ${admission.reason}`);
   }
 
   private handleControl(notice: Extract<DispatcherNotice, { kind: 'control' }>, effects: DispatcherEffect[]): void {
@@ -589,7 +641,7 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     this.ancillary(() => this.dependencies.onFailure({ phase, event, error }), effects);
   }
 
-  private ancillary(action: () => void, effects: DispatcherEffect[]): void {
+  private ancillary(action: () => void | Promise<void>, effects: DispatcherEffect[]): void {
     const id = ++this.nextId;
     this.ancillaryEffects.add(id);
     effects.push(effect(action, (result) => ({ kind: 'effect_completed', id, result })));

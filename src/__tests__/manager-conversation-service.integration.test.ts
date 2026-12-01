@@ -27,7 +27,10 @@ import { receiveInboxChange } from '../features/daemon/inbox.js';
 import { DaemonRouting } from '../features/daemon/routing.js';
 import { registerProject } from '../infra/config/global/projectRegistry.js';
 import * as privateFiles from '../infra/daemon/privateFile.js';
-import type { ToolActivityTurnState } from '../shared/tool-activity/types.js';
+import type { ToolActivityEntry } from '../shared/tool-activity/types.js';
+import { createSessionImageAttachmentStore } from '../features/interactive/imageAttachments.js';
+import { ManagerImageAttachments, resolveManagerImages } from '../features/manager/imageAttachments.js';
+import { FileEventStore } from '../infra/daemon/eventStore.js';
 
 vi.mock('../features/interactive/formalSpecVerification.js', () => ({
   runFormalSpecVerification: vi.fn(), cleanupFormalSpecVerificationArtifacts: vi.fn(),
@@ -47,7 +50,11 @@ let id: string;
 beforeEach(async () => {
   execute.mockClear();
   resolveRuntime.mockReset();
-  resolveRuntime.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor: { execute } });
+  const reviewManagerResult = async () => ({ message: 'Result reviewed', summary: null, sessionId: 'director-session', assignment: undefined });
+  resolveRuntime.mockImplementation(async (assignment: import('../infra/conversations/schema.js').ConversationAssignment) => ({
+    provider: 'mock', model: null, language: 'en', contextKey: 'test',
+    executor: { execute: assignment.kind === 'daemon' ? reviewManagerResult : execute },
+  }));
   const directory = getGlobalConfigDir(); repository = join(directory, 'repository');
   await mkdir(join(repository, '.takt'), { recursive: true });
   await writeFile(join(repository, '.takt', 'config.yaml'), 'provider: mock\nlanguage: en\nmanager:\n  auto_run: false\n');
@@ -69,6 +76,246 @@ async function open() {
   return { ...attachment, outputs, completed, submit: (text: string) => fixture.input.submit({ attachmentId: attachment.attachmentId, requestId: randomUUID(), speaker: { namespace: 'local', id: 'operator' }, command: { kind: 'message', text } }) };
 }
 
+type WrittenToolHistoryRecord = { kind: 'completed'; entry: ToolActivityEntry };
+function writtenToolHistory(path: string, content: string | Uint8Array): WrittenToolHistoryRecord[] {
+  if (!path.endsWith(join('conversation-tool-history', `${id}.jsonl`))) return [];
+  const text = typeof content === 'string' ? content : Buffer.from(content).toString('utf8');
+  return text.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as WrittenToolHistoryRecord);
+}
+
+it('restores an accepted message after detaching and settling before reattachment', async () => {
+  const release = deferred<void>();
+  execute.mockImplementationOnce(async (value) => {
+    await release.promise;
+    return { message: value.prompt, summary: null, sessionId: 'persisted-session', assignment: value.assignment };
+  });
+  const port = await open();
+  try {
+    const admission = await port.submit('message completed while disconnected');
+    if (admission.kind !== 'accepted') throw new Error('Expected acceptance');
+    fixture.input.detach(port.attachmentId);
+    release.resolve();
+    await fixture.settled();
+    const next = await fixture.input.open({ conversationId: id, assignment: { kind: 'repository', repositoryDirectory: repository },
+      speaker: { namespace: 'local', id: 'operator' }, binding: { port: 'tui', key: randomUUID(), counterpart: { namespace: 'local', id: 'operator' } } }, {
+      async deliver() { return { kind: 'delivered' }; },
+    });
+    const items = []; for await (const item of next.read.items) items.push(item);
+    next.read.complete();
+    expect(items.filter((item) => item.kind === 'user_message')).toEqual([
+      { kind: 'user_message', operationId: admission.operationId, message: 'message completed while disconnected', acceptedSequence: 1, pending: false },
+    ]);
+    fixture.input.detach(next.attachmentId);
+  } finally { release.resolve(); }
+});
+
+it('reprepares an unsent image after a real attachment detach and accepts the draft on reconnect', async () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from('draft screenshot')]);
+  const temporary = createSessionImageAttachmentStore(repository);
+  try {
+    const source = await temporary.saveImage(png, 'image/png');
+    const first = await open();
+    const image = await fixture.input.prepareImage({ attachmentId: first.attachmentId, sourcePath: source.tempPath });
+    fixture.input.detach(first.attachmentId);
+    await vi.waitFor(async () => expect(readFile(image.path)).rejects.toMatchObject({ code: 'ENOENT' }));
+    const reopened = await open();
+    const prepared = await fixture.input.prepareImage({ attachmentId: reopened.attachmentId, sourcePath: source.tempPath });
+    expect(prepared.id).not.toBe(image.id);
+    expect(await fixture.input.submit({ attachmentId: reopened.attachmentId, requestId: randomUUID(),
+      speaker: { namespace: 'local', id: 'operator' }, command: {
+        kind: 'message', text: 'Inspect ' + prepared.placeholder, imageAttachmentIds: [prepared.id],
+      } })).toMatchObject({ kind: 'accepted' });
+    await fixture.settled();
+    expect(execute.mock.calls.at(-1)![0].imageAttachments).toEqual([prepared]);
+  } finally { temporary.cleanup(); }
+});
+
+it('waits for a conversation save before deciding whether an image is unreferenced', async () => {
+  const temporary = createSessionImageAttachmentStore(repository);
+  try {
+    const source = await temporary.saveImage(Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image/png');
+    const port = await open();
+    const image = await fixture.input.prepareImage({ attachmentId: port.attachmentId, sourcePath: source.tempPath });
+    const images = new ManagerImageAttachments(fixture.events);
+    const referenceCheck = deferred<void>();
+    const actualReferenceCheck = fixture.events.hasImageReference.bind(fixture.events);
+    vi.spyOn(fixture.events, 'hasImageReference').mockImplementation((...args) => {
+      referenceCheck.resolve();
+      return actualReferenceCheck(...args);
+    });
+    let finished = false;
+    let releasing!: Promise<void>;
+    await fixture.store.withConversationLock(id, async () => {
+      releasing = images.release(repository, id, port.attachmentId).then(() => { finished = true; });
+      await referenceCheck.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(finished).toBe(false);
+      const path = join(getGlobalConfigDir(), 'conversations', `${id}.json`);
+      const saved = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+      await writeFile(path, JSON.stringify({ ...saved, sessionId: 'saved-session', sessionImageAttachmentIds: [image.id] }));
+    });
+    await releasing;
+    expect(await readFile(image.path)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  } finally { temporary.cleanup(); }
+});
+
+it('retains an image for a resumed provider session and releases it when that session context changes', async () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.from('session screenshot')]);
+  const temporary = createSessionImageAttachmentStore(repository);
+  const source = await temporary.saveImage(png, 'image/png');
+  const first = await open();
+  const image = await fixture.input.prepareImage({ attachmentId: first.attachmentId, sourcePath: source.tempPath });
+  expect(await fixture.input.submit({ attachmentId: first.attachmentId, requestId: randomUUID(),
+    speaker: { namespace: 'local', id: 'operator' }, command: {
+      kind: 'message', text: 'Inspect ' + image.placeholder, imageAttachmentIds: [image.id],
+    } })).toMatchObject({ kind: 'accepted' });
+  await fixture.settled();
+  expect(execute.mock.calls.at(-1)![0].imageAttachments).toEqual([image]);
+  fixture.input.detach(first.attachmentId);
+  await fixture.close();
+  temporary.cleanup();
+
+  fixture = await conversationDaemon(getGlobalConfigDir(), { resolve: resolveRuntime, async close() {} });
+  const images = new ManagerImageAttachments(new FileEventStore(getGlobalConfigDir()));
+  await images.release(repository, id, first.attachmentId);
+  expect(await readFile(image.path)).toEqual(png);
+  const resumed = await open();
+  expect(await resumed.submit('Continue without attaching another image')).toMatchObject({ kind: 'accepted' });
+  await fixture.settled();
+  expect(execute.mock.calls.at(-1)![0].sessionId).toBe('persisted-session');
+  await images.release(repository, id, first.attachmentId);
+  expect(await readFile(image.path)).toEqual(png);
+
+  resolveRuntime.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'changed-context', executor: { execute } });
+  execute.mockImplementationOnce(async (value) => ({ message: value.prompt, summary: null, sessionId: 'new-session', assignment: value.assignment }));
+  expect(await resumed.submit('Start the new context without images')).toMatchObject({ kind: 'accepted' });
+  await fixture.settled();
+  expect(execute.mock.calls.at(-1)![0].sessionId).toBeUndefined();
+  expect(execute.mock.calls.at(-1)![0].imageAttachments).toBeUndefined();
+  await images.release(repository, id, first.attachmentId);
+
+  await expect(readFile(image.path)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(resolveManagerImages(repository, id, [image.id])).rejects.toThrow();
+});
+
+it.each([
+  { clear: false, newImage: false },
+  { clear: true, newImage: false },
+  { clear: true, newImage: true },
+])('handles interrupted images on the next turn (clear: $clear, new image: $newImage)', async ({ clear, newImage }) => {
+  const entered = deferred<void>();
+  const call = vi.fn<ProviderAgent['call']>().mockResolvedValue({ persona: 'manager', status: 'done', content: '',
+    timestamp: new Date(), sessionId: 'next-session', structuredOutput: { message: 'done', summary: null } });
+  call.mockImplementationOnce(async (_prompt, options) => {
+    entered.resolve();
+    await new Promise<void>((resolve) => options.abortSignal!.addEventListener('abort', () => resolve(), { once: true }));
+    options.abortSignal!.throwIfAborted();
+    throw new Error('Expected interruption');
+  });
+  const executor = createManagerTurnExecutor(repository, { ctx: { providerType: 'mock', lang: 'en', model: undefined,
+    provider: makeProvider({ supportsNativeImageInput: true, setup: () => ({ call }) }) }, strategy: { systemPrompt: 'manager' } });
+  resolveRuntime.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor });
+  const temporary = createSessionImageAttachmentStore(repository);
+  try {
+    const port = await open();
+    const source = await temporary.saveImage(Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image/png');
+    const image = await fixture.input.prepareImage({ attachmentId: port.attachmentId, sourcePath: source.tempPath });
+    const admission = await fixture.input.submit({ attachmentId: port.attachmentId, requestId: randomUUID(),
+      speaker: { namespace: 'local', id: 'operator' }, command: {
+        kind: 'message', text: 'Interrupted inspection ' + image.placeholder, imageAttachmentIds: [image.id],
+      } });
+    if (admission.kind !== 'accepted') throw new Error('Expected acceptance');
+    await entered.promise;
+    const running = port.outputs.find((output) => output.kind === 'running' && output.state.running?.operationId === admission.operationId);
+    if (running?.kind !== 'running' || running.state.running?.generation === undefined) throw new Error('Missing running turn');
+    await fixture.input.submit({ attachmentId: port.attachmentId, requestId: randomUUID(),
+      speaker: { namespace: 'local', id: 'operator' }, command: { kind: 'abort_turn', operationId: admission.operationId,
+        generation: running.state.running.generation } });
+    await fixture.settled();
+    expect((await fixture.store.read(id))!.state.interruptedImageAttachmentIds).toEqual([image.id]);
+    if (clear) {
+      expect(await port.submit('/clear')).toMatchObject({ kind: 'accepted' });
+      await fixture.settled();
+    }
+    const nextSource = newImage ? await temporary.saveImage(Buffer.from([0x89, 0x50, 0x4e, 0x47, 1]), 'image/png') : undefined;
+    const nextImage = nextSource === undefined ? undefined
+      : await fixture.input.prepareImage({ attachmentId: port.attachmentId, sourcePath: nextSource.tempPath });
+    expect(await fixture.input.submit({ attachmentId: port.attachmentId, requestId: randomUUID(),
+      speaker: { namespace: 'local', id: 'operator' }, command: { kind: 'message', text: 'Next request' + (nextImage === undefined ? '' : ' ' + nextImage.placeholder),
+        ...(nextImage === undefined ? {} : { imageAttachmentIds: [nextImage.id] }) } })).toMatchObject({ kind: 'accepted' });
+    await fixture.settled();
+    expect(call).toHaveBeenCalledTimes(2);
+    const [prompt, options] = call.mock.calls[1]!;
+    const expectedImages = nextImage === undefined ? clear ? [] : [image] : [nextImage];
+    expect(options.imageAttachments ?? []).toEqual(expectedImages);
+    const metadata = prompt.split('\n\n').find((part) => part.startsWith('Image attachments: '));
+    expect(metadata === undefined ? [] : JSON.parse(metadata.slice('Image attachments: '.length))).toEqual(expectedImages);
+    expect(prompt.includes('Interrupted inspection')).toBe(!clear);
+  } finally { temporary.cleanup(); }
+});
+
+it.each([false, true])('releases old session images after a text-only turn only when cleared (clear: %s)', async (clear) => {
+  const state = (await fixture.store.read(id))!.state;
+  expect(await fixture.store.save({ conversationId: id, operationId: randomUUID(), generation: 1 }, {
+    operationId: randomUUID(), expectedVersion: state.version,
+    session: { ...state.session, sessionId: null, imageAttachmentIds: [] },
+  }, new AbortController().signal)).toMatchObject({ kind: 'state_saved' });
+  const temporary = createSessionImageAttachmentStore(repository);
+  try {
+    const port = await open();
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const source = await temporary.saveImage(png, 'image/png');
+    const image = await fixture.input.prepareImage({ attachmentId: port.attachmentId, sourcePath: source.tempPath });
+    expect(await fixture.input.submit({ attachmentId: port.attachmentId, requestId: randomUUID(),
+      speaker: { namespace: 'local', id: 'operator' }, command: {
+        kind: 'message', text: 'Inspect ' + image.placeholder, imageAttachmentIds: [image.id],
+      } })).toMatchObject({ kind: 'accepted' });
+    await fixture.settled();
+    expect((await fixture.store.read(id))!.state.session.imageAttachmentIds).toEqual([image.id]);
+    if (clear) {
+      expect(await port.submit('/clear')).toMatchObject({ kind: 'accepted' });
+      await fixture.settled();
+    }
+    expect(await port.submit('Next request without images')).toMatchObject({ kind: 'accepted' });
+    await fixture.settled();
+    const next = execute.mock.calls.at(-1)![0];
+    expect(next.imageAttachments).toBeUndefined();
+    expect(next.sessionId).toBe(clear ? undefined : 'persisted-session');
+    expect((await fixture.store.read(id))!.state.session.imageAttachmentIds).toEqual(clear ? [] : [image.id]);
+    const images = new ManagerImageAttachments(fixture.events);
+    await images.release(repository, id, port.attachmentId);
+    if (clear) {
+      await expect(readFile(image.path)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(resolveManagerImages(repository, id, [image.id])).rejects.toThrow();
+    } else expect(await readFile(image.path)).toEqual(png);
+  } finally { temporary.cleanup(); }
+});
+
+it('retains newly delivered images when a continuing provider session fails before returning its response', async () => {
+  const signal = new AbortController().signal;
+  expect(await fixture.store.save({ conversationId: id, operationId: randomUUID(), generation: 1 }, {
+    operationId: randomUUID(), expectedVersion: 0,
+    session: { provider: 'mock', model: null, sessionId: 'provider-session', contextKey: 'test', imageAttachmentIds: [] },
+  }, signal)).toMatchObject({ kind: 'state_saved' });
+  const temporary = createSessionImageAttachmentStore(repository);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const source = await temporary.saveImage(png, 'image/png');
+  const port = await open();
+  const image = await fixture.input.prepareImage({ attachmentId: port.attachmentId, sourcePath: source.tempPath });
+  execute.mockRejectedValueOnce(new Error('Provider failed after receiving the image'));
+  expect(await fixture.input.submit({ attachmentId: port.attachmentId, requestId: randomUUID(),
+    speaker: { namespace: 'local', id: 'operator' }, command: {
+      kind: 'message', text: 'Inspect ' + image.placeholder, imageAttachmentIds: [image.id],
+    } })).toMatchObject({ kind: 'accepted' });
+  await fixture.settled();
+  fixture.input.detach(port.attachmentId);
+  const images = new ManagerImageAttachments(fixture.events);
+  await images.release(repository, id, port.attachmentId);
+  expect(await readFile(image.path)).toEqual(png);
+  expect((await fixture.store.read(id))!.state.session.imageAttachmentIds).toEqual([image.id]);
+  temporary.cleanup();
+});
+
 it('persists the session and applies the human response to the current proposal', async () => {
   const port = await open();
   expect(await port.submit('continue the existing goal')).toMatchObject({ kind: 'accepted', acceptedSequence: 1 });
@@ -79,7 +326,24 @@ it('persists the session and applies the human response to the current proposal'
   expect((await fixture.store.read(id))!.state.session.contextKey).toBe('test');
 });
 
-it.each(['start', 'result', 'delivery'] as const)('preserves the acquired change without repeating the provider after a history %s failure', async (failure) => {
+it('does not resume a legacy Codex manager session without a contract fingerprint', async () => {
+  await fixture.close();
+  const path = join(getGlobalConfigDir(), 'conversations', `${id}.json`);
+  const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+  await writeFile(path, JSON.stringify({ ...record, provider: 'codex' }));
+  fixture = await conversationDaemon(getGlobalConfigDir(), { resolve: resolveRuntime, async close() {} });
+  resolveRuntime.mockResolvedValue({ provider: 'codex', model: null, language: 'en', contextKey: 'current-codex-contract', executor: { execute } });
+  const port = await open();
+
+  await port.submit('continue the goal');
+  await fixture.settled();
+
+  expect(execute.mock.calls[0]![0].sessionId).toBeUndefined();
+  expect(execute.mock.calls[0]![0].recovery?.context).toBeDefined();
+  expect((await fixture.store.read(id))!.state.session.contextKey).toBe('current-codex-contract');
+});
+
+it.each(['result', 'delivery'] as const)('preserves the acquired change without repeating the provider after a history %s failure', async (failure) => {
   const call = vi.fn<ProviderAgent['call']>(async (_prompt, options) => {
     options.onStream!({ type: 'tool_use', data: { id: 'tool', tool: 'Read', input: { file_path: 'a.ts' } } });
     options.onStream!({ type: 'tool_result', data: { id: 'tool', content: 'ready', isError: false } });
@@ -89,23 +353,18 @@ it.each(['start', 'result', 'delivery'] as const)('preserves the acquired change
   const executor = createManagerTurnExecutor(repository, { ctx: { providerType: 'mock', lang: 'en', model: undefined,
     provider: makeProvider({ setup: () => ({ call }) }) }, strategy: { systemPrompt: 'manager' } });
   resolveRuntime.mockResolvedValue({ provider: 'mock', model: null, language: 'en', contextKey: 'test', executor });
-  const write = privateFiles.writePrivateFile; let failed = false;
-  vi.spyOn(privateFiles, 'writePrivateFile').mockImplementation(async (path, content, signal) => {
-    if (failure !== 'delivery' && path.endsWith(`/conversations/${id}.json`) && !failed) {
-      const value = JSON.parse(typeof content === 'string' ? content : Buffer.from(content).toString('utf8')) as { daemonState?: { toolHistory?: ToolActivityTurnState } };
-      const history = value.daemonState?.toolHistory;
-      if (history !== undefined && !history.finished
-        && history.history.entries.some((entry) => failure === 'start' ? entry.status === 'running' : entry.status === 'success')) {
-        failed = true; throw new Error('Injected publication failure');
-      }
+  const append = privateFiles.appendPrivateFile; let failed = false;
+  vi.spyOn(privateFiles, 'appendPrivateFile').mockImplementation(async (path, content) => {
+    if (failure !== 'delivery' && !failed && writtenToolHistory(path, content).some((record) => record.kind === 'completed' && record.entry.status === 'success')) {
+      failed = true; throw new Error('Injected publication failure');
     }
-    await write(path, content, signal);
+    await append(path, content);
   });
   const completed = deferred<Extract<PortOutput, { kind: 'result' }>>();
   const attachment = await fixture.input.open({ conversationId: id, assignment: { kind: 'repository', repositoryDirectory: repository },
     speaker: { namespace: 'local', id: 'operator' }, binding: { port: 'tui', key: randomUUID(), counterpart: { namespace: 'local', id: 'operator' } } }, {
     async deliver(_id, output) {
-      if (failure === 'delivery' && output.kind === 'tool_history' && !failed) { failed = true; throw new Error('Injected delivery failure'); }
+      if (failure === 'delivery' && output.kind === 'tool_completed' && !failed) { failed = true; throw new Error('Injected delivery failure'); }
       if (output.kind === 'result') completed.resolve(output);
       return { kind: 'delivered' };
     },
@@ -117,20 +376,18 @@ it.each(['start', 'result', 'delivery'] as const)('preserves the acquired change
   const result = await completed.promise;
   await expect(fixture.settled()).rejects.toThrow();
   expect(failed).toBe(true);
-  expect(result.result).toMatchObject(failure === 'delivery' ? { kind: 'reply', message: 'done' } : { kind: 'error', code: 'failed' });
+  expect(result.result).toMatchObject({ kind: 'reply', message: 'done' });
   expect((await fixture.store.read(id))!.state.session.sessionId).toBe('acquired-session');
   const records = await fixture.events.restore();
   const pending = []; for await (const event of records.pending) pending.push(event);
   expect(pending).toHaveLength(0);
   expect(fixture.dispatcher.activeTurnCount).toBe(0);
   expect(call).toHaveBeenCalledOnce();
-  if (failure === 'delivery') {
-    const snapshot = await fixture.conversations.snapshot(id);
-    const items = []; for await (const item of snapshot.items) items.push(item);
-    snapshot.complete();
-    expect(items.find((item) => item.kind === 'tool_history')).toMatchObject({ history: { finished: true,
-      history: { entries: [{ status: 'success', result: 'ready' }] } } });
-  }
+  const snapshot = await fixture.conversations.snapshot(id, { toolHistory: true });
+  const items = []; for await (const item of snapshot.items) items.push(item);
+  snapshot.complete();
+  expect(items.find((item) => item.kind === 'tool_history')).toMatchObject({ history: { finished: true,
+    history: { entries: [{ status: 'success', result: 'ready' }] } } });
 });
 
 it.each([1, 2])('replaces persisted history after the daemon restarts its generation counter following %s completed turns', async (previousTurns) => {
@@ -149,22 +406,23 @@ it.each([1, 2])('replaces persisted history after the daemon restarts its genera
   for (let index = 0; index < previousTurns; index++) {
     await first.submit(`Previous turn ${index}`); await fixture.settled();
   }
-  const previous = (await fixture.store.readToolHistory(id))!;
+  const previous = (await fixture.store.readToolHistories(id)).at(-1)!;
   expect(previous.history.entries).toMatchObject([{ result: `result-${previousTurns}`, status: 'success' }]);
   await fixture.close();
   fixture = await conversationDaemon(getGlobalConfigDir(), { resolve: resolveRuntime, async close() {} });
   const second = await open(); await second.submit('New turn after restart'); await fixture.settled();
-  const current = (await fixture.store.readToolHistory(id))!;
+  const current = (await fixture.store.readToolHistories(id)).at(-1)!;
   expect(current.operationId).not.toBe(previous.operationId);
   expect(previous.generation).toBe(previousTurns);
   expect(current.generation).toBe(1);
   expect(current).toMatchObject({ finished: true, history: { entries: [{ toolId: 'reused-tool', result: `result-${previousTurns + 1}`, status: 'success' }] } });
   expect(current.history.entries).toHaveLength(1);
-  const snapshot = await fixture.conversations.snapshot(id);
+  const snapshot = await fixture.conversations.snapshot(id, { toolHistory: true });
   const items = [];
   for await (const item of snapshot.items) items.push(item);
   snapshot.complete();
-  expect(items.find((item) => item.kind === 'tool_history')).toEqual({ kind: 'tool_history', history: current });
+  expect(items.find((item) => item.kind === 'tool_history' && item.history.operationId === current.operationId))
+    .toMatchObject({ kind: 'tool_history', history: current });
   expect((await fixture.store.read(id))!.state.session.sessionId).toBe('restored-session');
   expect(call).toHaveBeenCalledTimes(previousTurns + 1);
 });
@@ -199,6 +457,7 @@ it.each([false, true])('compares the saved system prompt fingerprint on the firs
     await next.submit('request after restart');
     await fixture.settled();
     expect(call.mock.calls[1]![1].sessionId).toBe(changed ? undefined : 'session-1');
+    if (changed) expect(call.mock.calls[1]![0]).toContain('Business context (not approval):');
     const restored = (await fixture.store.read(id))!.state.session;
     expect(restored.sessionId).toBe('session-2');
     if (changed) expect(restored.contextKey).not.toBe(saved.contextKey);
@@ -216,7 +475,7 @@ it.each(['legacy', 'legacy-without-question', 'structured', 'unidentified', 'mis
     await fixture.close();
     const inquiryAnswer = { questionId: randomUUID(),
       ...(format === 'legacy-without-question' ? {} : { question: 'Which goal should wait?' }),
-      answer: { text: 'X は待ってください。\nY は進めてください。', source: 'slack' as const, answeredAt: '2026-11-03T00:00:00Z' } };
+      answer: { answeredBy: 'human' as const, text: 'X は待ってください。\nY は進めてください。', source: 'slack' as const, answeredAt: '2026-11-03T00:00:00Z' } };
     const legacyText = `A person answered a standalone inquiry. ${JSON.stringify(inquiryAnswer)}`;
     const isAnswer = ['legacy', 'legacy-without-question', 'structured'].includes(format);
     const event = { kind: 'director_message' as const,
@@ -257,7 +516,7 @@ it('preserves a newly accepted director message matching the legacy answer text 
   const targetId = conversationId(owner);
   await fixture.conversations.ensure(owner);
   const inquiryAnswer = { questionId: randomUUID(), question: 'Which goal should wait?',
-    answer: { text: 'Wait for X.', source: 'tui', answeredAt: '2026-11-03T00:00:00Z' } };
+    answer: { answeredBy: 'human' as const, text: 'Wait for X.', source: 'tui', answeredAt: '2026-11-03T00:00:00Z' } };
   const event = { kind: 'director_message' as const, origin: 'director' as const, directorConversationId: conversationId({ kind: 'daemon' }),
     text: `A person answered a standalone inquiry. ${JSON.stringify(inquiryAnswer)}` };
   const eventId = randomUUID();
@@ -284,7 +543,7 @@ it.each(['legacy', 'without-question', 'workspace', 'reassigned-to-workspace', '
     const registration = await registerProject({ globalConfigDirectory: directory, projectDirectory: repository, command: 'manager', managerUsed: true });
     const files = new DaemonPersistedFiles(directory);
     const questionId = randomUUID();
-    const answer = { text: 'X は待ってください。\nY は進めてください。', source: 'slack' as const, answeredAt: '2026-11-03T00:00:00Z' };
+    const answer = { answeredBy: 'human' as const, text: 'X は待ってください。\nY は進めてください。', source: 'slack' as const, answeredAt: '2026-11-03T00:00:00Z' };
     await files.saveStandaloneInquiryAnswer(repository, questionId, 'Which goal should wait?', answer);
     const inboxDirectory = await files.inboxDirectory(repository);
     const [name] = await readdir(inboxDirectory);

@@ -93,6 +93,34 @@ import { ProviderRegistry } from '../infra/providers/index.js';
 import { runAgent } from '../agents/runner.js';
 
 describe('OpenCodeProvider tool naming addendum', () => {
+  it('passes configured read-only external directories without treating them as a writable workspace', async () => {
+    const options = {
+      cwd: '/repos/a', model: 'probe/model', permissionMode: 'full' as const,
+      providerOptions: { opencode: { readonlyDirectories: ['/refs/api'] } },
+    };
+
+    await new OpenCodeProvider().setup({ name: 'coder' }).call('inspect reference', options);
+
+    expect(openCodeMocks.callOpenCode.mock.calls[0]![2]).toMatchObject({ readonlyDirectories: ['/refs/api'] });
+    expect(openCodeMocks.callOpenCode.mock.calls[0]![2]).not.toHaveProperty('workspaceAccess');
+  });
+
+  it.each([undefined, 'manager persona'])('transfers workspace access separately from run context (system=%s)', async (systemPrompt) => {
+    const openCodeWorkspaceAccess = { ownerId: 'workspace-conversation', directories: ['/repos/b', '/repos/c'] };
+    const options = {
+      cwd: '/repos/a', model: 'probe/model', permissionMode: 'full' as const,
+      openCodeExternalDirectories: ['/run/context'], openCodeWorkspaceAccess,
+    };
+
+    await new OpenCodeProvider().setup({ name: 'manager', systemPrompt }).call('inspect workspace', options);
+
+    const forwarded = systemPrompt === undefined
+      ? openCodeMocks.callOpenCode.mock.calls[0]![2]
+      : openCodeMocks.callOpenCodeCustom.mock.calls[0]![3];
+    expect(forwarded).toMatchObject({
+      workspaceAccess: openCodeWorkspaceAccess, externalDirectoryAllowlist: ['/run/context'], permissionMode: 'full',
+    });
+  });
   it.each([{ allowedTools: ['Read'] }, { allowedTools: [] }])('includes explicitly enabled Skill in Phase 1 instructions with tools %j', ({ allowedTools }) => {
     const provider = new OpenCodeProvider();
     const options = { cwd: '/work', executionPhase: 1 as const, providerOptions: { opencode: { skills: { enabled: true } } } };
@@ -104,7 +132,7 @@ describe('OpenCodeProvider tool naming addendum', () => {
     }
   });
   it('uses actual v2 tool names in runtime instructions', () => {
-    vi.stubEnv('TAKT_OPENCODE_VERSION', 'v2');
+
     try {
       const provider = new OpenCodeProvider();
       expect(provider.getRuntimeInstructions(['Bash'])).toContain('shell');
@@ -117,7 +145,7 @@ describe('OpenCodeProvider tool naming addendum', () => {
   });
 
   beforeEach(() => {
-    openCodeMocks.resolveRuntime.mockReset().mockResolvedValue({ generation: 'v1', command: 'opencode', version: '1.18.2' });
+    openCodeMocks.resolveRuntime.mockReset().mockResolvedValue({ command: 'opencode', version: 'opencode v2.0.18' });
     openCodeMocks.callOpenCode.mockReset();
     openCodeMocks.callOpenCodeCustom.mockReset();
     openCodeMocks.callOpenCode.mockResolvedValue({
@@ -375,7 +403,8 @@ describe('OpenCodeProvider tool naming addendum', () => {
           return `allowed tools: ${allowedTools.join(', ')}`;
         },
       );
-      agentRunnerMocks.loadTemplateMock.mockReset().mockReturnValue('template');
+      // Each template renders as its own name so the composed system prompt shows which parts it holds.
+      agentRunnerMocks.loadTemplateMock.mockReset().mockImplementation((name: string) => `[${name}]`);
       agentRunnerMocks.loadProjectConfigMock.mockReset().mockReturnValue({ provider: 'opencode' });
       agentRunnerMocks.loadGlobalConfigMock.mockReset().mockReturnValue({
         language: 'en',
@@ -407,8 +436,14 @@ describe('OpenCodeProvider tool naming addendum', () => {
       expect(onPromptResolved).toHaveBeenCalledTimes(1);
       const call = onPromptResolved.mock.calls[0]?.[0];
       expect(call).toBeDefined();
-      expect(agentRunnerMocks.loadTemplateMock).not.toHaveBeenCalled();
-      expect(call.systemPrompt).toBe('');
+      expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledWith('progress_notes', 'en');
+      expect(agentRunnerMocks.loadTemplateMock).not.toHaveBeenCalledWith(
+        'provider_runtime_system_prompt',
+        expect.anything(),
+        expect.anything(),
+      );
+      // Only the progress notes guidance remains; the runtime addendum is left out.
+      expect(call.systemPrompt).toBe('[progress_notes]');
       expect(agentRunnerMocks.getRuntimeInstructionsMock).toHaveBeenCalledWith([], undefined, undefined, expect.objectContaining({ allowedTools: [] }));
     });
 
@@ -425,15 +460,16 @@ describe('OpenCodeProvider tool naming addendum', () => {
       expect(onPromptResolved).toHaveBeenCalledTimes(1);
       const call = onPromptResolved.mock.calls[0]?.[0];
       expect(call).toBeDefined();
-      expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledTimes(1);
+      expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledWith('progress_notes', 'en');
       expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledWith(
         'provider_runtime_system_prompt',
         'en',
         expect.objectContaining({
-          providerRuntimeInstructions: expect.any(String),
+          providerRuntimeInstructions: 'runtime instructions',
         }),
       );
-      expect(call.systemPrompt).toBe('template');
+      // The guidance is composed ahead of the runtime prompt, which is kept whole.
+      expect(call.systemPrompt).toBe('[progress_notes]\n\n[provider_runtime_system_prompt]');
       expect(agentRunnerMocks.getRuntimeInstructionsMock).toHaveBeenCalledWith(undefined, undefined, undefined, expect.objectContaining({ allowedTools: undefined }));
     });
 
@@ -451,15 +487,15 @@ describe('OpenCodeProvider tool naming addendum', () => {
       expect(onPromptResolved).toHaveBeenCalledTimes(1);
       const call = onPromptResolved.mock.calls[0]?.[0];
       expect(call).toBeDefined();
-      expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledTimes(1);
+      expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledWith('progress_notes', 'en');
       expect(agentRunnerMocks.loadTemplateMock).toHaveBeenCalledWith(
         'provider_runtime_system_prompt',
         'en',
         expect.objectContaining({
-          providerRuntimeInstructions: expect.any(String),
+          providerRuntimeInstructions: 'allowed tools: read, edit, write',
         }),
       );
-      expect(call.systemPrompt).toBe('template');
+      expect(call.systemPrompt).toBe('[progress_notes]\n\n[provider_runtime_system_prompt]');
       expect(agentRunnerMocks.getRuntimeInstructionsMock).toHaveBeenCalledWith(['read', 'edit', 'write'], undefined, undefined, expect.objectContaining({ allowedTools: ['read', 'edit', 'write'] }));
     });
   });

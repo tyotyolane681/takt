@@ -236,6 +236,12 @@ export class GlobalConfigManager {
         parsed.pipeline as { default_branch_prefix?: string; commit_message_template?: string; pr_body_template?: string } | undefined,
       ),
       caccia: parsed.caccia,
+      daemon: parsed.daemon === undefined ? undefined : {
+        remoteWorker: parsed.daemon.remote_worker,
+        builtinWorker: parsed.daemon.builtin_worker === undefined ? undefined : {
+          concurrency: parsed.daemon.builtin_worker.concurrency,
+        },
+      },
       director: parsed.director === undefined ? undefined : {
         slack: parsed.director.slack === undefined ? undefined : {
           channelId: parsed.director.slack.channel_id, allowedUserIds: parsed.director.slack.allowed_user_ids,
@@ -243,7 +249,7 @@ export class GlobalConfigManager {
       },
       manager: parsed.manager === undefined ? undefined : {
         permission: parsed.manager.permission, providerPermissions: parsed.manager.provider_permissions,
-        patrolInterval: parsed.manager.patrol_interval, autoRun: parsed.manager.auto_run, preserveGoalWorktree: parsed.manager.preserve_goal_worktree, workflows: parsed.manager.workflows, notifications: parsed.manager.notifications,
+        patrolInterval: parsed.manager.patrol_interval, refreshIntervalMs: parsed.manager.refresh_interval_ms, autoRun: parsed.manager.auto_run, preserveGoalWorktree: parsed.manager.preserve_goal_worktree, workflows: parsed.manager.workflows, runtimeAssignments: parsed.manager.runtime_assignments, notifications: parsed.manager.notifications,
       },
       merge: parsed.merge,
       assistant: normalizeAssistantConfig(parsed.assistant),

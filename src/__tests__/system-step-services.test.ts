@@ -2542,7 +2542,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge failed', 'fatal: refusing to merge unrelated histories');
       }
       return '';
@@ -2569,7 +2569,7 @@ describe('DefaultSystemStepServices', () => {
     );
     expect(mockExecFileSync).toHaveBeenCalledWith(
       'git',
-      ['merge', 'refs/remotes/origin/improve'],
+      ['merge', '--ff', '--no-edit', 'refs/remotes/origin/improve'],
       expect.any(Object),
     );
   });
@@ -2765,7 +2765,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
       return '';
@@ -2802,7 +2802,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
       return '';
@@ -2841,7 +2841,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
       if (argsArr[0] === 'merge' && argsArr[1] === '--abort') {
@@ -2938,7 +2938,7 @@ describe('DefaultSystemStepServices', () => {
       (args) => args[0] === 'fetch' && args[1] === '/repo' && args[2] === 'refs/remotes/origin/improve:refs/remotes/origin/improve',
     );
     const baseMerge = findGitCallIndex(
-      (args) => args[0] === 'merge' && args[1] === 'refs/remotes/origin/improve',
+      (args) => args[0] === 'merge' && args[1] === '--ff',
     );
     expect(headFetchProject).toBeGreaterThanOrEqual(0);
     expect(headFetchProject).toBeLessThan(headFetchWorktree);
@@ -3078,7 +3078,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
       return '';
@@ -3131,7 +3131,7 @@ describe('DefaultSystemStepServices', () => {
     });
     expect(mockAgentCall).not.toHaveBeenCalled();
     expect(findGitCallIndex((args) => args[0] === 'merge' && args[1] === '--ff-only')).toBeGreaterThanOrEqual(0);
-    expect(findGitCallIndex((args) => args[0] === 'merge' && args[1] === 'refs/remotes/origin/improve')).toBeGreaterThanOrEqual(0);
+    expect(findGitCallIndex((args) => args[0] === 'merge' && args[1] === '--ff')).toBeGreaterThanOrEqual(0);
   });
 
   it('runs resolve_conflicts_with_ai on a PR-scoped clone when cwd is not on the PR head branch', async () => {
@@ -3149,7 +3149,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
       return '';
@@ -3207,7 +3207,7 @@ describe('DefaultSystemStepServices', () => {
     let baseMergeCalls = 0;
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         baseMergeCalls += 1;
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
@@ -3258,7 +3258,7 @@ describe('DefaultSystemStepServices', () => {
     let baseMergeCalls = 0;
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         baseMergeCalls += 1;
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
@@ -3332,7 +3332,7 @@ describe('DefaultSystemStepServices', () => {
     });
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
       if (argsArr[0] === 'merge' && argsArr[1] === '--abort') {
@@ -3379,7 +3379,7 @@ describe('DefaultSystemStepServices', () => {
     let conflictMergeCalls = 0;
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         conflictMergeCalls += 1;
         throw createCommandError('merge conflict', 'CONFLICT (content): Merge conflict in src/file.ts');
       }
@@ -3430,7 +3430,7 @@ describe('DefaultSystemStepServices', () => {
     let mergeBaseCalls = 0;
     mockExecFileSync.mockImplementation((_cmd, args) => {
       const argsArr = args as string[];
-      if (argsArr[0] === 'merge' && argsArr[1] === 'refs/remotes/origin/improve') {
+      if (argsArr[0] === 'merge' && argsArr[1] === '--ff') {
         mergeBaseCalls += 1;
         if (mergeBaseCalls === 1) {
           throw createCommandError('merge in progress', 'fatal: You have not concluded your merge (MERGE_HEAD exists)');
@@ -3511,6 +3511,27 @@ describe('DefaultSystemStepServices', () => {
     expect(result).toEqual({ success: true, failed: false });
     expect(mockMergePr).toHaveBeenCalledWith(42, '/repo', undefined, headSha,
       ...(preserveHeadBranch ? [{ deleteBranch: false }] : []));
+  });
+
+  it('does not merge if the clone HEAD differs from the configured verified SHA', async () => {
+    const verifiedHead = 'a'.repeat(40);
+    mockExecFileSync.mockReturnValue('b'.repeat(40));
+    const services = new DefaultSystemStepServices({
+      cwd: '/repo/clone', projectCwd: '/repo', task: 'Merge verified head',
+      prExecutionContext: {
+        prNumber: 42, headBranch: 'feature/pr', baseBranch: 'main', headSha: verifiedHead,
+        headRepositoryUrl: '/repo', headRepositoryPushUrls: ['/repo'],
+      },
+    });
+
+    const result = await services.executeEffect(
+      { type: 'merge_pr', pr: 42, head_sha: '{context:wait_ci.status.headSha}' },
+      { pr: 42, head_sha: verifiedHead },
+      {} as never,
+    );
+
+    expect(result).toMatchObject({ success: false });
+    expect(mockMergePr).not.toHaveBeenCalled();
   });
 
   it('returns failed merge_pr effect results with provider errors', async () => {

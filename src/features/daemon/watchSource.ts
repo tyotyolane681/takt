@@ -20,8 +20,8 @@ import { DaemonPersistedFiles, type DaemonInquiryOwner } from '../../infra/daemo
 import type { ManagerPatrolTarget } from './patrols.js';
 import { WatchGoalReader } from './watchers/goalReader.js';
 import type { GoalQuestion } from '../../infra/goals/schema.js';
-import { publishPendingInquiryAnswers } from './pendingInquiryAnswers.js';
-import { isGoalPatrolCandidate } from '../../infra/goals/activity.js';
+import { publishPendingGoalAnswers, publishPendingInquiryAnswers, type PendingGoalAnswer } from './pendingInquiryAnswers.js';
+import { isGoalFinished, isGoalPatrolCandidate } from '../../infra/goals/activity.js';
 
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -54,7 +54,7 @@ export class FileDaemonWatchSource implements DaemonWatchSource {
         goalReadFailed = true;
         this.onError(error);
       }, this.goalReader)) {
-        if (goal.status !== 'completed' && goal.executionStatus !== 'aborted') return true;
+        if (!isGoalFinished(goal)) return true;
       }
       // 読取失敗ではゴールの終了を確認できないため、daemon を維持する。
       if (goalReadFailed) return true;
@@ -83,7 +83,7 @@ export class FileDaemonWatchSource implements DaemonWatchSource {
     for await (const project of this.projects()) {
       try {
         for (const task of await readWatchTasks(project.repositoryDirectory)) {
-          if (task.status !== 'running' || task.goal_id === undefined) continue;
+          if (task.status !== 'running' || task.goal_id === undefined || task.remote_assignment !== undefined) continue;
           targets.push({ targetId: digest([project.repositoryDirectory, task.name]),
             generation: digest([task.run_slug, task.execution_id, task.owner_pid, task.owner_start_time]), conversationId: project.conversationId,
             task: { repositoryDirectory: project.repositoryDirectory, goalId: task.goal_id, taskName: task.name,
@@ -151,18 +151,26 @@ export class FileDaemonWatchSource implements DaemonWatchSource {
 
   async inquiries(): Promise<void> {
     const present = new Set<string>();
+    const pendingGoalAnswers: PendingGoalAnswer[] = [];
     for await (const notice of this.inquiryNotices()) {
+      if (notice.target.goalId !== null && notice.question.answerPublicationPending === true) {
+        pendingGoalAnswers.push({ repositoryDirectory: notice.target.repositoryDirectory, goalId: notice.target.goalId, question: notice.question });
+      }
       const key = JSON.stringify([notice.conversationId, notice.target, notice.question.id]);
       present.add(key);
       const version = digest(notice.question);
       if (this.inquiriesSeen.get(key) !== version) {
         if (this.inquiriesInitialized) await this.publish(notice);
+        if (notice.target.goalId !== null && (this.inquiriesInitialized || notice.question.status === 'pending')) {
+          await this.publish({ ...notice, conversationId: conversationId({ kind: 'daemon' }) });
+        }
         this.inquiriesSeen.set(key, version);
       }
     }
     this.inquiriesInitialized = true;
     for (const key of this.inquiriesSeen.keys()) if (!present.has(key)) this.inquiriesSeen.delete(key);
     await this.publishPendingAnswers();
+    await publishPendingGoalAnswers(this.conversations.routing.directory, pendingGoalAnswers, this.onError);
   }
 
   private async publishPendingAnswers(): Promise<void> {
@@ -184,9 +192,11 @@ export class FileDaemonWatchSource implements DaemonWatchSource {
       try {
         for await (const goal of readWatchGoals(project.repositoryDirectory, this.onError, this.goalReader)) {
           await this.directorChanged(project.conversationId, project.repositoryDirectory, goal.id, { status: goal.status, executionStatus: goal.executionStatus,
+            questionRoute: goal.questionRoute,
             blockedNotifications: goal.blockedNotifications,
+            pendingQuestions: (goal.questions ?? []).filter((question) => question.status === 'pending').map(({ id, recipient, questionType }) => ({ id, recipient, questionType })),
             pendingInquiries: (goal.questions ?? []).filter((question) => question.status === 'pending' && question.recipient === 'human').map((question) => question.id).sort() },
-          goal.status === 'completed' || goal.executionStatus === 'aborted');
+          isGoalFinished(goal));
           for (const question of goal.questions ?? []) {
             yield { conversationId: project.conversationId, target: { goalId: goal.id, repositoryDirectory: project.repositoryDirectory }, question };
           }
@@ -243,7 +253,8 @@ export class FileDaemonWatchSource implements DaemonWatchSource {
         }
         targets.push({ targetId: projectKey(project.repositoryDirectory), generation: digest(pending.map((task) => [task.name, task.created_at])),
           conversationId: project.conversationId, repositoryDirectory: project.repositoryDirectory,
-          autoRun: projectConfig.manager?.auto_run ?? global.manager?.auto_run ?? true, runnablePending: true, owner, launching,
+          autoRun: projectConfig.manager?.auto_run ?? global.manager?.auto_run ?? true,
+          runnablePending: global.daemon?.builtin_worker?.concurrency !== 0 && pending.some((task) => task.waiting_reason === undefined), owner, launching,
           pendingSince: pending.map((task) => task.created_at).sort()[0]! });
       } catch (error) { this.onError(error); }
     }

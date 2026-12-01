@@ -55,6 +55,8 @@ export interface StreamToolResultEventData {
   completedToolIds?: readonly string[];
   content: string;
   isError: boolean;
+  /** The provider confirmed that a native file change completed. */
+  fileChangeApplied?: true;
 }
 
 export interface StreamToolOutputEventData {
@@ -98,6 +100,8 @@ export interface StreamContextCompactedEventData {
 
 export interface StreamResultEventData {
   result: string;
+  /** Provider-confirmed visible assistant text from an incomplete turn, never diagnostics. */
+  partialOutput?: string;
   sessionId: string;
   success: boolean;
   error?: string;

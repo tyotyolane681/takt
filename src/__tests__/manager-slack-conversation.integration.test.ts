@@ -7,6 +7,7 @@ import { SlackInquiryBindings } from '../infra/slack/inquiryBindings.js';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { createDaemonSlackPorts } from '../features/daemon/slackPorts.js';
+import { ManagerImageAttachments } from '../features/manager/imageAttachments.js';
 import { createDaemonConversationInput } from '../features/manager/daemonConversationPort.js';
 import { createTuiConversationPort } from '../features/manager/tuiConversationPort.js';
 import { createSlackClient, type SlackEvent } from '../infra/slack/client.js';
@@ -34,11 +35,11 @@ import { DaemonNotifications } from '../infra/daemon/notifications.js';
 import { registerProject } from '../infra/config/global/projectRegistry.js';
 import { createWatchSource } from './helpers/daemon-watch-source.js';
 
-const sdk = vi.hoisted(() => ({ on: vi.fn(), start: vi.fn(), disconnect: vi.fn(), post: vi.fn() }));
+const sdk = vi.hoisted(() => ({ on: vi.fn(), start: vi.fn(), disconnect: vi.fn(), post: vi.fn(), update: vi.fn() }));
 vi.mock('@slack/socket-mode', () => ({ LogLevel: { ERROR: 'error' }, SocketModeClient: class {
   on = sdk.on; start = sdk.start; disconnect = sdk.disconnect;
 } }));
-vi.mock('@slack/web-api', () => ({ WebClient: class { chat = { postMessage: sdk.post }; } }));
+vi.mock('@slack/web-api', () => ({ WebClient: class { chat = { postMessage: sdk.post, update: sdk.update }; } }));
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -61,6 +62,7 @@ let admitted: Map<string, Admission>;
 beforeEach(async () => {
   vi.clearAllMocks();
   sdk.start.mockResolvedValue(undefined); sdk.disconnect.mockResolvedValue(undefined);
+  sdk.update.mockResolvedValue({ ok: true });
   sdk.post.mockImplementation(async () => ({ ok: true, ts: `posted-${sdk.post.mock.calls.length}` }));
   events = []; items = []; sequence = 0; admitted = new Map(); beforeSave = async () => {};
   ingress = {
@@ -74,17 +76,21 @@ beforeEach(async () => {
       return receipt;
     }),
     control: vi.fn().mockResolvedValue({ kind: 'interrupted' }),
-    snapshot: vi.fn(async (): Promise<ConversationSnapshot> => ({ ...version, operationId, generation: 5,
-      transferId: randomUUID(), conversationId: id, mode: 'initial', cancel: vi.fn(), complete: vi.fn(),
-      turnState: { version: 1, assignment, session: { provider: 'mock', model: null, sessionId: 'same-session' }, revision: 4, pending: { revision: 4, repositoryDirectory, summary: { objective: 'work', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] } }, approval: null },
-      items: (async function* () { yield* items; })() })),
+    snapshot: vi.fn<DaemonIngress['snapshot']>(async (_id, request) => {
+      const snapshot: ConversationSnapshot = { ...version, operationId, generation: 5,
+        transferId: randomUUID(), conversationId: id, mode: 'initial', cancel: vi.fn(), complete: vi.fn(),
+        turnState: { version: 1, assignment, session: { provider: 'mock', model: null, sessionId: 'same-session' }, revision: 4, pending: { revision: 4, repositoryDirectory, summary: { objective: 'work', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] } }, approval: null },
+        items: (async function* () { yield* items; })() };
+      request?.capture?.(snapshot);
+      return snapshot;
+    }),
   };
-  input = createDaemonConversationInput({ ingress, resolveAssignment: async (selected) => selected });
+  input = createDaemonConversationInput({ configDirectory: process.env.TAKT_CONFIG_DIR!, images: new ManagerImageAttachments({ hasImageReference: async () => false }), onImageCleanupError: (error: unknown) => { throw error; }, ingress, resolveAssignment: async (selected) => selected });
   slack = await createDaemonSlackPorts({ configDirectory: process.env.TAKT_CONFIG_DIR!, input,
     repositories: [{ repositoryDirectory, resolveAssignment: async () => assignment, channelId: 'C1', allowedUserIds: ['U1', 'U2'], language: 'en' }],
     tokens: { appToken: 'fake-app', botToken: 'fake-bot' }, clientFactory: createSlackClient });
 });
-afterEach(async () => { await slack.close(); input.close(); });
+afterEach(async () => { await slack.close(); await input.close(); });
 function message(text: string, ts = '1700000000.000002', extra: Record<string, unknown> = {}): SlackEvent {
   return { type: 'events_api', body: { team_id: 'T1', event: { type: 'message', channel: 'C1', user: 'U1',
     ts, thread_ts: '1700000000.000001', text, ...extra } } };
@@ -117,7 +123,7 @@ it.each([
     : { kind: 'workspace' as const, workspaceId: workspace.id };
   const errors = vi.fn();
   const conversations = new DaemonConversations(new ConversationStateStore(configDirectory), new DaemonRouting(configDirectory),
-    new DaemonNotifications(configDirectory), async () => {}, errors);
+    new DaemonNotifications(configDirectory), async () => {}, errors, { readTurns: async () => [] });
   const client = createSlackClient({ appToken: 'fake-app', botToken: 'fake-bot' });
   const port = createSlackConversationPort({ repositoryDirectory: repository, configDirectory,
     resolveAssignment: async () => workspace === undefined
@@ -204,9 +210,13 @@ it.each(['unchanged', 'removed', 'empty'] as const)('posts an MCP-created standa
       selected = { ...owner, name: current.name, repositoryDirectories: [...current.repositoryDirectories] };
       channelAssignment = { kind: 'repository', repositoryDirectory: repositories[1]!, repositoryDirectories: [repositories[1]!] };
     }
-    vi.mocked(ingress.snapshot).mockImplementation(async (conversation) => ({ ...base, conversationId: conversation,
-      turnState: { ...base.turnState, assignment: selected }, transferId: randomUUID(),
-      items: (async function* () { if (conversation === workspaceId) yield { kind: 'inquiry' as const, inquiry: { target, question } }; })() }));
+    vi.mocked(ingress.snapshot).mockImplementation(async (conversation, request) => {
+      const snapshot: ConversationSnapshot = { ...base, conversationId: conversation,
+        turnState: { ...base.turnState, assignment: selected }, transferId: randomUUID(),
+        items: (async function* () { if (conversation === workspaceId) yield { kind: 'inquiry' as const, inquiry: { target, question } }; })() };
+      request?.capture?.(snapshot);
+      return snapshot;
+    });
     beforeSave = async (event) => {
       if (event.event.kind !== 'inquiry_answer') throw new Error('Expected a question answer');
       expect(await answerConversationInquiry(event.event.command, selected, configDirectory, { signal: new AbortController().signal,
@@ -255,7 +265,7 @@ it('accepts Slack and TUI commands and reads and interrupts while another save i
   const opened = await input.open(selected, { deliver: async () => ({ kind: 'delivered' }) });
   await emit(message('next', '1700000000.000003'));
   expect(await input.submit({ attachmentId: opened.attachmentId, requestId: 'approve', speaker: selected.speaker,
-    command: { kind: 'approve_summary', revision: 4 } })).toMatchObject({ kind: 'accepted' });
+    command: { kind: 'approve_summary', revision: 4, conversationId: id } })).toMatchObject({ kind: 'accepted' });
   expect((await input.snapshot(opened.attachmentId)).operationId).toBe(operationId);
   await input.submit({ attachmentId: opened.attachmentId, requestId: 'stop', speaker: selected.speaker,
     command: { kind: 'abort_turn', operationId, generation: 5 } });
@@ -302,12 +312,22 @@ it('posts inquiry changes from delivery and routes a bound reply through a lazy 
     questionId: question.id, answer: { text: '80' }, source: 'slack' } });
   expect(sdk.post).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: parentTs }));
 });
-it('keeps approval revision and conversation identity through a Slack button', async () => {
+it.each(['approve_summary', 'dismiss_summary'] as const)('keeps revision and conversation identity through a Slack %s button', async (kind) => {
   await emit({ type: 'interactive', body: { type: 'block_actions', team: { id: 'T1' }, channel: { id: 'C1' }, user: { id: 'U1' },
     container: { type: 'message', channel_id: 'C1', message_ts: 'proposal' }, message: { ts: 'proposal', thread_ts: 'origin' },
-    actions: [{ type: 'button', action_id: 'takt_goal_approve', value: JSON.stringify({ conversationId: id, revision: 4 }) }] } });
-  expect(events[0]!.event).toMatchObject({ kind: 'human_command', command: { kind: 'approve_summary', revision: 4, requirePending: true } });
+    actions: [{ type: 'button', action_id: kind === 'approve_summary' ? 'takt_goal_approve' : 'takt_goal_dismiss', value: JSON.stringify({ conversationId: id, revision: 4 }) }] } });
+  expect(events).toHaveLength(1);
+  expect(events[0]!.event).toMatchObject({ kind: 'human_command', command: { kind, revision: 4, conversationId: id,
+    ...(kind === 'approve_summary' ? { requirePending: true } : {}) } });
   expect(sdk.post).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: 'origin' }));
+});
+it.each(['takt_goal_approve', 'takt_goal_dismiss'])('rejects a Slack %s button for another conversation before admission', async (actionId) => {
+  const foreign = conversationId({ kind: 'repository', repositoryDirectory: '/other' });
+  await emit({ type: 'interactive', body: { type: 'block_actions', team: { id: 'T1' }, channel: { id: 'C1' }, user: { id: 'U1' },
+    container: { type: 'message', channel_id: 'C1', message_ts: 'proposal' }, message: { ts: 'proposal', thread_ts: 'origin' },
+    actions: [{ type: 'button', action_id: actionId, value: JSON.stringify({ conversationId: foreign, revision: 4 }) }] } });
+  expect(events).toEqual([]);
+  expect(ingress.accept).not.toHaveBeenCalled();
 });
 it('reports failed persistence without claiming business acceptance or retrying', async () => {
   vi.mocked(ingress.accept).mockResolvedValueOnce({ kind: 'rejected', reason: 'storage' });
@@ -352,8 +372,12 @@ it('checks the operation repository for standalone workspace inquiries on delive
     await portB.delivery.deliver(workspaceId, { kind: 'inquiry', target, question }, version);
     expect(sdk.post).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'CB' }));
     const base = await ingress.snapshot(id); items = [{ kind: 'inquiry', inquiry: { target, question } }];
-    vi.mocked(ingress.snapshot).mockImplementation(async () => ({ ...base, conversationId: workspaceId, transferId: randomUUID(),
-      turnState: { ...base.turnState, assignment: workspace }, items: (async function* () { yield* items; })() }));
+    vi.mocked(ingress.snapshot).mockImplementation(async (_id, request) => {
+      const snapshot: ConversationSnapshot = { ...base, conversationId: workspaceId, transferId: randomUUID(),
+        turnState: { ...base.turnState, assignment: workspace }, items: (async function* () { yield* items; })() };
+      request?.capture?.(snapshot);
+      return snapshot;
+    });
     await new SlackInquiryBindings(configDirectory, repositories[0]!).save({ channelId: 'CA', parentTs: 'forged', target, questionId: question.id });
     await portA.receive({ teamId: 'T1', userId: 'U1', channelId: 'CA', parentTs: 'forged' }, 'answer');
     expect(events).toEqual([]);

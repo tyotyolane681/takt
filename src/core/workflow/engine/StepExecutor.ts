@@ -8,6 +8,7 @@ import { reportInputEntries } from '../../models/workflow-report-input.js';
  */
 
 import { existsSync, writeFileSync } from 'node:fs';
+import { redactExecutionSecrets } from '../../../shared/utils/execution-secrets.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { renderPhaseContext, stripPhaseContext } from '../../../shared/prompts/phase-context.js';
 import type {
@@ -48,7 +49,7 @@ import { InstructionBuilder } from '../instruction/InstructionBuilder.js';
 import { extractReportReferences } from '../instruction/report-reference.js';
 import { getReportFiles } from '../output-contract-files.js';
 import { classifyReportRelativePath } from '../../models/reserved-report-names.js';
-import type { DeclaredReportInputs, InjectedReport, Phase1ReportInputs, PreparedInstruction, ReportReferenceObserver } from '../instruction/prepared-instruction.js';
+import type { DeclaredReportInputs, InjectedReport, Phase1ReportInputs, PreparedStepInstruction, ReportReferenceObserver } from '../instruction/prepared-instruction.js';
 import { Phase1ReportInputTracker } from '../instruction/report-inputs.js';
 import type {
   DynamicFacetSelectionContext,
@@ -100,6 +101,7 @@ import type { InstructionBuildTransaction } from './instruction-build-transactio
 import { evaluatePostExecutionRules } from './post-execution-rule-evaluator.js';
 import type { PullRequestContext } from '../pr-context.js';
 import type { TaskReviewScope } from '../review-scope.js';
+import { composeRecoveryInstruction } from '../progress-notes.js';
 import { requireWorkflowResumeStackSnapshot } from '../run/resume-point.js';
 import {
   completeObservedPhase1Attempt,
@@ -152,6 +154,8 @@ import {
   savePhase1ExecutionLog,
   type Phase1ExecutionLogReference,
 } from '../phase1-execution-log.js';
+import { runQualityGates } from '../quality-gates/qualityGateRunner.js';
+import type { CommandQualityGateEvidence, RunQualityGatesOptions } from '../quality-gates/types.js';
 
 const log = createLogger('step-executor');
 
@@ -194,6 +198,7 @@ function buildCompanionExecutionUnitKey(input: {
 }
 
 export interface StepExecutorDeps {
+  readonly goalSpecificationPaths?: readonly string[];
   readonly reportReferenceObserver?: ReportReferenceObserver;
   readonly optionsBuilder: OptionsBuilder;
   readonly getCwd: () => string;
@@ -234,6 +239,7 @@ export interface StepExecutorDeps {
   readonly structuredOutputNormalizers: StructuredOutputNormalizerRegistry;
   readonly abortSignal?: AbortSignal;
   readonly getAbortSignal?: () => AbortSignal | undefined;
+  readonly runWithoutInactivityTimeout?: RunQualityGatesOptions['runWithoutInactivityTimeout'];
   readonly executionProvider: WorkflowEngineOptions['provider'];
   readonly executionModel: WorkflowEngineOptions['model'];
   readonly internalAgentSeats?: import('../../models/config-types.js').InternalAgentSeats;
@@ -293,8 +299,11 @@ export interface StepExecutorDeps {
 export interface PreparedNormalStepExecution {
   readonly executableStep: AgentWorkflowStep;
   readonly phase1Instruction: string;
+  readonly instructionWithoutLiveIntervention: string;
   readonly injectedReports: readonly InjectedReport[];
+  readonly requiredReferenceContents?: readonly string[];
   readonly reportInputs?: Phase1ReportInputs;
+  readonly reviewScope: TaskReviewScope;
   readonly priorStepResponseText?: string;
   readonly stepIteration: number;
   readonly liveInterventionDelivery?: PreparedLiveInterventionDelivery;
@@ -344,6 +353,7 @@ export class StepExecutor {
   async completeReviewerResponse(input: {
     readonly step: AgentWorkflowStep;
     readonly originalInstruction: string;
+    readonly getReviewRequirementsInstruction: () => string;
     readonly initialResponse: AgentResponse;
     readonly executeRetry: (
       instruction: string,
@@ -365,9 +375,6 @@ export class StepExecutor {
     const language = this.deps.getLanguage() ?? 'en';
     const assignment = workflowMeta.context?.assignment;
     const phase1Context = assignment === undefined ? undefined : renderPhaseContext(assignment, 1, language).trimStart();
-    const reviewRequirements = phase1Context !== undefined
-      ? stripPhaseContext(input.originalInstruction, phase1Context)
-      : input.originalInstruction;
     const priorJudgeGapPaths = new Set<string>();
     const result = await runCompletionRetryEpisode({
       config,
@@ -399,6 +406,10 @@ export class StepExecutor {
         }
       },
       judge: async (reviewResponse, attemptIndex) => {
+        const requirementsInstruction = input.getReviewRequirementsInstruction();
+        const reviewRequirements = phase1Context !== undefined
+          ? stripPhaseContext(requirementsInstruction, phase1Context)
+          : requirementsInstruction;
         const judgeStep = buildCompletionRetryJudgeStep({
           reviewerStepName: input.step.name,
           internalAgentSeats: this.deps.internalAgentSeats,
@@ -678,6 +689,9 @@ export class StepExecutor {
   }
 
   async completeCompanionReview(input: {
+    readonly phase1Instruction: string;
+    /** Accumulated Phase 1 and follow-up instructions, excluding replaceable live history. */
+    readonly phase1RecoveryInstruction: string;
     readonly eventStep: WorkflowStep;
     readonly executableStep: AgentWorkflowStep;
     readonly state: WorkflowState;
@@ -691,7 +705,7 @@ export class StepExecutor {
     readonly phase1LogSource?: string;
     readonly onSingleFixSettled?: () => void;
     readonly abortSignal: AbortSignal | undefined;
-    readonly afterPhase1Response?: (response: AgentResponse) => Promise<CompanionFollowUpResult>;
+    readonly afterPhase1Response?: (response: AgentResponse, recoveryInstruction: string) => Promise<CompanionFollowUpResult>;
     readonly recordUsage?: (
       success: boolean,
       usage: AgentResponse['providerUsage'],
@@ -708,6 +722,7 @@ export class StepExecutor {
           usage,
         );
       });
+    let phase1RecoveryInstruction = input.phase1RecoveryInstruction;
     const fixResult = await runCompanionFixPolicy({
       policy: fixPolicy,
       initialResponse: input.initialResponse,
@@ -732,10 +747,15 @@ export class StepExecutor {
           phaseAttempts.set(recoveryAttempt.sequence, created);
           return created;
         };
+        phase1RecoveryInstruction = composeRecoveryInstruction(
+          phase1RecoveryInstruction,
+          this.buildPhase1FollowUpInstruction(attempt.instruction, attempt.options),
+        );
+        const followUpInstruction = this.appendLiveInterventionInstruction(phase1RecoveryInstruction, undefined);
         const recovery = await runPhase1WithEmptyRecovery({
           workflowMeta: attempt.options.workflowMeta,
           language: attempt.options.language,
-          instruction: this.buildPhase1FollowUpInstruction(attempt.instruction, attempt.options),
+          instruction: followUpInstruction,
           initialSessionId: attempt.sessionId,
           execute: async (recoveryAttempt) => {
             const phaseAttempt = resolvePhaseAttempt(recoveryAttempt);
@@ -756,7 +776,13 @@ export class StepExecutor {
                 execute: (instruction, sessionId, onPromptResolved) => executeAgent(
                   input.executableStep.persona,
                   instruction,
-                  { ...attempt.options, sessionId, onPromptResolved },
+                  {
+                    ...attempt.options,
+                    progressNotesInstruction: input.phase1Instruction,
+                    progressNotesRecoveryInstruction: composeRecoveryInstruction(followUpInstruction, instruction),
+                    sessionId,
+                    onPromptResolved,
+                  },
                 ),
                 onPhaseStart: (...args) => {
                   promptResolvedAttempts.add(phaseAttempt.sequence);
@@ -858,7 +884,7 @@ export class StepExecutor {
           recordUsage(false, normalizedResponse.providerUsage);
           return { kind: 'normal_follow_up', response: normalizedResponse };
         }
-        const responseAfterLiveIntervention = await afterPhase1Response(normalizedResponse);
+        const responseAfterLiveIntervention = await afterPhase1Response(normalizedResponse, phase1RecoveryInstruction);
         recordUsage(
           responseAfterLiveIntervention.response.status === 'done',
           responseAfterLiveIntervention.response.providerUsage,
@@ -1066,7 +1092,7 @@ export class StepExecutor {
   ): string {
     const absPath = join(resolveReportDirectory(this.deps.getCwd(), directory), filename);
     transaction?.recordSnapshotWrite(absPath);
-    writeFileSync(absPath, content, 'utf-8');
+    writeFileSync(absPath, redactExecutionSecrets(content), 'utf-8');
     return join(directory, filename);
   }
 
@@ -1206,17 +1232,18 @@ export class StepExecutor {
       step: executableStep.name,
       phase: 1,
     }, executableStep.engineSynthesized === true);
+    const instructionWithoutLiveIntervention = this.buildPhase1Instruction(instruction.text, executableStep, runtime);
     return {
       executableStep,
+      instructionWithoutLiveIntervention,
       // Without a prepared delivery, resolve history after the final pending check in runNormalStep.
       phase1Instruction: liveInterventionDelivery === undefined
-        ? this.buildPhase1Instruction(instruction.text, executableStep, runtime)
-        : this.appendLiveInterventionInstruction(
-            this.buildPhase1Instruction(instruction.text, executableStep, runtime),
-            liveInterventionDelivery,
-          ),
+        ? instructionWithoutLiveIntervention
+        : this.appendLiveInterventionInstruction(instructionWithoutLiveIntervention, liveInterventionDelivery),
       injectedReports: instruction.injectedReports,
+      requiredReferenceContents: instruction.requiredReferenceContents,
       reportInputs: instruction.reportInputs,
+      reviewScope: instruction.reviewScope,
       ...(state.lastOutput?.content !== undefined ? { priorStepResponseText: state.lastOutput.content } : {}),
       stepIteration,
       ...(liveInterventionDelivery === undefined ? {} : { liveInterventionDelivery }),
@@ -1248,7 +1275,7 @@ export class StepExecutor {
     );
     return liveInstruction.length === 0
       ? instruction
-      : [instruction, liveInstruction].join('\n\n');
+      : composeRecoveryInstruction(instruction, liveInstruction);
   }
 
   /**
@@ -1433,18 +1460,6 @@ export class StepExecutor {
   }
 
   /** Build Phase 1 instruction from template */
-  buildInstruction(
-    step: WorkflowStep,
-    stepIteration: number,
-    state: WorkflowState,
-    task: string,
-    maxSteps: number | 'infinite',
-    fallbackContext?: FallbackContext,
-    transaction?: InstructionBuildTransaction,
-  ): string {
-    return this.prepareInstruction(step, stepIteration, state, task, maxSteps, fallbackContext, transaction).text;
-  }
-
   recordReportGeneration(
     reportDir: string,
     reportName: string,
@@ -1538,13 +1553,18 @@ export class StepExecutor {
     maxSteps: number | 'infinite',
     fallbackContext?: FallbackContext,
     transaction?: InstructionBuildTransaction,
-  ): PreparedInstruction {
+    parallelRetry?: { readonly gateFailure?: AgentResponse },
+  ): PreparedStepInstruction {
     const suppressPreviousResponse = state.pendingFallback !== undefined
       && (state.lastOutput?.status === 'error' || state.lastOutput?.status === 'rate_limited');
     const includePreviousResponse = !suppressPreviousResponse;
     if (includePreviousResponse) {
       this.ensurePreviousResponseSnapshot(state, step.name, stepIteration, transaction);
     }
+    const previousOutput = includePreviousResponse ? getPreviousOutput(state) : undefined;
+    const parallelGateFailure = parallelRetry?.gateFailure;
+    const usePreviousOutput = parallelGateFailure === undefined
+      && (parallelRetry === undefined || previousOutput?.beforeReportGateFailed !== true);
     const policySnapshot = this.writeFacetSnapshot(
       'policy',
       step.name,
@@ -1595,15 +1615,17 @@ export class StepExecutor {
     const resumeReportConsumerKey = buildResumeReportConsumerKeyFromStack(
       this.deps.getCurrentWorkflowStack?.() ?? [],
     );
+    const reviewScope = this.deps.getReviewScope();
     const instruction = new InstructionBuilder(step, {
       task,
+      goalSpecificationPaths: this.deps.goalSpecificationPaths,
       iteration: state.iteration,
       maxSteps,
       stepIteration,
       cwd: this.deps.getCwd(),
       projectCwd: this.deps.getProjectCwd(),
       userInputs: state.userInputs,
-      previousOutput: includePreviousResponse ? getPreviousOutput(state) : undefined,
+      previousOutput: usePreviousOutput ? previousOutput : parallelGateFailure,
       reportDir,
       reportsRootDir,
       resumeReportConsumerKey,
@@ -1617,7 +1639,7 @@ export class StepExecutor {
       isUnavailableReportPath,
       retryNote: this.deps.getRetryNote(),
       prContext: this.deps.getPrContext?.(),
-      reviewScope: this.deps.getReviewScope(),
+      reviewScope,
       policyContents: policySnapshot
         ? policySnapshot.content.map((content) => ({ content, sourcePath: policySnapshot.sourcePath }))
         : step.policyContents,
@@ -1626,7 +1648,7 @@ export class StepExecutor {
         ? knowledgeSnapshot.content.map((content) => ({ content, sourcePath: knowledgeSnapshot.sourcePath }))
         : step.knowledgeContents,
       knowledgeSourcePath: knowledgeSnapshot?.sourcePath,
-      previousResponseSourcePath: includePreviousResponse
+      previousResponseSourcePath: includePreviousResponse && usePreviousOutput
         ? state.previousResponseSourcePath
         : undefined,
       fallbackContext,
@@ -1653,7 +1675,7 @@ export class StepExecutor {
         })),
       );
     }
-    return instruction;
+    return { ...instruction, reviewScope };
   }
 
   savePhase1ExecutionLog(
@@ -1691,6 +1713,7 @@ export class StepExecutor {
     reportInputs?: Phase1ReportInputs,
     onReportWritten?: (reportName: string) => void,
     phase1ExecutionLog?: Phase1ExecutionLogReference,
+    beforeReportGateEvidence?: readonly CommandQualityGateEvidence[],
   ): Promise<AgentResponse> {
     let nextResponse = response;
 
@@ -1738,6 +1761,7 @@ export class StepExecutor {
             injectedReports,
             reportInputs,
             phase1ExecutionLog,
+            beforeReportGateEvidence,
           },
           (reportName) => {
             writtenReports.add(reportName);
@@ -1867,7 +1891,7 @@ export class StepExecutor {
     task: string,
     maxSteps: number | 'infinite',
     updatePersonaSession: (persona: string, sessionId: string | undefined) => void,
-    prebuiltInstruction?: PreparedInstruction,
+    prebuiltInstruction?: PreparedStepInstruction,
     runtime?: RuntimeStepResolution,
     preparedExecution?: PreparedNormalStepExecution,
   ): Promise<StepRunResult> {
@@ -1887,10 +1911,17 @@ export class StepExecutor {
         task,
         maxSteps,
       )
-      : { text: preparedExecution.phase1Instruction, injectedReports: preparedExecution.injectedReports, reportInputs: preparedExecution.reportInputs };
+      : {
+        text: preparedExecution.phase1Instruction,
+        injectedReports: preparedExecution.injectedReports,
+        requiredReferenceContents: preparedExecution.requiredReferenceContents,
+        reportInputs: preparedExecution.reportInputs,
+        reviewScope: preparedExecution.reviewScope,
+      };
     const instruction = preparedInstruction.text;
-    let phase1Instruction = preparedExecution?.phase1Instruction
+    const instructionWithoutLiveIntervention = preparedExecution?.instructionWithoutLiveIntervention
       ?? this.buildPhase1Instruction(instruction, executableStep, executionRuntime);
+    let phase1Instruction = preparedExecution?.phase1Instruction ?? instructionWithoutLiveIntervention;
     const providerInfo = this.deps.optionsBuilder.resolveStepProviderModel(
       executableStep,
       executionRuntime,
@@ -1907,10 +1938,11 @@ export class StepExecutor {
         liveInterventionDelivery,
       );
     }
-    const builtAgentOptions = this.deps.optionsBuilder.buildAgentOptions(
-      executableStep,
-      executionRuntime,
-    );
+    const builtAgentOptions: RunAgentOptions = {
+      ...this.deps.optionsBuilder.buildAgentOptions(executableStep, executionRuntime),
+      requiredReferenceContents: preparedInstruction.requiredReferenceContents,
+      progressNotes: this.deps.optionsBuilder.buildProgressNotesRequest(executableStep, preparedInstruction.reviewScope),
+    };
     const sessionKey = buildSessionKey(executableStep, {
       provider: providerInfo.provider,
       model: providerInfo.model,
@@ -2055,6 +2087,7 @@ export class StepExecutor {
                     attemptInstruction,
                     {
                       ...agentOptions,
+                      progressNotesInstruction: phase1Instruction,
                       sessionId,
                       onPromptResolved,
                     },
@@ -2147,6 +2180,8 @@ export class StepExecutor {
     }
 
     let phaseExecutionSequence = phase1Result.finalAttempt.sequence + 1;
+    // Follow-ups accumulate independently; live history is replaced from the store at each call.
+    let phase1RecoveryInstruction = instructionWithoutLiveIntervention;
     const drainLiveIntervention = async (
       initialResponse: AgentResponse,
       initialUsageRecorded = false,
@@ -2179,6 +2214,7 @@ export class StepExecutor {
           executableStep,
           executionRuntime,
         );
+        const liveRecoveryInstruction = composeRecoveryInstruction(phase1RecoveryInstruction, liveInstruction);
         const liveAttempt: Phase1Attempt = {
           sequence: phaseExecutionSequence++,
           reason: 'live_intervention',
@@ -2221,6 +2257,8 @@ export class StepExecutor {
               attemptInstruction,
               {
                 ...agentOptions,
+                progressNotesInstruction: phase1Instruction,
+                progressNotesRecoveryInstruction: liveRecoveryInstruction,
                 sessionId,
                 onPromptResolved,
                 ...(sameSessionCommitter === undefined
@@ -2291,8 +2329,14 @@ export class StepExecutor {
       return { response, instruction: phase1Instruction, providerInfo };
     }
 
+    const afterCompanionPhase1Response = async (companionResponse: AgentResponse, recoveryInstruction: string) => {
+      phase1RecoveryInstruction = recoveryInstruction;
+      return drainLiveIntervention(companionResponse);
+    };
     let companionSingleFixSettled = false;
     response = await this.completeCompanionReview({
+      phase1Instruction,
+      phase1RecoveryInstruction,
       eventStep: step,
       executableStep,
       state,
@@ -2303,7 +2347,7 @@ export class StepExecutor {
       providerInfo,
       nextSequence: () => phaseExecutionSequence++,
       phase1ExecutionLog,
-      afterPhase1Response: (companionResponse) => drainLiveIntervention(companionResponse),
+      afterPhase1Response: afterCompanionPhase1Response,
       onSingleFixSettled: () => {
         companionSingleFixSettled = true;
       },
@@ -2328,9 +2372,14 @@ export class StepExecutor {
     if (executableStep.completionRetry !== undefined) {
       const completion = await this.completeReviewerResponse({
         step: executableStep,
-        originalInstruction: phase1Instruction,
+        originalInstruction: instructionWithoutLiveIntervention,
+        getReviewRequirementsInstruction: () => this.appendLiveInterventionInstruction(
+          instructionWithoutLiveIntervention, undefined,
+        ),
         initialResponse: response,
         executeRetry: async (retryInstruction, retrySessionId) => {
+          phase1RecoveryInstruction = composeRecoveryInstruction(phase1RecoveryInstruction, retryInstruction);
+          const retryRecoveryInstruction = this.appendLiveInterventionInstruction(phase1RecoveryInstruction, undefined);
           if (!companionSingleFixSettled) {
             activeCompanionRuntime?.beginReviewAttempt();
           }
@@ -2345,7 +2394,7 @@ export class StepExecutor {
           const retryResponse = await runPhase1WithEmptyRecovery({
             workflowMeta: agentOptions.workflowMeta,
             language: agentOptions.language,
-            instruction: retryInstruction,
+            instruction: retryRecoveryInstruction,
             initialSessionId: retrySessionId,
             execute: async (attempt) => {
               const observedAttempt = resolveObservedAttempt(attempt);
@@ -2365,7 +2414,15 @@ export class StepExecutor {
                 execute: (attemptInstruction, attemptSessionId, onPromptResolved) => executeAgent(
                   executableStep.persona,
                   attemptInstruction,
-                  { ...agentOptions, sessionId: attemptSessionId, onPromptResolved },
+                  {
+                    ...agentOptions,
+                    progressNotesInstruction: phase1Instruction,
+                    progressNotesRecoveryInstruction: composeRecoveryInstruction(
+                      retryRecoveryInstruction, attemptInstruction,
+                    ),
+                    sessionId: attemptSessionId,
+                    onPromptResolved,
+                  },
                 ),
                 onPhaseStart: this.deps.onPhaseStart,
                 onPhaseComplete: this.deps.onPhaseComplete,
@@ -2422,6 +2479,8 @@ export class StepExecutor {
             return normalizedAfterLiveIntervention.response;
           }
           return this.completeCompanionReview({
+            phase1Instruction,
+            phase1RecoveryInstruction,
             eventStep: step,
             executableStep,
             state,
@@ -2432,7 +2491,7 @@ export class StepExecutor {
             providerInfo,
             nextSequence: () => phaseExecutionSequence++,
             phase1ExecutionLog,
-            afterPhase1Response: (companionResponse) => drainLiveIntervention(companionResponse),
+            afterPhase1Response: afterCompanionPhase1Response,
             onSingleFixSettled: () => {
               companionSingleFixSettled = true;
             },
@@ -2454,6 +2513,45 @@ export class StepExecutor {
     }
 
     let terminalOperation: StepRunResult['terminalOperation'];
+    const runBeforeReportGates = () => runQualityGates({
+      qualityGates: response.status === 'done' ? step.qualityGates : undefined,
+      runAt: 'before_report',
+      projectRoot: this.deps.getCwd(),
+      step,
+      childProcessEnv: baseAgentOptions.childProcessEnv,
+      signal: this.resolveAbortSignal(),
+      runWithoutInactivityTimeout: this.deps.runWithoutInactivityTimeout,
+      observabilityEnabled: this.deps.observabilityEnabled?.() === true,
+      runId: this.deps.getObservabilityRunId?.(),
+      workflowName: this.deps.getWorkflowName(),
+    });
+    let beforeReportGates = await runBeforeReportGates();
+    while (beforeReportGates.ok && beforeReportGates.evidence !== undefined) {
+      const followUp = await drainLiveIntervention(response);
+      if (followUp.kind !== 'live_intervention') break;
+      response = followUp.response;
+      if (response.status === 'error' || response.status === 'rate_limited' || response.status === 'blocked') {
+        state.stepOutputs.set(step.name, response);
+        state.lastOutput = response;
+        if (response.status === 'blocked') {
+          this.persistPreviousResponseSnapshot(state, step.name, stepIteration, response.content);
+        }
+        return { response, instruction: phase1Instruction, providerInfo };
+      }
+      beforeReportGates = await runBeforeReportGates();
+    }
+    if (!beforeReportGates.ok) {
+      const failureResponse: AgentResponse = {
+        ...beforeReportGates.response,
+        ...(response.providerUsage === undefined ? {} : { providerUsage: response.providerUsage }),
+      };
+      return {
+        response: failureResponse,
+        instruction: phase1Instruction,
+        providerInfo,
+        qualityGateFailure: { response: failureResponse, stepIteration },
+      };
+    }
     const writtenReportNames: string[] = [];
     try {
       response = await this.applyPostExecutionPhases(
@@ -2474,6 +2572,7 @@ export class StepExecutor {
         phase1ExecutionLog === undefined
           ? undefined
           : await this.savePhase1ExecutionLog(phase1ExecutionLog, step.name, stepIteration),
+        beforeReportGates.evidence,
       );
     } catch (error) {
       if (error instanceof RuleDetectionExhaustedError) {

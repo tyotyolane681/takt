@@ -6,6 +6,9 @@ import { makeProvider } from './test-helpers.js';
 import { diagnosticLoggingSuppressed, withoutDiagnosticLogging } from '../shared/utils/diagnostic-context.js';
 import * as mcpAdapters from '../infra/providers/mcp/index.js';
 import { MAX_PROCESS_PROGRESS_BYTES } from '../core/daemon/processProtocol.js';
+import type { Provider } from '../infra/providers/types.js';
+import { withProgressNotesGuidance } from '../shared/prompts/progress-notes.js';
+import { expandImageAttachmentPlaceholders } from '../infra/providers/imageAttachmentPrompt.js';
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
@@ -20,6 +23,106 @@ function fixture() {
 }
 const success = { persona: 'manager', status: 'done' as const, content: '', timestamp: new Date(),
   structuredOutput: { message: 'reply', summary: null }, sessionId: 'fresh-session' };
+
+it.each(['opencode', 'mock'] as const)('forwards resolved workspace access only to OpenCode (provider=%s)', async (providerType) => {
+  const call = vi.fn<ProviderAgent['call']>().mockResolvedValue(success);
+  const executor = createManagerTurnExecutor('/repository', {
+    ctx: { providerType, lang: 'en', model: 'probe/model', provider: makeProvider({ setup: () => ({ call }) }) },
+    strategy: { systemPrompt: 'manager' },
+  });
+  const openCodeWorkspaceAccess = { ownerId: 'workspace-conversation', directories: ['/repository', '/repo-b', '/repo-c'] };
+  const input = { ...fixture().input, openCodeWorkspaceAccess };
+
+  await executor.execute(input);
+
+  expect(call).toHaveBeenCalledOnce();
+  const options = call.mock.calls[0]![1];
+  expect(options.permissionMode).toBe('full');
+  if (providerType === 'opencode') {
+    expect(options).toMatchObject({ openCodeWorkspaceAccess });
+    expect(call.mock.calls[0]![0]).toMatch(/next turn/i);
+  } else {
+    expect(options).not.toHaveProperty('openCodeWorkspaceAccess');
+    expect(call.mock.calls[0]![0]).toBe(input.prompt);
+  }
+});
+
+it('retains resolved workspace access when OpenCode recovers an overflowing session', async () => {
+  const call = vi.fn<ProviderAgent['call']>()
+    .mockRejectedValueOnce(new Error('Prompt is too long')).mockResolvedValueOnce(success);
+  const executor = createManagerTurnExecutor('/repository', {
+    ctx: { providerType: 'opencode', lang: 'en', model: 'probe/model', provider: makeProvider({ setup: () => ({ call }) }) },
+    strategy: { systemPrompt: 'manager' },
+  });
+  const openCodeWorkspaceAccess = { ownerId: 'workspace-conversation', directories: ['/repo-b', '/repo-c'] };
+  const input = { ...fixture().input, openCodeWorkspaceAccess };
+
+  await executor.execute(input);
+
+  expect(call.mock.calls.map(([, options]) => options.sessionId)).toEqual(['prior-session', undefined]);
+  for (const [, options] of call.mock.calls) expect(options).toMatchObject({ openCodeWorkspaceAccess });
+  expect(input.recovery!.invalidateSession).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])('delivers manager images according to native capability %s', async (supportsNativeImageInput) => {
+  const call = vi.fn<ProviderAgent['call']>().mockResolvedValue(success);
+  const executor = createManagerTurnExecutor('/repository', {
+    ctx: { providerType: 'mock', lang: 'en', model: undefined,
+      provider: makeProvider({ supportsNativeImageInput, setup: () => ({ call }) }) },
+    strategy: { systemPrompt: 'manager' },
+  });
+  const imageAttachments = [{ placeholder: '[Image #2]', path: '/repository/.takt/manager-images/conversation/image-2.png' }];
+  const input = { ...fixture().input, prompt: 'Inspect [Image #2]', imageAttachments };
+
+  await executor.execute(input);
+
+  expect(call).toHaveBeenCalledOnce();
+  const [prompt, options] = call.mock.calls[0]!;
+  if (supportsNativeImageInput) {
+    expect(options.imageAttachments).toEqual(imageAttachments);
+  } else {
+    expect(options.imageAttachments ?? []).toEqual([]);
+    expect(prompt).toBe(expandImageAttachmentPlaceholders(input.prompt, imageAttachments));
+  }
+  expect(options.cwd).toBe('/repository');
+});
+
+it.each([true, false])('retains the same manager images during session recovery with native capability %s', async (supportsNativeImageInput) => {
+  const call = vi.fn<ProviderAgent['call']>()
+    .mockRejectedValueOnce(new Error('Prompt is too long')).mockResolvedValueOnce(success);
+  const executor = createManagerTurnExecutor('/repository', {
+    ctx: { providerType: 'mock', lang: 'en', model: undefined,
+      provider: makeProvider({ supportsNativeImageInput, setup: () => ({ call }) }) },
+    strategy: { systemPrompt: 'manager' },
+  });
+  const imageAttachments = [{ placeholder: '[Image #1]', path: '/repository/.takt/manager-images/conversation/image-1.png' }];
+  const invalidateSession = vi.fn(async () => {});
+  const input = { ...fixture().input, prompt: 'Inspect [Image #1]', imageAttachments,
+    recovery: { context: 'Saved business context', invalidateSession } };
+
+  await executor.execute(input);
+
+  expect(call).toHaveBeenCalledTimes(2);
+  expect(invalidateSession).toHaveBeenCalledOnce();
+  expect(call.mock.calls.map(([, options]) => options.sessionId)).toEqual(['prior-session', undefined]);
+  for (const [prompt, options] of call.mock.calls) {
+    if (supportsNativeImageInput) expect(options.imageAttachments).toEqual(imageAttachments);
+    else {
+      expect(options.imageAttachments ?? []).toEqual([]);
+      expect(prompt).toContain(expandImageAttachmentPlaceholders(input.prompt, imageAttachments));
+    }
+  }
+});
+
+it('adds the progress notes guidance without changing the manager prompt that requires goal work-log records', () => {
+  const setup = vi.fn<Provider['setup']>(() => ({ call: vi.fn<ProviderAgent['call']>() }));
+  const managerPrompt = 'Record each operation and its evidence with takt_record_goal_work_log in the same turn.';
+
+  createManagerTurnExecutor('/repository', { ctx: { providerType: 'mock', lang: 'en', model: undefined, provider: makeProvider({ setup }) },
+    strategy: { systemPrompt: managerPrompt } });
+
+  expect(setup).toHaveBeenCalledWith({ name: 'manager', systemPrompt: withProgressNotesGuidance(managerPrompt, 'en') });
+});
 
 it('forwards tool identities and batched results with a separate call identity for each provider call', async () => {
   const f = fixture();
@@ -38,6 +141,21 @@ it('forwards tool identities and batched results with a separate call identity f
   expect(events[1]).toMatchObject({ data: { completedToolIds: ['reused'], isError: true } });
   expect(events[0].toolActivity.callId).toBe(events[1].toolActivity.callId);
   expect(events[0].toolActivity.callId).not.toBe(events[2].toolActivity.callId);
+});
+
+it('assigns an unidentified result to the tool started after a batch that completed both its own and listed tools', async () => {
+  const f = fixture();
+  const onToolEvent = vi.fn();
+  f.call.mockImplementationOnce(async (_prompt, options) => {
+    options.onStream!({ type: 'tool_use', data: { id: 'a', tool: 'Read', input: {} } });
+    options.onStream!({ type: 'tool_use', data: { id: 'b', tool: 'Read', input: {} } });
+    options.onStream!({ type: 'tool_result', data: { id: 'a', completedToolIds: ['b'], content: 'batch', isError: false } });
+    options.onStream!({ type: 'tool_use', data: { id: 'c', tool: 'Read', input: {} } });
+    options.onStream!({ type: 'tool_result', data: { content: 'c result', isError: false } });
+    return success;
+  });
+  await f.executor.execute({ ...f.input, onToolEvent });
+  expect(onToolEvent.mock.calls.at(-1)![0]).toMatchObject({ type: 'tool_result', data: { id: 'c', content: 'c result' } });
 });
 
 it.each([true, false, undefined])('uses fresh business context only for patrols when patrol=%s', async (patrol) => {

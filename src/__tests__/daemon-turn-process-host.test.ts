@@ -47,6 +47,60 @@ function fixture() {
 beforeEach(() => { vi.resetAllMocks(); vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
+it.each(['unknown', 'launch', 'conversation', 'operation', 'generation'])('ignores a %s request cancellation and cancels only the matching live request', async (changed) => {
+  const child = childFixture(); const f = fixture(); const active = turnStart();
+  const first = deferred<Awaited<ReturnType<DaemonBus['request']>>>(); const second = deferred<Awaited<ReturnType<DaemonBus['request']>>>();
+  f.request.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  f.host.start(active, new AbortController().signal); child.receive({ kind: 'ready' });
+  for (const requestId of ['one', 'two']) child.child.emit('message', { ...child.envelope(), kind: 'daemon_request', turn: active.turn, requestId,
+    request: { kind: 'get_delivery', conversationId: requestId } });
+  const invalid = { ...child.envelope(), kind: 'cancel_daemon_request', turn: { ...active.turn }, requestId: 'one' };
+  if (changed === 'unknown') invalid.requestId = 'unknown';
+  if (changed === 'launch') invalid.launchId = 'previous-launch';
+  if (changed === 'conversation') invalid.turn.conversationId = 'other-conversation';
+  if (changed === 'operation') invalid.turn.operationId = 'other-operation';
+  if (changed === 'generation') invalid.turn.generation++;
+  child.child.emit('message', invalid);
+  const signals = f.request.mock.calls.map((call) => call[2]);
+  expect(signals.every((signal) => !signal.aborted)).toBe(true);
+  child.child.emit('message', { ...child.envelope(), kind: 'cancel_daemon_request', turn: active.turn, requestId: 'one' });
+  expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+  expect(child.messages.some((message) => message.kind === 'daemon_reply')).toBe(false);
+  first.resolve({ kind: 'error', code: 'stale_turn', message: 'cancelled' });
+  second.resolve({ kind: 'error', code: 'forbidden', message: 'done' });
+  await vi.waitFor(() => expect(child.messages.filter((message) => message.kind === 'daemon_reply')).toHaveLength(2));
+  child.exit.resolve({ code: 0, signal: null }); await f.host.close();
+  expect(f.onError).not.toHaveBeenCalled();
+});
+
+it('ignores a completed request cancellation while another request remains live', async () => {
+  const child = childFixture(); const f = fixture(); const active = turnStart();
+  const second = deferred<Awaited<ReturnType<DaemonBus['request']>>>();
+  f.request.mockResolvedValueOnce({ kind: 'error', code: 'forbidden', message: 'done' }).mockReturnValueOnce(second.promise);
+  f.host.start(active, new AbortController().signal); child.receive({ kind: 'ready' });
+  for (const requestId of ['one', 'two']) child.child.emit('message', { ...child.envelope(), kind: 'daemon_request', turn: active.turn, requestId,
+    request: { kind: 'get_delivery', conversationId: requestId } });
+  await vi.waitFor(() => expect(child.messages.some((message) => message.kind === 'daemon_reply' && message.requestId === 'one')).toBe(true));
+  child.child.emit('message', { ...child.envelope(), kind: 'cancel_daemon_request', turn: active.turn, requestId: 'one' });
+  expect(f.request.mock.calls.every((call) => !call[2].aborted)).toBe(true);
+  second.resolve({ kind: 'error', code: 'forbidden', message: 'done' });
+  child.exit.resolve({ code: 0, signal: null }); await f.host.close();
+});
+
+it('returns a processing completion reply while the child is shutting down', async () => {
+  const child = childFixture(); const f = fixture(); const active = turnStart();
+  const pending = deferred<Awaited<ReturnType<DaemonBus['request']>>>(); f.request.mockReturnValue(pending.promise);
+  f.host.start(active, new AbortController().signal); child.receive({ kind: 'ready' });
+  child.child.emit('message', { ...child.envelope(), kind: 'daemon_request', turn: active.turn, requestId: 'one',
+    request: { kind: 'get_delivery', conversationId: 'manager' } });
+  const closing = f.host.close();
+  expect(f.request.mock.calls[0]![2].aborted).toBe(true);
+  expect(child.messages.some((message) => message.kind === 'daemon_reply')).toBe(false);
+  pending.reject(new Error('processing ended'));
+  await vi.waitFor(() => expect(child.messages.some((message) => message.kind === 'daemon_reply' && message.requestId === 'one')).toBe(true));
+  child.exit.resolve({ code: 0, signal: null }); await closing;
+});
+
 it('initializes once, waits for ready, and reuses a committed conversation process', async () => {
   const child = childFixture(); const f = fixture(); const first = turnStart();
   f.host.start(first, new AbortController().signal);
@@ -136,6 +190,70 @@ it('forwards bounded state requests independently of turn completion and cancels
   pending.resolve({ kind: 'error', code: 'stale_turn', message: 'cancelled' });
   child.exit.resolve({ code: 1, signal: null }); await f.host.close();
   expect(child.messages.some((message) => message.kind === 'daemon_reply')).toBe(false);
+});
+it('writes the next message to the child only after the previous send has completed', async () => {
+  const child = childFixture(); const f = fixture(); const input = turnStart();
+  const completions: Array<(error: Error | null) => void> = [];
+  child.child.send = vi.fn((message: unknown, callback: unknown) => {
+    child.messages.push(message as DaemonProcessMessage);
+    completions.push(callback as (error: Error | null) => void);
+    return true;
+  }) as typeof child.child.send;
+  f.host.start(input, new AbortController().signal);
+  child.receive({ kind: 'ready' });
+  f.host.interrupt(input.turn);
+  expect(child.messages.map((message) => message.kind)).toEqual(['initialize']);
+  completions[0]!(null);
+  expect(child.messages.map((message) => message.kind)).toEqual(['initialize', 'start_turn']);
+  completions[1]!(null);
+  expect(child.messages.map((message) => message.kind)).toEqual(['initialize', 'start_turn', 'interrupt']);
+  completions[2]!(null);
+  child.child.emit('message', { ...child.envelope(), kind: 'turn_finished', turn: input.turn, outcome: { kind: 'interrupted' } });
+  await f.posted.promise;
+  expect(f.post).toHaveBeenCalledExactlyOnceWith({ kind: 'turn_finished', turn: input.turn, outcome: { kind: 'interrupted' } });
+  child.exit.resolve({ code: 0, signal: null }); await f.host.close();
+});
+it('releases a daemon_reply waiting for its send callback when the child disconnects and terminates the child', async () => {
+  const child = childFixture(); const f = fixture(); const input = turnStart();
+  child.child.send = vi.fn((message: unknown, callback: unknown) => {
+    child.messages.push(message as DaemonProcessMessage);
+    child.child.emit('sent', message);
+    if ((message as DaemonProcessMessage).kind !== 'daemon_reply') (callback as (error: Error | null) => void)(null);
+    return true;
+  }) as typeof child.child.send;
+  f.request.mockResolvedValue({ kind: 'state_saved', version: 1, duplicate: false });
+  const written = deferred<void>();
+  child.child.on('sent', (message: DaemonProcessMessage) => { if (message.kind === 'daemon_reply') written.resolve(); });
+  f.host.start(input, new AbortController().signal); child.receive({ kind: 'ready' });
+  child.child.emit('message', { ...child.envelope(), kind: 'daemon_request', turn: input.turn, requestId: 'request',
+    request: { kind: 'save_conversation', change: { operationId: 'save', expectedVersion: 0, session: input.state.session } } });
+  await written.promise;
+  expect(f.onError).not.toHaveBeenCalled();
+
+  child.child.emit('disconnect');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'Turn process IPC is disconnected' }));
+  if (process.platform !== 'win32') expect(child.child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+  await vi.advanceTimersByTimeAsync(5_000); await child.terminated.promise;
+  child.exit.resolve({ code: 1, signal: null }); await f.posted.promise;
+  expect(f.post).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turn: input.turn, outcome: expect.objectContaining({ kind: 'failed' }) }));
+  await f.host.close();
+});
+it('forwards and answers a state request larger than 1 MiB', async () => {
+  const child = childFixture(); const f = fixture(); const input = turnStart();
+  f.request.mockResolvedValue({ kind: 'state_saved', version: 1, duplicate: false });
+  const replied = deferred<void>();
+  child.child.on('sent', (message: DaemonProcessMessage) => { if (message.kind === 'daemon_reply') replied.resolve(); });
+  f.host.start(input, new AbortController().signal); child.receive({ kind: 'ready' });
+  const interruptedMessage = 'i'.repeat(2 * 1024 * 1024);
+  child.child.emit('message', { ...child.envelope(), kind: 'daemon_request', turn: input.turn, requestId: 'large',
+    request: { kind: 'save_conversation', change: { operationId: 'large', expectedVersion: 0, interruptedMessage } } });
+  await replied.promise;
+  expect(f.request.mock.calls[0]![1]).toMatchObject({ kind: 'save_conversation', change: { interruptedMessage } });
+  expect(child.messages.at(-1)).toMatchObject({ kind: 'daemon_reply', requestId: 'large', reply: { kind: 'state_saved', version: 1 } });
+  expect(child.terminate).not.toHaveBeenCalled();
+  child.child.emit('message', { ...child.envelope(), kind: 'turn_finished', turn: input.turn, outcome: { kind: 'completed', result: { kind: 'reply', message: 'done' } } });
+  child.exit.resolve({ code: 0, signal: null }); await f.host.close();
 });
 it('holds close until terminal notifications have reached the bus', async () => {
   const child = childFixture(); const f = fixture(); const input = turnStart();

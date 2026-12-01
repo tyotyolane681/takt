@@ -1,3 +1,7 @@
+import type { PendingSummary } from '../../infra/conversations/schema.js';
+import type { ManagerImageAttachmentReference } from '../../shared/types/image-attachments.js';
+import type { ManagerRuntimeAssignment } from './runtimeAssignmentSelection.js';
+import type { ManagerDelegationRef } from '../../core/daemon/managerResult.js';
 import type { TurnEvent } from '../../core/daemon/events.js';
 import { loadTemplate, renderTemplate } from '../../shared/prompts/index.js';
 import { buildManagerEventPrompt } from '../daemon/inboxEvent.js';
@@ -10,6 +14,7 @@ interface ManagerSystemPromptInput {
   repository: string;
   mainMerge: string;
   concurrency: number;
+  runtimeAssignments: readonly { repositoryDirectory: string; assignments: readonly ManagerRuntimeAssignment[] }[];
 }
 
 export function buildManagerSystemPrompt(input: ManagerSystemPromptInput): string {
@@ -28,6 +33,7 @@ export function buildManagerSystemPrompt(input: ManagerSystemPromptInput): strin
       specificationConfiguration: JSON.stringify(specificationConfiguration),
       mainMerge: JSON.stringify(input.mainMerge),
       concurrency: String(input.concurrency),
+      runtimeAssignments: JSON.stringify(input.runtimeAssignments),
     }).trim(),
   ].join('\n\n');
 }
@@ -35,8 +41,12 @@ export function buildManagerSystemPrompt(input: ManagerSystemPromptInput): strin
 export function buildManagerTurnPrompt(input: {
   lang: 'ja' | 'en';
   event: TurnEvent & { unreadableGoalIds?: readonly string[] };
+  directorPendingProposal?: PendingSummary | null;
+  availableManagerResults?: readonly ManagerDelegationRef[];
+  managerResultLookupFailed?: true;
   question?: string;
   interruptedMessage?: string | null;
+  imageAttachments?: readonly ManagerImageAttachmentReference[];
 }): string {
   const { lang, event } = input;
   let kind: string = event.kind;
@@ -44,12 +54,21 @@ export function buildManagerTurnPrompt(input: {
   switch (event.kind) {
     case 'human_command':
       if (event.command.kind !== 'message') throw new Error('Only message commands start model turns');
-      body = JSON.stringify({ speaker: event.speaker, text: event.command.text });
+      body = JSON.stringify({ speaker: event.speaker, text: event.command.text,
+        ...(input.directorPendingProposal == null ? {} : { pendingProposal: input.directorPendingProposal }),
+        ...(input.availableManagerResults === undefined || input.availableManagerResults.length === 0 ? {} : { availableManagerResults: input.availableManagerResults }),
+        ...(input.managerResultLookupFailed ? { managerResultLookupFailed: true } : {}),
+        ...(event.command.requestProposal === true ? { requestProposal: true } : {}),
+      });
       break;
     case 'director_message':
       kind = event.inquiryAnswer === undefined ? `director_message_${event.origin ?? 'unknown'}` : 'inquiry_answered';
-      body = JSON.stringify(event.inquiryAnswer === undefined ? { text: event.text, origin: event.origin ?? 'unknown', directorConversationId: event.directorConversationId }
+      body = JSON.stringify(event.inquiryAnswer === undefined ? { text: event.text, origin: event.origin ?? 'unknown', directorConversationId: event.directorConversationId,
+        ...(event.repositoryDirectory === undefined ? {} : { repositoryDirectory: event.repositoryDirectory }) }
         : { goalId: null, ...event.inquiryAnswer });
+      break;
+    case 'manager_result':
+      body = JSON.stringify(event);
       break;
     case 'goal_resumed':
       kind = `goal_resumed_${event.origin ?? 'unknown'}`;
@@ -64,5 +83,6 @@ export function buildManagerTurnPrompt(input: {
   return [
     ...(input.interruptedMessage == null ? [] : [renderTemplate(loadTemplate('manager_turn_interrupted', lang).trim(), { body: input.interruptedMessage })]),
     loadTemplate('manager_turn', lang, { [kind]: true, body }).trim(),
+    ...(input.imageAttachments?.length ? [`Image attachments: ${JSON.stringify(input.imageAttachments)}`] : []),
   ].join('\n\n');
 }

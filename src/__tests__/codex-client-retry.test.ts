@@ -1,5 +1,10 @@
 vi.mock('../infra/managed-providers/loader.js', () => import('./helpers/managed-sdk.js'));
+vi.mock('../infra/codex/codex-spawn-guard.js', async (original) => ({
+  ...await original<typeof import('../infra/codex/codex-spawn-guard.js')>(),
+  captureCodexSdkExec: vi.fn(),
+}));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -8,6 +13,7 @@ import { resolveMcpAssignment } from '../infra/config/runtime-provider/mcp-assig
 import { createCodexMcpAdapter } from '../infra/providers/mcp/codex.js';
 import { CODEX_SPAWN_OPTIONS, type CodexSpawnEnvironment } from '../infra/codex/types.js';
 import { withToolActivityCall } from '../shared/tool-activity/stream.js';
+import { captureCodexSdkExec } from '../infra/codex/codex-spawn-guard.js';
 
 type MockEvent = Record<string, unknown>;
 type RunPlan =
@@ -1370,6 +1376,55 @@ describe('CodexClient retry', () => {
     expect(result.structuredOutput).toEqual(expect.objectContaining({ step: 1 }));
   });
 
+  it('進捗メモの後に続く、拒否文を引用した structured output も拒否として扱わない', async () => {
+    const judgment = '{"step": 1, "reason": "前回の実行は flagged for possible cybersecurity risk という拒否で失敗したため再レビューが必要"}';
+    runPlans = [
+      {
+        type: 'events',
+        events: [
+          { type: 'thread.started', thread_id: 'thread-1' },
+          { type: 'item.completed', item: { id: 'note', type: 'agent_message', text: 'Checked the previous run log. Remaining: judgment.' } },
+          { type: 'item.completed', item: { id: 'answer', type: 'agent_message', text: judgment } },
+          { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 2 } },
+        ],
+      },
+    ];
+
+    const result = await new CodexClient().call('judge', 'prompt', {
+      cwd: '/tmp',
+      outputSchema: { type: 'object', properties: { step: { type: 'number' } } },
+    });
+
+    expect(startThreadCalls).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'done', content: judgment, structuredOutput: { step: 1 } });
+  });
+
+  it('ツール呼び出しで終わるターンは、その前の進捗メモを回答にせず空の成功結果と session ID を返す', async () => {
+    runPlans = [
+      {
+        type: 'events',
+        events: [
+          { type: 'thread.started', thread_id: 'thread-1' },
+          { type: 'item.completed', item: { id: 'note', type: 'agent_message', text: 'Checked input.ts. Remaining: tests.' } },
+          { type: 'item.started', item: { id: 'cmd', type: 'command_execution', command: 'npm test', status: 'in_progress' } },
+          { type: 'item.completed', item: { id: 'cmd', type: 'command_execution', command: 'npm test', aggregated_output: 'ok', exit_code: 0, status: 'completed' } },
+          { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 2 } },
+        ],
+      },
+    ];
+    const onStream = vi.fn();
+
+    const result = await new CodexClient().call('coder', 'prompt', { cwd: '/tmp', onStream });
+
+    expect(startThreadCalls).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'done', content: '', sessionId: 'thread-1' });
+    expect(onStream).toHaveBeenCalledWith({ type: 'text', data: { text: 'Checked input.ts. Remaining: tests.' } });
+    expect(onStream).toHaveBeenCalledWith({
+      type: 'result',
+      data: expect.objectContaining({ result: '', success: true, sessionId: 'thread-1' }),
+    });
+  });
+
   it('拒否文で始まり末尾にJSONが続く応答は structured output があっても拒否として扱う', async () => {
     vi.useFakeTimers();
 
@@ -2022,7 +2077,161 @@ describe('CodexClient retry', () => {
     });
   });
 
-  it('rollout の compacted 検出後に同一 thread・同一 options で元の Phase 1 指示を再投入する', async () => {
+  it.skipIf(process.platform !== 'darwin' && process.platform !== 'linux').each([
+    'interrupted', 'interrupted after reconnect', 'completed', 'external abort', 'provider failure', 'rate limit', 'unconfirmed stop',
+    'transient rate limit event', 'transient rate limit exit',
+  ] as const)('coordinates the native exec interruption with the live rollout ($0)', async (outcome) => {
+    const now = new Date();
+    const threadId = 'native-thread';
+    const turnId = 'native-turn';
+    const directory = path.join(projectDirectory, 'sessions', String(now.getFullYear()),
+      String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+    fs.mkdirSync(directory, { recursive: true });
+    const rollout = path.join(directory, `rollout-test-${threadId}.jsonl`);
+    vi.stubEnv('CODEX_HOME', projectDirectory);
+    const append = (...records: MockEvent[]) => fs.appendFileSync(rollout,
+      records.map((record) => JSON.stringify(record) + '\n').join(''));
+    append({ type: 'session_meta', payload: { id: threadId } });
+    const controller = new AbortController();
+    let markStopRequested!: () => void;
+    const stopRequested = new Promise<void>((resolve) => { markStopRequested = resolve; });
+    const child = {
+      exitCode: null as number | null,
+      signalCode: null,
+      killed: false,
+      kill: vi.fn(() => { markStopRequested(); return true; }),
+    };
+    const capture = vi.mocked(captureCodexSdkExec).mockImplementationOnce(
+      (_signal, receive) => receive(child as unknown as ChildProcess),
+    );
+    const onStream = vi.fn();
+    runPlans = [{
+      type: 'stream',
+      createEvents: (signal) => (async function* () {
+        yield { type: 'thread.started', thread_id: threadId };
+        yield { type: 'turn.started' };
+        if (outcome === 'interrupted after reconnect' || outcome === 'rate limit') {
+          yield { type: 'error', message: CODEX_RECONNECT_FAILURE_MESSAGE };
+        }
+        append(
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } },
+          { type: 'compacted', payload: { replacement_history: [{ role: 'assistant', content: '圧縮後の要約' }] } },
+          { type: 'turn_context', payload: { turn_id: turnId } },
+        );
+        const deadline = setTimeout(() => controller.abort(new Error('fixture did not receive SIGINT')), 2_000);
+        try { await Promise.race([stopRequested, waitForAbort(signal)]); } finally { clearTimeout(deadline); }
+        if (outcome === 'completed') {
+          yield { type: 'item.completed', item: { type: 'agent_message', id: 'verdict', text: 'REJECT: a.ts accepts invalid input.' } };
+          yield { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } };
+          child.exitCode = 0;
+          return;
+        }
+        if (outcome === 'external abort') controller.abort(new Error('user cancelled'));
+        if (outcome === 'provider failure') {
+          yield { type: 'turn.failed', error: { message: 'stream disconnected before completion' } };
+          return;
+        }
+        if (outcome === 'rate limit') {
+          yield { type: 'turn.failed', error: { message: "You've hit your usage limit." } };
+          return;
+        }
+        if (outcome === 'transient rate limit event') {
+          yield { type: 'turn.failed', error: { message: 'HTTP 429: rate limit exceeded' } };
+          return;
+        }
+        child.exitCode = 1;
+        if (outcome === 'transient rate limit exit') {
+          throw new Error('Codex Exec exited with code 1: HTTP 429: rate limit exceeded');
+        }
+        append({ type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted',
+          turn_id: outcome === 'unconfirmed stop' ? 'another-turn' : turnId,
+        } });
+        throw new Error('Codex Exec exited with code 1: stream disconnected before completion');
+      })(),
+    }, {
+      type: 'events',
+      events: [
+        { type: 'item.completed', item: { type: 'agent_message', id: 'response',
+          text: outcome === 'completed' ? '{"decision":"complete"}' : 'Recovered in the original thread.',
+        } },
+        { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+      ],
+    }];
+    try {
+      const { AgentRunner } = await import('../agents/runner.js');
+      const response = await new AgentRunner().run(undefined, 'Original Phase 1 assignment', {
+        cwd: projectDirectory, executionPhase: 1, sessionId: threadId, edit: false,
+        abortSignal: controller.signal, childProcessEnv: { CODEX_HOME: projectDirectory }, onStream,
+        resolvedExecution: { provider: 'codex', model: 'gpt-test', providerOptions: undefined, permissionMode: 'readonly' },
+        progressNotesRecorder: {
+          observe: vi.fn(), finish: vi.fn(),
+          recoveryInstruction: () => 'Original Phase 1 assignment\n\nSaved progress: checked the caller.',
+        },
+      });
+
+      expect(capture).toHaveBeenCalled();
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGINT');
+      const recovered = outcome === 'interrupted' || outcome === 'interrupted after reconnect';
+      expect(runPlanIndex).toBe(recovered || outcome === 'completed' ? 2 : 1);
+      if (recovered) {
+        expect(response).toMatchObject({ status: 'done', sessionId: threadId, content: 'Recovered in the original thread.' });
+        expect(resumeThreadCalls.map((call) => call.threadId)).toEqual([threadId, threadId]);
+        expect(runStreamedInputs[1]).toContain('Saved progress: checked the caller.');
+      } else {
+        expect(resumeThreadCalls.map((call) => call.threadId)).toEqual([threadId]);
+        if (outcome === 'completed') {
+          expect(response).toMatchObject({ status: 'done', sessionId: threadId, content: 'REJECT: a.ts accepts invalid input.' });
+        } else if (outcome === 'rate limit') {
+          expect(response).toMatchObject({ status: 'rate_limited', errorKind: 'rate_limit', rateLimitInfo: { rateLimitClass: 'Exhausted' } });
+        } else if (outcome === 'transient rate limit event' || outcome === 'transient rate limit exit') {
+          expect(response).toMatchObject({ status: 'rate_limited', errorKind: 'rate_limit', rateLimitInfo: { rateLimitClass: 'Transient' } });
+        } else {
+          expect(response).toMatchObject({ status: 'error', failureCategory: outcome === 'external abort' ? 'external_abort' : 'provider_error' });
+        }
+      }
+    } finally {
+      capture.mockReset();
+    }
+  });
+
+  it.each([
+    { finalThread: 'saved-thread', compacted: true },
+    { finalThread: 'different-thread', compacted: false },
+  ])('detects an earlier attempt’s rollout compaction only for the final thread ($finalThread)', async ({ finalThread, compacted }) => {
+    vi.useFakeTimers();
+    vi.stubEnv('CODEX_HOME', projectDirectory);
+    const now = new Date();
+    const directory = path.join(projectDirectory, 'sessions', String(now.getFullYear()),
+      String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+    fs.mkdirSync(directory, { recursive: true });
+    const threadId = 'saved-thread';
+    const rollout = path.join(directory, `rollout-test-${threadId}.jsonl`);
+    fs.writeFileSync(rollout, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n');
+    runPlans = [{
+      type: 'stream',
+      createEvents: () => (async function* () {
+        yield { type: 'thread.started', thread_id: threadId };
+        fs.appendFileSync(rollout, JSON.stringify({ type: 'compacted', payload: { replacement_history: [] } }) + '\n');
+        yield { type: 'turn.failed', error: { message: 'stream disconnected before completion' } };
+      })(),
+    }, {
+      type: 'events',
+      events: [
+        { type: 'thread.started', thread_id: finalThread },
+        { type: 'item.completed', item: { id: 'review', type: 'agent_message', text: 'Review complete.' } },
+        { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+      ],
+    }];
+    const onStream = vi.fn();
+    const pending = new CodexClient().call('reviewer', 'Review the change', { cwd: projectDirectory, sessionId: threadId, onStream });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await pending).toMatchObject({ status: 'done', sessionId: finalThread, retryCount: 1 });
+    expect(onStream.mock.calls.filter(([event]) => event.type === 'context_compacted')).toEqual(compacted
+      ? [[{ type: 'context_compacted', data: { sessionId: threadId } }]]
+      : []);
+  });
+
+  it.each([false, true])('rollout の compacted 検出後に同一 thread・同一 options で元の Phase 1 指示を再投入する (explicit new_context=%s)', async (explicitNewContext) => {
     const now = new Date();
     const directory = path.join(
       projectDirectory,
@@ -2032,14 +2241,23 @@ describe('CodexClient retry', () => {
       String(now.getDate()).padStart(2, '0'),
     );
     fs.mkdirSync(directory, { recursive: true });
-    fs.writeFileSync(
-      path.join(directory, 'rollout-current-thread-compacted.jsonl'),
-      `${JSON.stringify({
+    const records = [
+      ...(explicitNewContext ? [{
         timestamp: now.toISOString(),
-        ordinal: 0,
+        ordinal: 27,
+        type: 'response_item',
+        payload: { type: 'function_call', name: 'new_context', arguments: '{}', call_id: 'call-context' },
+      }] : []),
+      {
+        timestamp: now.toISOString(),
+        ordinal: 31,
         type: 'compacted',
         payload: { message: '', replacement_history: [] },
-      })}\n`,
+      },
+    ];
+    fs.writeFileSync(
+      path.join(directory, 'rollout-current-thread-compacted.jsonl'),
+      records.map((record) => JSON.stringify(record)).join('\n') + '\n',
     );
     vi.stubEnv('CODEX_HOME', projectDirectory);
     runPlans = [
@@ -2048,6 +2266,13 @@ describe('CodexClient retry', () => {
         events: [
           { type: 'thread.started', thread_id: 'thread-compacted' },
           { type: 'item.completed', item: { id: 'lost', type: 'agent_message', text: '作業依頼を教えてください' } },
+          { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+        ],
+      },
+      {
+        type: 'events',
+        events: [
+          { type: 'item.completed', item: { id: 'assessment-1', type: 'agent_message', text: '{"decision":"needs_recovery"}' } },
           { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
         ],
       },
@@ -2078,6 +2303,7 @@ describe('CodexClient retry', () => {
         },
         permissionMode: 'readonly',
       },
+      progressNotesRecorder: { observe: vi.fn(), finish: vi.fn(), recoveryInstruction: () => 'original Phase 1 instruction' },
     });
 
     expect(response).toMatchObject({
@@ -2085,19 +2311,20 @@ describe('CodexClient retry', () => {
       content: 'verification completed',
       sessionId: 'thread-compacted',
     });
-    expect(runPlanIndex).toBe(2);
-    expect(startThreadCalls).toHaveLength(1);
+    expect(runPlanIndex).toBe(3);
+    expect(startThreadCalls).toHaveLength(2);
     expect(resumeThreadCalls).toEqual([{
       threadId: 'thread-compacted',
       options: startThreadCalls[0],
     }]);
-    expect(codexConstructorCalls[1]).toEqual(codexConstructorCalls[0]);
-    expect(runStreamedInputs).toHaveLength(2);
-    expect(runStreamedInputs[0]).toBe('original Phase 1 instruction');
-    expect(runStreamedInputs[1]).toContain(
-      'context が compact されたため、Phase 1 の指示を再注入します。前の依頼を継続してください',
-    );
-    expect(runStreamedInputs[1]).toContain('original Phase 1 instruction');
+    expect(codexConstructorCalls[2]).toEqual(codexConstructorCalls[0]);
+    expect(runStreamedInputs).toHaveLength(3);
+    const firstInput = JSON.parse(runStreamedInputs[0] as string) as { taktCurrentInstructions: string; userInstruction: string };
+    const recoveryInput = JSON.parse(runStreamedInputs[2] as string) as { taktCurrentInstructions: string; userInstruction: string };
+    expect(firstInput.userInstruction).toBe('original Phase 1 instruction');
+    expect(recoveryInput.userInstruction).toContain('original Phase 1 instruction');
+    expect(recoveryInput.taktCurrentInstructions).toBe(firstInput.taktCurrentInstructions);
+    expect(codexConstructorCalls[0]?.config).toHaveProperty('developer_instructions');
     expect(onStream).toHaveBeenCalledWith({
       type: 'context_compacted',
       data: { sessionId: 'thread-compacted' },
@@ -2113,6 +2340,7 @@ describe('CodexClient retry', () => {
 
   it('破棄した thread の compacted 通知で safety refusal 後の新規 thread の成功を復帰対象にしない', async () => {
     vi.useFakeTimers();
+    const retryTimer = vi.spyOn(globalThis, 'setTimeout');
     runPlans = [
       {
         type: 'events',
@@ -2147,7 +2375,13 @@ describe('CodexClient retry', () => {
         providerOptions: { codex: { networkAccess: false } },
         permissionMode: 'readonly',
       },
+      progressNotesRecorder: { observe: vi.fn(), finish: vi.fn(), recoveryInstruction: () => 'original Phase 1 instruction' },
     });
+    try {
+      await vi.waitFor(() => expect(retryTimer.mock.calls.some(([, delay]) => delay === 1000)).toBe(true));
+    } finally {
+      retryTimer.mockRestore();
+    }
     await vi.advanceTimersByTimeAsync(1000);
     const response = await pending;
 
@@ -2171,6 +2405,7 @@ describe('CodexClient retry', () => {
 
   it('safety refusal 後の新規 thread も個別に compaction 復帰し transport と rollout の重複検出で再復帰しない', async () => {
     vi.useFakeTimers();
+    const retryTimer = vi.spyOn(globalThis, 'setTimeout');
     const now = new Date();
     const directory = path.join(
       projectDirectory,
@@ -2211,6 +2446,13 @@ describe('CodexClient retry', () => {
       {
         type: 'events',
         events: [
+          { type: 'item.completed', item: { id: 'assessment', type: 'agent_message', text: '{"decision":"needs_recovery"}' } },
+          { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+        ],
+      },
+      {
+        type: 'events',
+        events: [
           { type: 'item.completed', item: { id: 'recovered', type: 'agent_message', text: 'new thread recovered' } },
           { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
         ],
@@ -2231,7 +2473,13 @@ describe('CodexClient retry', () => {
         providerOptions: { codex: { networkAccess: false } },
         permissionMode: 'readonly',
       },
+      progressNotesRecorder: { observe: vi.fn(), finish: vi.fn(), recoveryInstruction: () => 'original Phase 1 instruction' },
     });
+    try {
+      await vi.waitFor(() => expect(retryTimer.mock.calls.some(([, delay]) => delay === 1000)).toBe(true));
+    } finally {
+      retryTimer.mockRestore();
+    }
     await vi.advanceTimersByTimeAsync(1000);
     const response = await pending;
 
@@ -2240,8 +2488,8 @@ describe('CodexClient retry', () => {
       content: 'new thread recovered',
       sessionId: 'thread-b',
     });
-    expect(runPlanIndex).toBe(3);
-    expect(startThreadCalls).toHaveLength(2);
+    expect(runPlanIndex).toBe(4);
+    expect(startThreadCalls).toHaveLength(3);
     expect(resumeThreadCalls).toEqual([{
       threadId: 'thread-b',
       options: startThreadCalls[1],
@@ -2264,6 +2512,7 @@ describe('CodexClient retry', () => {
 
   it('同一 thread の transient retry では compacted 通知を保持して復帰する', async () => {
     vi.useFakeTimers();
+    const retryTimer = vi.spyOn(globalThis, 'setTimeout');
     runPlans = [
       {
         type: 'events',
@@ -2276,6 +2525,13 @@ describe('CodexClient retry', () => {
         type: 'events',
         events: [
           { type: 'item.completed', item: { id: 'lost', type: 'agent_message', text: 'lost instruction' } },
+          { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+        ],
+      },
+      {
+        type: 'events',
+        events: [
+          { type: 'item.completed', item: { id: 'assessment', type: 'agent_message', text: '{"decision":"needs_recovery"}' } },
           { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
         ],
       },
@@ -2303,7 +2559,13 @@ describe('CodexClient retry', () => {
         providerOptions: { codex: { networkAccess: false } },
         permissionMode: 'readonly',
       },
+      progressNotesRecorder: { observe: vi.fn(), finish: vi.fn(), recoveryInstruction: () => 'original Phase 1 instruction' },
     });
+    try {
+      await vi.waitFor(() => expect(retryTimer.mock.calls.some(([, delay]) => delay === 1000)).toBe(true));
+    } finally {
+      retryTimer.mockRestore();
+    }
     await vi.advanceTimersByTimeAsync(1000);
     const response = await pending;
 
@@ -2312,8 +2574,8 @@ describe('CodexClient retry', () => {
       content: 'same thread recovered',
       sessionId: 'thread-a',
     });
-    expect(runPlanIndex).toBe(3);
-    expect(startThreadCalls).toHaveLength(0);
+    expect(runPlanIndex).toBe(4);
+    expect(startThreadCalls).toHaveLength(1);
     expect(resumeThreadCalls).toHaveLength(3);
     expect(resumeThreadCalls.every((call) => call.threadId === 'thread-a')).toBe(true);
     expect(onStream.mock.calls.filter(([event]) => (
@@ -2403,6 +2665,52 @@ describe('CodexClient retry', () => {
     expect(onStream.mock.calls.filter(([event]) => event.type === 'context_compacted')).toHaveLength(0);
   });
 
+  it('進捗メモ保存中の TypeError を provider エラーにせず、新規 session で Phase 1 を再実行しない', async () => {
+    const failure = new TypeError('Cannot read properties of undefined');
+    const turn = (id: string): RunPlan => ({ type: 'events', events: [
+      { type: 'thread.started', thread_id: id },
+      { type: 'item.completed', item: { id: 'note', type: 'agent_message', text: 'Changed input.ts. Remaining: tests.' } },
+      { type: 'item.started', item: { id: 'cmd', type: 'command_execution', command: 'npm test', status: 'in_progress' } },
+      { type: 'item.completed', item: { id: 'cmd', type: 'command_execution', command: 'npm test', aggregated_output: 'ok', exit_code: 0, status: 'completed' } },
+      { type: 'item.completed', item: { id: 'answer', type: 'agent_message', text: 'Implementation complete.' } },
+      { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } },
+    ] });
+    runPlans = [turn('thread-edit'), turn('thread-fresh')];
+    const { runAgent } = await import('../agents/runner.js');
+    const { runPhase1WithEmptyRecovery } = await import('../core/workflow/engine/phase1-empty-recovery.js');
+    const { ProgressNotesStore } = await import('../infra/progress-notes/store.js');
+    const append = vi.spyOn(ProgressNotesStore.prototype, 'append').mockImplementation(() => { throw failure; });
+    const execute = vi.fn((attempt: { instruction: string; sessionId: string | undefined }) => runAgent(undefined, attempt.instruction, {
+      cwd: projectDirectory,
+      executionPhase: 1,
+      edit: true,
+      sessionId: attempt.sessionId,
+      childProcessEnv: { CODEX_HOME: projectDirectory },
+      resolvedExecution: {
+        provider: 'codex',
+        model: 'gpt-test',
+        providerOptions: { codex: { networkAccess: false } },
+        permissionMode: 'edit',
+      },
+      progressNotes: {
+        reportDir: path.join(projectDirectory, '.takt', 'runs', 'run', 'reports'),
+        task: 'implement validation',
+        stepName: 'implement',
+        definition: 'editing step',
+        bindsSourceRevision: false,
+      },
+    }));
+
+    try {
+      await expect(runPhase1WithEmptyRecovery({
+        instruction: 'Implement validation.', initialSessionId: undefined, discardSession: vi.fn(), execute,
+      })).rejects.toBe(failure);
+      expect(append).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledOnce();
+      expect(runPlanIndex).toBe(1);
+    } finally { append.mockRestore(); }
+  });
+
   it('session ID がない compaction 復帰は失敗応答と result event を返し新規 thread を開始しない', async () => {
     startThreadId = undefined;
     runPlans = [{
@@ -2428,6 +2736,7 @@ describe('CodexClient retry', () => {
         providerOptions: { codex: { networkAccess: false } },
         permissionMode: 'readonly',
       },
+      progressNotesRecorder: { observe: vi.fn(), finish: vi.fn(), recoveryInstruction: () => 'original Phase 1 instruction' },
     });
 
     expect(response).toMatchObject({
