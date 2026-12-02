@@ -1119,3 +1119,80 @@ describe('runtime-provider loader', () => {
     });
   });
 });
+
+describe('runtime-provider loader — mcp guidance', () => {
+  let guidanceRoot: string;
+  let runtimeDir: string;
+  let otherCwd: string;
+  let originalCwd: string;
+
+  type GuidanceDoc = { mcp?: { servers?: Record<string, { guidance?: unknown }> } };
+
+  function load(lines: string[]): GuidanceDoc | undefined {
+    writeRuntimeFile(join(runtimeDir, RUNTIME_PROVIDER_FILENAME), lines);
+    return loadRuntimeProviderFileAt(join(runtimeDir, RUNTIME_PROVIDER_FILENAME)) as GuidanceDoc | undefined;
+  }
+
+  beforeEach(() => {
+    guidanceRoot = mkdtempSync(join(tmpdir(), 'takt-runtime-guidance-'));
+    runtimeDir = join(guidanceRoot, 'runtime-home');
+    otherCwd = join(guidanceRoot, 'elsewhere');
+    mkdirSync(otherCwd, { recursive: true });
+    originalCwd = process.cwd();
+    mockedHome.value = join(guidanceRoot, 'fake-home');
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    mockedHome.value = '';
+    rmSync(guidanceRoot, { recursive: true, force: true });
+  });
+
+  it('keeps inline guidance as the resolved text', () => {
+    const doc = load(['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance: "Use kb for lookups."']);
+    expect(doc?.mcp?.servers?.kb?.guidance).toBe('Use kb for lookups.');
+  });
+
+  it('resolves a file reference relative to the runtime.yaml directory, not the cwd', () => {
+    writeRuntimeFile(join(runtimeDir, 'guides', 'kb.md'), ['KB guide']);
+    process.chdir(otherCwd);
+    const doc = load(['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance:', '        file: guides/kb.md']);
+    expect(doc?.mcp?.servers?.kb?.guidance).toBe('KB guide');
+  });
+
+  it('expands ~/ in a file reference using the home directory', () => {
+    writeRuntimeFile(join(mockedHome.value, 'notes', 'kb.md'), ['Home guide']);
+    const doc = load(['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance:', '        file: "~/notes/kb.md"']);
+    expect(doc?.mcp?.servers?.kb?.guidance).toBe('Home guide');
+  });
+
+  it('fails at load time for an empty inline guidance, naming the file', () => {
+    expect(() => load(['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance: ""']))
+      .toThrow(RUNTIME_PROVIDER_FILENAME);
+  });
+
+  it('fails at load time for a missing guidance file, naming the server and the resolved path', () => {
+    const lines = ['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance:', '        file: missing.md'];
+    expect(() => load(lines)).toThrow(/kb/);
+    expect(() => load(lines)).toThrow(join(runtimeDir, 'missing.md'));
+  });
+
+  it('fails at load time for a guidance file that contains only whitespace', () => {
+    writeRuntimeFile(join(runtimeDir, 'blank.md'), ['  ', '']);
+    const lines = ['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance:', '        file: blank.md'];
+    expect(() => load(lines)).toThrow(/kb/);
+    expect(() => load(lines)).toThrow(join(runtimeDir, 'blank.md'));
+  });
+
+  it('resolves global and project guidance files each against their own runtime.yaml directory', () => {
+    const gDir = join(guidanceRoot, 'g-.takt');
+    const pDir = join(guidanceRoot, 'p-.takt');
+    writeRuntimeFile(join(gDir, 'g.md'), ['GLOBAL']);
+    writeRuntimeFile(join(pDir, 'g.md'), ['PROJECT']);
+    const lines = ['version: 1', 'mcp:', '  servers:', '    kb:', '      command: kb-srv', '      guidance:', '        file: g.md'];
+    writeRuntimeFile(join(gDir, RUNTIME_PROVIDER_FILENAME), lines);
+    writeRuntimeFile(join(pDir, RUNTIME_PROVIDER_FILENAME), lines);
+    const { runtimeFile } = resolveRuntimeProviderFileWithOrigins({ globalConfigDir: gDir, projectConfigDir: pDir });
+    expect((runtimeFile as GuidanceDoc).mcp?.servers?.kb?.guidance).toBe('PROJECT');
+  });
+});

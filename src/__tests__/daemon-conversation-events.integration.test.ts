@@ -6,12 +6,13 @@ import type { ChildProcess } from 'node:child_process';
 import * as spawnModule from '../shared/utils/spawn.js';
 import { createTurnProcessHost } from '../features/daemon/turnProcessHost.js';
 import type { DaemonProcessMessage } from '../core/daemon/processProtocol.js';
-import type { ConversationChange, RuntimeMessage, TurnStart } from '../core/daemon/messages.js';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import type { ConversationChange, InquiryNotice, RuntimeMessage, TurnResult, TurnStart } from '../core/daemon/messages.js';
+import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as slackPorts from '../features/daemon/slackPorts.js';
 import * as watcherModule from '../features/daemon/watchers/index.js';
+import * as patrolModule from '../features/daemon/patrols.js';
 import { WatchGoalReader, type WatchGoal } from '../features/daemon/watchers/goalReader.js';
 import * as workspaceRegistry from '../infra/config/global/workspaceRegistry.js';
 import { createDaemonDispatcher } from '../features/daemon/dispatcher.js';
@@ -26,6 +27,7 @@ import { FileWatchRecords } from '../infra/daemon/watchRecords.js';
 import { startDirectoryWatcher } from '../features/daemon/watchers/directories.js';
 import { readWatchTasks } from '../features/daemon/watchers/state.js';
 import { FileEventStore } from '../infra/daemon/eventStore.js';
+import { DaemonNotifications } from '../infra/daemon/notifications.js';
 import { DaemonPersistedFiles } from '../infra/daemon/persistedFiles.js';
 import * as daemonPrivateFiles from '../infra/daemon/privateFile.js';
 import { createWatchSource } from './helpers/daemon-watch-source.js';
@@ -50,6 +52,10 @@ import { inquiryAnswerEvent } from '../features/daemon/inquiryAnswerEvent.js';
 import { EventRecordSchema } from '../infra/daemon/eventRecord.js';
 import * as watchLoop from '../features/daemon/watchers/loop.js';
 import { DaemonConversations } from '../features/daemon/conversationState.js';
+import { createTurnBusiness } from '../features/daemonTurn/turnBusiness.js';
+import * as providers from '../infra/providers/index.js';
+import type { ProviderAgent } from '../infra/providers/types.js';
+import { makeProvider } from './test-helpers.js';
 
 const turnData = (prompt: string) => JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n') + 2));
 const ipc = vi.hoisted(() => ({ initializingCount: 0 }));
@@ -100,6 +106,54 @@ it('releases fixture initialization protection after both successful and failed 
   await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce(), { timeout: 3000 });
 });
 
+it.each([true, false])('tries unsaved completed tools once during idle shutdown (save recovers=%s)', async (recovers) => {
+  const logged: string[] = [];
+  const restore = installDaemonErrorLog(async (message) => { logged.push(message); });
+  cleanups.push(async () => { restore(); });
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const startLoop = watchLoop.startWatchLoop;
+  let checkIdle!: () => Promise<void>;
+  vi.spyOn(watchLoop, 'startWatchLoop').mockImplementation((interval, check, onError) => {
+    if (interval !== 500) return startLoop(interval, check, onError);
+    checkIdle = () => check(new AbortController().signal);
+    return { wake() {}, async drain() {}, async close() {} };
+  });
+  const f = await fixture();
+  const toolEvent = (call: Awaited<ReturnType<typeof f.runner.started>>, event: { type: 'tool_use'; data: { id: string; tool: string; input: Record<string, unknown> } }
+    | { type: 'tool_result'; data: { id: string; content: string; isError: boolean } }) => f.dispatcher.post({ kind: 'turn_progress', turn: call.turn,
+    message: { kind: 'tool_event', eventId: randomUUID(), event: { ...event, toolActivity: { callId: 'call', operationId: call.turn.operationId, generation: call.turn.generation } } } });
+  accepted(await f.post('failed-history'));
+  const first = await f.runner.started(1);
+  await toolEvent(first, { type: 'tool_use', data: { id: 'tool', tool: 'Read', input: { file_path: 'retained.ts' } } });
+  const failure = new Error('History unavailable');
+  const append = vi.spyOn(f.conversations.store, 'appendCompletedTool').mockRejectedValueOnce(failure);
+  if (!recovers) append.mockRejectedValue(failure);
+  await toolEvent(first, { type: 'tool_result', data: { id: 'tool', content: 'retained', isError: false } });
+  await f.runner.finish(first); await f.dispatcher.drain();
+  f.input.detach(f.opened.attachmentId);
+  const reopened = await f.input.open({ conversationId: f.id, assignment: { kind: 'repository', repositoryDirectory: f.repository },
+    speaker: { namespace: 'local', id: 'operator' }, binding: { port: 'tui', key: 'reconnect', counterpart: { namespace: 'local', id: 'operator' } } },
+  { async deliver() { return { kind: 'delivered' }; } });
+  const histories = [];
+  for await (const item of reopened.read.items) if (item.kind === 'tool_history') histories.push(item.history);
+  reopened.read.complete(); f.input.detach(reopened.attachmentId);
+  expect(histories).toMatchObject([{ history: { entries: [{ status: 'success', input: { file_path: 'retained.ts' } }] } }]);
+  expect(await new ConversationStateStore(f.directory).readToolHistories(f.id)).toEqual([]);
+  now += 500; await checkIdle();
+  await vi.waitFor(() => expect(f.runner.closed).toBe(true), { timeout: 3000 });
+  await f.close();
+  expect(append).toHaveBeenCalledTimes(2);
+  const restarted = await new ConversationStateStore(f.directory).readToolHistories(f.id);
+  if (recovers) {
+    expect(restarted).toMatchObject([{ operationId: first.turn.operationId,
+      history: { entries: [{ status: 'success', input: { file_path: 'retained.ts' } }] } }]);
+    expect(restarted.flatMap((history) => history.history.entries)).toHaveLength(1);
+  } else expect(restarted).toEqual([]);
+  expect(logged.filter((message) => message === failure.message)).toHaveLength(recovers ? 1 : 2);
+  await f.stopped;
+});
+
 it.each([0, 1])('compares idle shutdown during snapshot preparation with %s initializing connections', async (initializing) => {
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -127,11 +181,10 @@ it.each([0, 1])('compares idle shutdown during snapshot preparation with %s init
     const reached = deferred<void>();
     const resume = deferred<void>();
     const snapshot = daemon.dispatcher.snapshot.bind(daemon.dispatcher);
-    vi.spyOn(daemon.dispatcher, 'snapshot').mockImplementation(async (id) => {
-      const saved = await snapshot(id);
+    vi.spyOn(daemon.dispatcher, 'snapshot').mockImplementation(async (id, request) => {
       reached.resolve();
       await resume.promise;
-      return saved;
+      return snapshot(id, request);
     });
     const opening = daemon.input.open({ conversationId: conversationId(assignment), assignment,
       speaker: { namespace: 'local', id: 'operator' },
@@ -177,7 +230,7 @@ it.each([
   const store = new StandaloneInquiryStore(f.directory, owner);
   const question = await store.create({ body,
     operation: { toolName: 'takt_ask_standalone_question', args: '{}', cwd: f.repository } });
-  const before = await f.conversations.snapshot(f.id);
+  const before = await f.conversations.snapshot(f.id, { toolHistory: false });
   const pending = [];
   for await (const item of before.items) if (item.kind === 'inquiry') pending.push(item.inquiry.question.id);
   before.complete();
@@ -229,7 +282,7 @@ it.each([
   expect(execute).toHaveBeenCalledOnce();
   expect(turnData(execute.mock.calls[0]![0].prompt)).toEqual({ goalId: null, ...expected.inquiryAnswer });
   expect(await readdir(inbox)).toEqual([]);
-  const after = await f.conversations.snapshot(f.id);
+  const after = await f.conversations.snapshot(f.id, { toolHistory: false });
   const remaining = [];
   for await (const item of after.items) if (item.kind === 'inquiry') remaining.push(item.inquiry.question.id);
   after.complete();
@@ -386,6 +439,147 @@ it.each([
     await answering;
     mark.mockRestore();
   }
+});
+
+const savedGoalAnswer = (text: string) => ({ answeredBy: 'human' as const, text, source: 'tui' as const, answeredAt: '2026-11-08T12:00:00Z' });
+const goalWithQuestion = (questionId: string, body: string, answerText: string): Goal => ({ ...goalRecord(),
+  questions: [{ id: questionId, recipient: 'human' as const, body, status: 'answered' as const, answer: savedGoalAnswer(answerText) }] });
+
+async function goalAnswerFixture(...goals: Goal[]) {
+  vi.spyOn(patrolModule, 'startManagerPatrols').mockReturnValue({ wake() {}, async drain() {}, async close() {} });
+  vi.spyOn(watcherModule, 'startDaemonWatchers').mockImplementation(() => ({ changed() {}, async drain() {}, async close() {} }));
+  vi.spyOn(workspaceRegistry, 'findWorkspaceForRepository').mockResolvedValue(undefined);
+  vi.spyOn(autoRun, 'ensureManagerRun').mockResolvedValue(undefined);
+  return fixture(async (_directory, repository) => {
+    for (const goal of goals) {
+      const directory = join(repository, '.takt', 'goals', goal.id);
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, 'goal.json'), JSON.stringify(goal));
+    }
+  });
+}
+
+function goalAnswerReceiver(f: Awaited<ReturnType<typeof fixture>>, files: DaemonPersistedFiles, inbox: string) {
+  const target = { targetId: f.repository, conversationId: f.id, kind: 'inbox' as const, directory: inbox, generation: 'answer' };
+  return (name: string) => receiveInboxChange({ target, path: join(inbox, name), removed: false, generation: 'answer', value: {} },
+    files, f.conversations, f.dispatcher);
+}
+
+function goalAnswerService(directory: string, execute: PreparedConversationRuntime['executor']['execute']) {
+  return createConversationTurnService(directory, { async resolve() {
+    return { provider: 'mock', model: null, language: 'en', contextKey: 'goal-answer', executor: { execute } };
+  }, async close() {} });
+}
+
+it('deduplicates one saved goal answer delivered through different inbox files', async () => {
+  const questionId = randomUUID();
+  const body = 'Continue the export verification?';
+  const answer = savedGoalAnswer('Continue');
+  const goal = goalWithQuestion(questionId, body, answer.text);
+  const f = await goalAnswerFixture(goal);
+  const files = new DaemonPersistedFiles(f.directory);
+  const inbox = await files.inboxDirectory(f.repository);
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: goal.id, questionId, answer });
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: goal.id, questionId, answer });
+  const names = await readdir(inbox);
+  expect(names).toHaveLength(2);
+  const accept = vi.spyOn(f.dispatcher, 'accept');
+  const receive = goalAnswerReceiver(f, files, inbox);
+  for (const name of names) await receive(name);
+  const ids = accept.mock.calls.map(([value]) => value.eventId);
+  expect(new Set(ids).size).toBe(1);
+  expect(ids[0]).toMatch(/^goal-answer-[a-f0-9]{64}$/);
+  const execute = vi.fn<PreparedConversationRuntime['executor']['execute']>().mockResolvedValue({
+    message: 'Answer received', summary: null, sessionId: 'goal-answer', assignment: undefined,
+  });
+  const service = goalAnswerService(f.directory, execute);
+  await f.dispatcher.drain();
+  const call = await f.runner.started(1);
+  const outcome = await service.execute(call.input, { signal: call.signal, progress() {},
+    request: (request) => f.dispatcher.request(call.turn, request, call.signal) });
+  await f.runner.finish(call, outcome);
+  await f.dispatcher.drain();
+  expect(execute).toHaveBeenCalledOnce();
+  expect(f.runner.calls).toHaveLength(1);
+  expect(turnData(execute.mock.calls[0]![0].prompt)).toMatchObject({ kind: 'inquiry_answered',
+    goalId: goal.id, questionId, question: body, answer });
+  expect(await readdir(inbox)).toEqual([]);
+});
+
+it('deduplicates a saved goal answer redelivered after a daemon restart', async () => {
+  const questionId = randomUUID();
+  const body = 'Continue after the restart?';
+  const answer = savedGoalAnswer('Continue');
+  const goal = goalWithQuestion(questionId, body, answer.text);
+  let f = await goalAnswerFixture(goal);
+  const files = new DaemonPersistedFiles(f.directory);
+  const inbox = await files.inboxDirectory(f.repository);
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: goal.id, questionId, answer });
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: goal.id, questionId, answer });
+  const [first] = await readdir(inbox);
+  const execute = vi.fn<PreparedConversationRuntime['executor']['execute']>().mockResolvedValue({
+    message: 'Answer received', summary: null, sessionId: 'goal-answer', assignment: undefined,
+  });
+  const service = goalAnswerService(f.directory, execute);
+  await goalAnswerReceiver(f, files, inbox)(first!);
+  await f.dispatcher.drain();
+  const call = await f.runner.started(1);
+  const outcome = await service.execute(call.input, { signal: call.signal, progress() {},
+    request: (request) => f.dispatcher.request(call.turn, request, call.signal) });
+  await f.runner.finish(call, outcome);
+  await f.dispatcher.drain();
+  expect(execute).toHaveBeenCalledOnce();
+  await f.close();
+  f = await fixture();
+  const [remaining] = await readdir(inbox);
+  expect(remaining).toBeDefined();
+  expect(remaining).not.toBe(first);
+  await goalAnswerReceiver(f, new DaemonPersistedFiles(f.directory), inbox)(remaining!);
+  await f.dispatcher.drain();
+  expect(f.runner.calls).toHaveLength(0);
+  expect(execute).toHaveBeenCalledOnce();
+  expect(await readdir(inbox)).toEqual([]);
+});
+
+it('processes goal answers for different goals and questions as separate events', async () => {
+  const sharedQuestionId = randomUUID();
+  const otherQuestionId = randomUUID();
+  const answer = savedGoalAnswer('Export');
+  const firstGoal = goalWithQuestion(sharedQuestionId, 'Which goal handles the export?', answer.text);
+  const secondGoal = { ...goalWithQuestion(sharedQuestionId, 'Which goal handles the import?', answer.text), id: randomUUID() };
+  const f = await goalAnswerFixture(firstGoal, secondGoal);
+  const files = new DaemonPersistedFiles(f.directory);
+  const inbox = await files.inboxDirectory(f.repository);
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: firstGoal.id, questionId: sharedQuestionId, answer });
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: firstGoal.id, questionId: otherQuestionId, answer });
+  saveManagerEvent(f.repository, { kind: 'answer', goalId: secondGoal.id, questionId: sharedQuestionId, answer });
+  const names = await readdir(inbox);
+  expect(names).toHaveLength(3);
+  const accept = vi.spyOn(f.dispatcher, 'accept');
+  const receive = goalAnswerReceiver(f, files, inbox);
+  for (const name of names) await receive(name);
+  expect(new Set(accept.mock.calls.map(([value]) => value.eventId)).size).toBe(3);
+  const execute = vi.fn<PreparedConversationRuntime['executor']['execute']>().mockResolvedValue({
+    message: 'Answer received', summary: null, sessionId: 'goal-answer', assignment: undefined,
+  });
+  const service = goalAnswerService(f.directory, execute);
+  const events: unknown[] = [];
+  for (let index = 0; index < 3; index++) {
+    await vi.waitFor(() => expect(f.runner.calls.length).toBeGreaterThan(index), { timeout: 3000 });
+    const call = f.runner.calls[index]!;
+    events.push(call.input.event.event);
+    const outcome = await service.execute(call.input, { signal: call.signal, progress() {},
+      request: (request) => f.dispatcher.request(call.turn, request, call.signal) });
+    await f.runner.finish(call, outcome);
+    await f.dispatcher.drain();
+  }
+  expect(execute).toHaveBeenCalledTimes(3);
+  expect(events).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'inquiry_answered', goalId: firstGoal.id, questionId: sharedQuestionId }),
+    expect.objectContaining({ kind: 'inquiry_answered', goalId: firstGoal.id, questionId: otherQuestionId }),
+    expect.objectContaining({ kind: 'inquiry_answered', goalId: secondGoal.id, questionId: sharedQuestionId }),
+  ]));
+  expect(await readdir(inbox)).toEqual([]);
 });
 
 it('retains a standalone answer after storage rejection and consumes it after successful admission', async () => {
@@ -728,6 +922,25 @@ it.each([
   expect(restarted.runner.calls).toHaveLength(source === 'event' ? 2 : 1);
 });
 
+it('merges earlier interrupted images with a later unfinished image turn on restart', async () => {
+  const earlier = randomUUID();
+  const later = randomUUID();
+  const f = await fixture(async (directory, repository) => {
+    await mkdir(join(directory, 'conversations'), { recursive: true });
+    await writeFile(join(directory, 'conversations', `${conversationId({ kind: 'repository', repositoryDirectory: repository })}.json`),
+      JSON.stringify({ ...conversationRecord(repository), interruptedMessage: 'Earlier', interruptedImageAttachmentIds: [earlier] }));
+  });
+  const event = input('Later', f.id);
+  if (event.event.kind !== 'human_command' || event.event.command.kind !== 'message') throw new Error('Expected human message');
+  event.event.command.imageAttachmentIds = [later];
+  accepted(await f.dispatcher.accept(event));
+  await f.runner.started(1);
+  await f.close();
+  expect((await new ConversationStateStore(f.directory).read(f.id))?.state).toMatchObject({
+    interruptedMessage: 'Earlier\n\nLater', interruptedImageAttachmentIds: [earlier, later],
+  });
+});
+
 it('roundtrips message-only changes and clearing through IPC and conversation storage', async () => {
   const f = await fixture();
   accepted(await f.post('state-update'));
@@ -962,7 +1175,7 @@ it('persists a blocked notification for a large goal after an unattached turn pr
   const saved = JSON.parse(await readFile(path, 'utf8')) as Goal;
   expect(saved.notifications).toEqual([expect.objectContaining({ id: admission.operationId, kind: 'blocked', severity: 'error' })]);
   expect(f.outputs).toHaveLength(outputCount);
-  const snapshot = await f.conversations.snapshot(f.id);
+  const snapshot = await f.conversations.snapshot(f.id, { toolHistory: false });
   const items = [];
   for await (const item of snapshot.items) items.push(item);
   snapshot.complete();
@@ -1187,12 +1400,13 @@ it('settles interruption after a save commits before its reply reaches the child
     } }),
     transport: { async send(message) {
       if (message.kind === 'daemon_request') {
-        const reply = await f.dispatcher.request(message.turn, message.request, new AbortController().signal);
-        expect(reply).toMatchObject({ kind: 'state_saved', version: 1 });
-        committed.resolve();
-        await releaseReply.promise;
-        await runtime.receive({ ...envelope, kind: 'daemon_reply', turn: message.turn, requestId: message.requestId, reply });
-        replied.resolve();
+        // 書き込みの完了と返信の到着は別に起きる。返信だけを遅らせる。
+        void f.dispatcher.request(message.turn, message.request, new AbortController().signal).then(async (reply) => {
+          expect(reply).toMatchObject({ kind: 'state_saved', version: 1 });
+          committed.resolve();
+          await releaseReply.promise;
+          await runtime.receive({ ...envelope, kind: 'daemon_reply', turn: message.turn, requestId: message.requestId, reply });
+        }).then(replied.resolve, replied.reject);
       } else if (message.kind === 'turn_finished') {
         expect(message.outcome).toMatchObject({ kind: 'interrupted', change: { expectedVersion: 0 } });
         await f.runner.finish(active, message.outcome);
@@ -1250,7 +1464,7 @@ it('recovers the reserved goal ID after its registration event leaves the inbox 
   expect((await f.conversations.store.read(f.id))?.state.approval?.state).toBe('reserved');
   await f.runner.finish(registration, { kind: 'interrupted' });
   accepted(await f.dispatcher.accept({ ...input('reapprove', f.id), event: { kind: 'human_command',
-    speaker: { namespace: 'local', id: 'operator' }, command: { kind: 'approve_summary', revision: 1 } } }));
+    speaker: { namespace: 'local', id: 'operator' }, command: { kind: 'approve_summary', revision: 1, conversationId: f.id } } }));
   const retry = await f.runner.started(2);
   const resolve = vi.fn();
   const service = createConversationTurnService(f.directory, { resolve, async close() {} });
@@ -1263,28 +1477,320 @@ it('recovers the reserved goal ID after its registration event leaves the inbox 
   expect(resolve).not.toHaveBeenCalled();
 });
 
-it.each<TurnOutcome>([
-  { kind: 'completed', result: { kind: 'reply', message: 'checked' } },
-  { kind: 'failed', message: 'failed' },
-  { kind: 'interrupted' },
-])('includes the operation ID in the director result notification: $kind', async (outcome) => {
+it.each([
+  { outcome: { kind: 'completed', result: { kind: 'reply', message: 'The requested check passed' } }, status: 'completed', target: 'repository' },
+  { outcome: { kind: 'completed', result: { kind: 'error', code: 'operation_failed', message: 'The tool failed' } }, status: 'failed', target: 'repository' },
+  { outcome: { kind: 'failed', message: 'The manager process failed' }, status: 'failed', target: 'repository' },
+  { outcome: { kind: 'interrupted' }, status: 'interrupted', target: 'repository' },
+  { outcome: { kind: 'completed', result: { kind: 'reply', message: 'The selected repository was checked' } }, status: 'completed', target: 'workspace' },
+] satisfies Array<{ outcome: TurnOutcome; status: string; target: 'repository' | 'workspace' }>)('delivers a correlated $status result from a $target manager to director without notifying the human', async ({ outcome, status, target }) => {
+  const f = await fixture();
+  let managerId = f.id;
+  const repositoryDirectory = target === 'workspace' ? join(f.directory, 'other-repository') : undefined;
+  if (repositoryDirectory !== undefined) {
+    await mkdir(repositoryDirectory);
+    const workspaceId = randomUUID();
+    const directory = join(f.directory, 'workspaces', workspaceId);
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'workspace.json'), JSON.stringify({
+      id: workspaceId, name: 'Workspace', repositoryDirectories: [f.repository, repositoryDirectory],
+    }));
+    const assignment = { kind: 'workspace' as const, workspaceId };
+    await f.conversations.ensure(assignment);
+    managerId = conversationId(assignment);
+  }
+
+  const director = conversationId({ kind: 'daemon' });
+  accepted(await f.dispatcher.accept(input('director-turn', director)));
+  const call = await f.runner.started(1);
+  const request = { kind: 'accept_director_message' as const, conversationId: managerId, eventId: 'director-input', requestId: 'director-input',
+    text: 'inspect', origin: 'human' as const, occurredAt: '2026-11-03T00:00:00Z',
+    ...(repositoryDirectory === undefined ? {} : { repositoryDirectory }) };
+  const receipt = await f.dispatcher.request(call.turn, request, call.signal);
+  if (receipt.kind !== 'event_accepted') throw new Error('Expected manager acceptance');
+  accepted(receipt.admission);
+  const { operationId } = receipt.admission;
+  const manager = await f.runner.started(2);
+  expect(manager.turn.conversationId).toBe(managerId);
+  expect(manager.input.event.event).toMatchObject({ kind: 'director_message', text: request.text, origin: request.origin,
+    ...(repositoryDirectory === undefined ? {} : { repositoryDirectory }) });
+  await f.runner.finish(call);
+  await f.runner.finish(manager, outcome);
+
+  const delivery = await f.runner.started(3);
+  expect(delivery.turn.conversationId).toBe(director);
+  expect(delivery.input.event.event).toEqual({ kind: 'manager_result', managerId, operationId, outcome: status });
+  expect(await f.dispatcher.request(delivery.turn, request, delivery.signal)).toMatchObject({ kind: 'error', code: 'forbidden' });
+  await f.runner.finish(delivery, { kind: 'completed', result: { kind: 'notice', message: '' } });
+  await f.dispatcher.drain();
+  const notices = [];
+  for await (const notice of f.conversations.notifications.iterate()) notices.push(notice);
+  expect(notices).toEqual([]);
+  expect(f.dispatcher.hasPendingEvents).toBe(false);
+  expect(f.runner.calls).toHaveLength(3);
+});
+
+it.each([false, true])('reads the complete saved result before its event turn (interrupt the event turn: %s)', async (interrupt) => {
+  const f = await fixture(async (directory) => { await writeFile(join(directory, 'config.yaml'), 'provider: mock\nlanguage: ja\n'); });
+  const assignment = { kind: 'daemon' as const };
+  const director = conversationId(assignment);
+  const followUp = '何か結果は届いた？';
+  const reply = `#2043 の調査結果\n${'調査記録'.repeat(90)}\n#2053 の調査結果\n${'確認した受け入れ条件'.repeat(90)}\n以上が2件です。`;
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
+  const readReply = async (connection: { url: string; headers?: Record<string, string> }, operationId: string, signal: AbortSignal) => {
+    const client = new Client({ name: 'director-result-test', version: 'test' });
+    try {
+      await client.connect(new StreamableHTTPClientTransport(new URL(connection.url), { requestInit: { headers: connection.headers } }));
+      let offset: number | null = 0;
+      let content = '';
+      do {
+        const result = await client.callTool({ name: 'takt_get_director_history',
+          arguments: { kind: 'delegation', id: operationId, field: 'reply', offset, maxBytes: 301 } }, undefined, { signal });
+        expect(result.isError).not.toBe(true);
+        const first = (result.content as Array<{ text: string }>)[0]!;
+        const page = (JSON.parse(first.text) as { page: { content: string; nextOffset: number | null } }).page;
+        content += page.content;
+        offset = page.nextOffset;
+      } while (offset !== null);
+      return content;
+    } finally { await client.close(); }
+  };
+
+  const callProvider = vi.fn<ProviderAgent['call']>(async (prompt, options) => {
+    const data = turnData(prompt) as { text: string; availableManagerResults?: Array<{ operationId: string; managerId: string }> }
+      | { kind: 'manager_result'; operationId: string };
+    const connection = options?.mcpServers?.takt_director;
+    if (connection?.type !== 'http' || options?.abortSignal === undefined) throw new Error('No Director MCP connection');
+    const operationId = 'kind' in data ? data.operationId
+      : data.availableManagerResults?.[0]?.operationId ?? data.text.split(' ').at(-1)!;
+    const content = await readReply(connection, operationId, options.abortSignal);
+    expect(content).toBe(reply);
+    const toolId = 'history';
+    options.onStream?.({ type: 'tool_use', data: { id: toolId, tool: 'mcp__takt_director__takt_get_director_history', input: { id: operationId } } });
+    options.onStream?.({ type: 'tool_result', data: { id: toolId, content, isError: false } });
+    return { persona: 'director', status: 'done', content, sessionId: 'director-session', timestamp: new Date() };
+  });
+  vi.spyOn(providers, 'getProvider').mockReturnValue(makeProvider({ supportsStrictToolAllowlist: true,
+    supportedMcpTransports: new Set(['http']), setup: () => ({ call: callProvider }) }));
+
+  const executeDirector = async (call: Awaited<ReturnType<typeof f.runner.started>>) => {
+    const business = await createTurnBusiness(f.directory, assignment);
+    try {
+      const start = parseDaemonProcessMessage({ protocolVersion: 1, launchId: 'director-replies', kind: 'start_turn', input: call.input }, 'director-replies');
+      if (start.kind !== 'start_turn') throw new Error('Expected director turn start');
+      return await business.execute(start.input, { signal: call.signal,
+        progress: (message) => f.dispatcher.post({ kind: 'turn_progress', turn: call.turn, message }),
+        request: (request, signal) => f.dispatcher.request(call.turn, request, signal ?? call.signal) });
+    } finally { await business.close(); }
+  };
+
+  accepted(await f.dispatcher.accept(input('新しい Issue を調べて', director)));
+  const first = await f.runner.started(1);
+  const request = '最近の Issue を調べて、対応するべき候補を教えてください。';
+  const receipt = await f.dispatcher.request(first.turn, { kind: 'accept_director_message', conversationId: f.id,
+    eventId: 'investigate', requestId: 'investigate', text: request, origin: 'human', occurredAt: '2026-11-03T00:00:00Z' }, first.signal);
+  if (receipt.kind !== 'event_accepted') throw new Error('Expected manager acceptance');
+  accepted(receipt.admission);
+  const { operationId } = receipt.admission;
+  await f.runner.finish(first);
+  const manager = await f.runner.started(2);
+
+  const applying = deferred<void>();
+  const apply = deferred<void>();
+  const applyResult = f.conversations.apply.bind(f.conversations);
+  vi.spyOn(f.conversations, 'apply').mockImplementation(async (result) => {
+    if (result.operationId === operationId) { applying.resolve(); await apply.promise; }
+    await applyResult(result);
+  });
+  const completing = f.runner.finish(manager, { kind: 'completed', result: { kind: 'reply', message: reply } });
+  try {
+    await applying.promise;
+    accepted(await f.dispatcher.accept(input(followUp, director)));
+    const call = await f.runner.started(3);
+    const outcome = await executeDirector(call);
+    expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'reply', message: reply } });
+    expect(turnData(callProvider.mock.calls[0]![0])).toEqual({ text: followUp, speaker: { namespace: 'test', id: 'person' },
+      availableManagerResults: [{ operationId, managerId: f.id }] });
+    await f.runner.finish(call, outcome);
+  } finally {
+    apply.resolve();
+    await completing;
+  }
+
+  const delivery = await f.runner.started(4);
+  if (interrupt) {
+    expect(await f.dispatcher.control({ kind: 'interrupt', ...delivery.turn })).toEqual({ kind: 'interrupted' });
+    await f.runner.finish(delivery, { kind: 'interrupted' });
+    expect(f.dispatcher.hasPendingEvents).toBe(false);
+    accepted(await f.dispatcher.accept(input(`Read saved result ${operationId}`, director)));
+    const followUp = await f.runner.started(5);
+    expect(followUp.turn.conversationId).toBe(director);
+    const outcome = await executeDirector(followUp);
+    expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'reply', message: reply } });
+    await f.runner.finish(followUp, outcome);
+    expect(f.dispatcher.hasPendingEvents).toBe(false);
+    return;
+  }
+
+  const outcome = await executeDirector(delivery);
+  expect(turnData(callProvider.mock.calls[1]![0])).toEqual({ kind: 'manager_result', operationId, managerId: f.id, outcome: 'completed' });
+  expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'notice', message: '' } });
+  await f.runner.finish(delivery, outcome);
+  expect(await f.conversations.notifications.read(`result-${operationId}`)).toBeUndefined();
+
+  const snapshot = await f.dispatcher.snapshot(director, { toolHistory: true });
+  try {
+    const entries = [];
+    for await (const item of snapshot.items) {
+      if (item.kind === 'tool_history' && item.history.operationId === delivery.turn.operationId) entries.push(...item.history.history.entries);
+    }
+    expect(entries).toMatchObject([{ tool: 'mcp__takt_director__takt_get_director_history',
+      status: 'success', transcriptSummaryOnly: true, result: reply }]);
+  } finally { snapshot.cancel(); }
+});
+
+it('processes a director message and records the error when result candidates cannot be read', async () => {
+  const f = await fixture();
+  const director = conversationId({ kind: 'daemon' });
+  const text = 'Check for my saved manager result';
+  accepted(await f.dispatcher.accept(input(text, director)));
+  const call = await f.runner.started(1);
+  const service = goalAnswerService(f.directory, async ({ prompt }) => {
+    expect(turnData(prompt)).toEqual({ text, speaker: { namespace: 'test', id: 'person' }, managerResultLookupFailed: true });
+    return { message: 'I could not verify the result', summary: null, sessionId: 'director-session', assignment: undefined };
+  });
+  const malformed = join(f.directory, 'daemon-events', 'invalid-event.json');
+  await writeFile(malformed, '{', { mode: 0o600 });
+  try {
+    const outcome = await service.execute({ ...call.input, managerResultCandidates: [{ operationId: randomUUID(), managerId: f.id }] },
+      { signal: call.signal, progress() {}, request: (request) => f.dispatcher.request(call.turn, request, call.signal) });
+    expect(outcome).toMatchObject({ kind: 'completed', result: { kind: 'reply', message: 'I could not verify the result' } });
+    expect(await readFile(malformed, 'utf8')).toBe('{');
+    const logDirectory = join(f.directory, 'daemon-logs');
+    const logs = await Promise.all((await readdir(logDirectory)).map(async (name) => JSON.parse(await readFile(join(logDirectory, name), 'utf8')) as unknown));
+    expect(logs).toContainEqual(expect.objectContaining({ level: 'error', message: expect.stringContaining('Cannot read saved manager results') }));
+    await f.runner.finish(call, outcome);
+  } finally { await unlink(malformed); }
+});
+
+it('posts one Slack batch for a saved result notice after restart and a settlement retry', async () => {
+  const deliver = vi.fn(async (_batch: readonly { id: string; message: string }[]) => {});
+  vi.spyOn(slackPorts, 'createDaemonSlackPorts').mockResolvedValue({ listening: false, notifications: { deliver },
+    delivery: { async deliver() { return { kind: 'delivered' }; } }, stopAccepting() {}, async close() {} });
   const f = await fixture();
   const director = conversationId({ kind: 'daemon' });
   accepted(await f.dispatcher.accept(input('director-turn', director)));
   const call = await f.runner.started(1);
-  expect(await f.dispatcher.request(call.turn, { kind: 'get_delivery', conversationId: f.id }, call.signal)).toMatchObject({ kind: 'delivery', conversationId: f.id, connectedPorts: ['tui'] });
-  const request = { kind: 'accept_director_message' as const, conversationId: f.id, eventId: 'director-input', requestId: 'director-input', text: 'inspect', origin: 'human' as const, occurredAt: '2026-11-03T00:00:00Z' };
-  expect(await f.dispatcher.request(call.turn, request, call.signal)).toMatchObject({ kind: 'event_accepted', admission: { kind: 'accepted' } });
-  const manager = await f.runner.started(2);
-  expect(manager.input.event.event).toMatchObject({ kind: 'director_message', text: request.text, origin: request.origin });
-  await f.runner.finish(manager, outcome);
-  const saved = [];
-  for await (const notice of f.conversations.notifications.iterate()) saved.push(notice);
-  expect(saved).toMatchObject([{ id: `result-${manager.turn.operationId}`, message: expect.stringContaining(manager.turn.operationId) }]);
-  await f.conversations.apply({ ...manager.turn, event: manager.input.event, outcome });
-  const repeated = [];
-  for await (const notice of f.conversations.notifications.iterate()) repeated.push(notice);
-  expect(repeated).toEqual(saved);
+  const receipt = await f.dispatcher.request(call.turn, {
+    kind: 'accept_director_message', conversationId: f.id, eventId: 'manager-request', requestId: 'manager-request', text: 'inspect',
+    origin: 'director', occurredAt: '2026-11-03T00:00:00Z',
+  }, call.signal);
+  if (receipt.kind !== 'event_accepted') throw new Error('Expected manager acceptance');
+  accepted(receipt.admission);
+  const { operationId } = receipt.admission;
+  await f.runner.finish(call);
+  await f.runner.finish(await f.runner.started(2), { kind: 'completed', result: { kind: 'reply', message: 'Check completed' } });
+  const result = await f.runner.started(3);
+  expect(result.turn.conversationId).toBe(director);
+  expect(result.input.event.event).toEqual({ kind: 'manager_result', managerId: f.id, operationId, outcome: 'completed' });
+  const id = `result-${operationId}`;
+  const request = { kind: 'notify_director' as const, notificationId: randomUUID(), message: 'The check completed' };
+  expect(await f.dispatcher.request(result.turn, request, result.signal)).toEqual({ kind: 'notification_saved', notificationId: id });
+  await f.close();
+  expect(deliver.mock.calls.flatMap(([batch]) => batch)).toEqual([]);
+
+  const resumed = await fixture();
+  const retry = await resumed.runner.started(1);
+  expect(retry.turn.operationId).toBe(result.turn.operationId);
+  expect(await resumed.dispatcher.request(retry.turn, { ...request, notificationId: randomUUID() }, retry.signal))
+    .toEqual({ kind: 'notification_saved', notificationId: id });
+  expect(await resumed.dispatcher.request(retry.turn, { ...request, notificationId: randomUUID(), message: 'Replacement notice' }, retry.signal))
+    .toMatchObject({ kind: 'error', code: 'forbidden' });
+  const markSettled = FileEventStore.prototype.markSettled;
+  let failed = false;
+  vi.spyOn(FileEventStore.prototype, 'markSettled').mockImplementation(async function (this: FileEventStore, eventId, result) {
+    if (result.operationId === retry.turn.operationId && !failed) {
+      failed = true;
+      throw new Error('Simulated settlement failure');
+    }
+    await markSettled.call(this, eventId, result);
+  });
+  await resumed.runner.finish(retry, { kind: 'completed', result: { kind: 'notice', message: '' } });
+  expect(deliver.mock.calls.flatMap(([batch]) => batch)).toEqual([]);
+  await resumed.dispatcher.retryStorage();
+  expect(await resumed.conversations.notifications.read(id)).toMatchObject({ id, message: request.message, turnOperationId: retry.turn.operationId });
+  expect(resumed.dispatcher.hasPendingEvents).toBe(false);
+  expect(resumed.runner.calls).toHaveLength(1);
+  await resumed.conversations.close();
+  expect(deliver.mock.calls.map(([batch]) => batch).filter((batch) => batch.length > 0)).toMatchObject([[{ id, message: request.message }]]);
+});
+
+it('redelivers an executing director request after shutdown in its original order and reports explicit interruption', async () => {
+  const f = await fixture();
+  const director = conversationId({ kind: 'daemon' });
+  accepted(await f.dispatcher.accept(input('director-turn', director)));
+  const call = await f.runner.started(1);
+  const operationIds = [];
+  for (const id of ['first', 'second']) {
+    const response = await f.dispatcher.request(call.turn, { kind: 'accept_director_message', conversationId: f.id,
+      eventId: id, requestId: id, text: id, origin: 'director', occurredAt: '2026-11-03T00:00:00Z' }, call.signal);
+    if (response.kind !== 'event_accepted') throw new Error('Expected manager acceptance');
+    accepted(response.admission);
+    operationIds.push(response.admission.operationId);
+  }
+  await f.runner.finish(call);
+  expect((await f.runner.started(2)).turn.operationId).toBe(operationIds[0]);
+  await f.close();
+
+  const restarted = await fixture();
+  const first = await restarted.runner.started(1);
+  expect(first.turn).toMatchObject({ conversationId: f.id, operationId: operationIds[0] });
+  expect(await restarted.dispatcher.control({ kind: 'interrupt', ...first.turn })).toEqual({ kind: 'interrupted' });
+  await restarted.runner.finish(first, { kind: 'interrupted' });
+
+  const calls = [await restarted.runner.started(2), await restarted.runner.started(3)];
+  const nextManager = calls.find(({ turn }) => turn.conversationId === f.id)!;
+  const result = calls.find(({ turn }) => turn.conversationId === director)!;
+  expect(nextManager.turn.operationId).toBe(operationIds[1]);
+  expect(result.input.event.event).toEqual({ kind: 'manager_result', managerId: f.id, operationId: operationIds[0], outcome: 'interrupted' });
+  await restarted.runner.finish(result, { kind: 'completed', result: { kind: 'notice', message: '' } });
+});
+
+it.each([false, true])('settles a durable manager result exactly once on restart (event already saved: %s)', async (priorDelivery) => {
+  const director = conversationId({ kind: 'daemon' });
+  const operationId = randomUUID();
+  const deliveryOperationId = randomUUID();
+  const message = 'Saved before daemon exit';
+  const f = await fixture(async (directory, repository) => {
+    const events = new FileEventStore(directory);
+    const managerId = conversationId({ kind: 'repository', repositoryDirectory: repository });
+    const occurredAt = '2026-11-03T00:00:00Z';
+    const event = { eventId: 'manager-request', requestId: 'manager-request', conversationId: managerId, source: 'director',
+      operationId, acceptedSequence: 1, lane: 'other', occurredAt,
+      event: { kind: 'director_message', directorConversationId: director, text: 'Check the issue', origin: 'director' } } as const;
+    const turn = { operationId, conversationId: managerId, generation: 1 };
+    await events.accept(event);
+    await events.markStarted(event.eventId, turn);
+    await events.saveResult(event.eventId, { ...turn, event, outcome: { kind: 'completed', result: { kind: 'reply', message } } });
+    if (priorDelivery) {
+      const id = `manager-result-${operationId}`;
+      await events.accept({ eventId: id, requestId: id, conversationId: director, source: 'daemon',
+        operationId: deliveryOperationId, acceptedSequence: 2, lane: 'other', occurredAt,
+        event: { kind: 'manager_result', managerId, operationId, outcome: 'completed' } });
+    }
+  });
+  const delivery = await f.runner.started(1);
+  expect(delivery.turn.conversationId).toBe(director);
+  expect(delivery.input.event.event).toEqual({ kind: 'manager_result', managerId: f.id, operationId, outcome: 'completed' });
+  if (priorDelivery) expect(delivery.turn.operationId).toBe(deliveryOperationId);
+  await f.runner.finish(delivery, { kind: 'completed', result: { kind: 'notice', message: '' } });
+  await f.dispatcher.drain();
+  expect(await new FileEventStore(f.directory).readDirectorDelegation(operationId, delivery.signal)).toMatchObject({
+    state: 'settled', reply: message,
+  });
+  expect(f.runner.calls).toHaveLength(1);
+  expect(f.dispatcher.hasPendingEvents).toBe(false);
 });
 
 it('retires an unread legacy patrol without starting a turn and only deletes other inbox files after acceptance', async () => {
@@ -1607,7 +2113,7 @@ it.each(['run', undefined])('watches a running PID without a start time and acce
   await f.runner.finish(completion);
 });
 
-it.each([false, true])('records and notifies a legacy running interruption before retiring it, preserving queued input (director: %s)', async (director) => {
+it.each([false, true])('records a legacy running interruption before retiring it, preserving queued input (director: %s)', async (director) => {
   const operationId = randomUUID();
   const f = await fixture(async (directory, repository) => {
     const record = conversationRecord(repository);
@@ -1618,15 +2124,23 @@ it.each([false, true])('records and notifies a legacy running interruption befor
     await mkdir(join(directory, 'conversations'), { recursive: true });
     await writeFile(join(directory, 'conversations', `${record.id}.json`), JSON.stringify(record));
   });
-  const call = await f.runner.started(1);
+  const calls = [await f.runner.started(1)];
+  if (director) calls.push(await f.runner.started(2));
+  const call = calls.find(({ turn }) => turn.conversationId === f.id)!;
+  if (director) {
+    const delivery = calls.find(({ turn }) => turn.conversationId === conversationId({ kind: 'daemon' }))!;
+    expect(delivery.input.event.event).toEqual({ kind: 'manager_result', managerId: f.id, operationId, outcome: 'interrupted' });
+    await f.runner.finish(delivery, { kind: 'completed', result: { kind: 'notice', message: '' } });
+  }
+  await f.dispatcher.drain();
   expect(call.input.event.event).toMatchObject({ kind: 'human_command', command: { text: 'waiting' } });
   expect(call.turn.operationId).not.toBe(operationId);
   expect((await f.conversations.store.read(f.id))?.record.running).toBeNull();
   const stored = (await readdir(join(f.directory, 'daemon-events'))).filter((name) => name.endsWith('.json'));
   const records = await Promise.all(stored.map(async (name) => JSON.parse(await readFile(join(f.directory, 'daemon-events', name), 'utf8')) as unknown));
   expect(records).toContainEqual(expect.objectContaining({ state: 'settled', result: expect.objectContaining({ operationId, outcome: { kind: 'interrupted' } }) }));
-  const notices = []; for await (const notice of f.conversations.notifications.iterate()) notices.push(notice);
-  expect(notices).toContainEqual(expect.objectContaining({ id: `result-${operationId}` }));
+  const notice = await f.conversations.notifications.read(`result-${operationId}`);
+  expect(notice?.id).toBe(director ? undefined : `result-${operationId}`);
 });
 
 it('delivers all notifications from a director turn as a single batch after its result', async () => {
@@ -1672,6 +2186,8 @@ it.each([
 ])('reuses a saved legacy director result before retiring running: $kind', async (savedResult) => {
   const operationId = randomUUID();
   const directorConversationId = conversationId({ kind: 'daemon' });
+  const priorNotice = savedResult.kind === 'error' && savedResult.code === 'operation_failed'
+    ? { id: `result-${operationId}`, message: 'Previously delivered result' } : undefined;
   const f = await fixture(async (directory, repository) => {
     const record = conversationRecord(repository);
     record.lastSpeaker = { namespace: 'agent', id: 'director' };
@@ -1683,8 +2199,20 @@ it.each([
     await writeFile(join(directory, 'director-message-results', `${operationId}.json`), JSON.stringify({
       operationId, conversationId: record.id, directorConversationId, result: savedResult,
     }));
+    if (priorNotice !== undefined) await new DaemonNotifications(directory).save(priorNotice, new AbortController().signal);
   });
-  expect(f.runner.calls).toHaveLength(0);
+  const delivery = await f.runner.started(1);
+  expect(delivery.turn.conversationId).toBe(directorConversationId);
+  const status = savedResult.kind === 'reply' ? 'completed' : savedResult.code === 'interrupted' ? 'interrupted' : 'failed';
+  expect(delivery.input.event.event).toEqual({ kind: 'manager_result', managerId: f.id, operationId, outcome: status });
+  if (priorNotice !== undefined) {
+    expect(await f.dispatcher.request(delivery.turn, { kind: 'notify_director', notificationId: randomUUID(),
+      message: priorNotice.message }, delivery.signal)).toEqual({ kind: 'notification_saved', notificationId: priorNotice.id });
+    expect(await f.dispatcher.request(delivery.turn, { kind: 'notify_director', notificationId: randomUUID(),
+      message: 'Another summary of the same result' }, delivery.signal)).toMatchObject({ kind: 'error', code: 'forbidden' });
+  }
+  await f.runner.finish(delivery, { kind: 'completed', result: { kind: 'notice', message: '' } });
+  await f.dispatcher.drain();
   expect((await f.conversations.store.read(f.id))?.record.running).toBeNull();
   const names = await readdir(join(f.directory, 'daemon-events'));
   const records = await Promise.all(names.filter((name) => name.endsWith('.json')).map(async (name) =>
@@ -1694,14 +2222,16 @@ it.each([
   }) }));
   await restoreLegacyConversations(f.conversations, new FileEventStore(f.directory));
   const notices = []; for await (const notice of f.conversations.notifications.iterate()) notices.push(notice);
-  expect(notices).toEqual([{ id: `result-${operationId}`, message: expect.stringContaining(savedResult.message) }]);
-  expect(notices[0]?.message).toContain(operationId);
+  expect(notices).toEqual(priorNotice === undefined ? [] : [priorNotice]);
+  expect(f.runner.calls).toHaveLength(1);
 });
 
-it('seeds existing goal and standalone inquiries without publishing and publishes only subsequent changes', async () => {
+it('seeds manager inquiries without publishing, delivers saved goal questions to director and publishes later changes', async () => {
   const f = await fixture();
   const question = { id: randomUUID(), body: 'existing', status: 'pending', recipient: 'human' };
-  const goal = { ...goalRecord(), questions: [question] };
+  const history = { ...question, id: randomUUID(), status: 'answered',
+    answer: { text: 'Earlier answer', answeredBy: 'human', source: 'tui', answeredAt: new Date().toISOString() } };
+  const goal = { ...goalRecord(), questions: [question, history] };
   const goalPath = join(f.repository, '.takt', 'goals', goal.id, 'goal.json');
   await mkdir(join(goalPath, '..'), { recursive: true });
   await writeFile(goalPath, JSON.stringify(goal));
@@ -1709,18 +2239,26 @@ it('seeds existing goal and standalone inquiries without publishing and publishe
   await mkdir(inquiryDirectory, { recursive: true });
   const standalone = { ...question, id: randomUUID() };
   await writeFile(join(inquiryDirectory, `${standalone.id}.json`), JSON.stringify(standalone));
-  const publish = vi.fn(async () => {});
+  const publish = vi.fn(async (_notice: InquiryNotice) => {});
   const source = createWatchSource(f.conversations, publish, (error) => { throw error; });
   await source.inquiries();
   await source.inquiries();
-  expect(publish).not.toHaveBeenCalled();
+  const directorId = conversationId({ kind: 'daemon' });
+  expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ conversationId: directorId,
+    question: expect.objectContaining({ id: question.id }) }));
+  publish.mockClear();
   const next = { ...question, id: randomUUID(), body: 'new' };
-  await writeFile(goalPath, JSON.stringify({ ...goal, questions: [question, next] }));
+  await writeFile(goalPath, JSON.stringify({ ...goal, questions: [question, history, next] }));
   await source.inquiries();
-  expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ question: expect.objectContaining({ id: next.id }) }));
+  expect(publish).toHaveBeenCalledTimes(2);
+  expect(publish.mock.calls.map(([notice]) => notice.conversationId).sort()).toEqual([f.id, directorId].sort());
+  for (const [notice] of publish.mock.calls) expect(notice.question.id).toBe(next.id);
+  publish.mockClear();
   await source.inquiries();
+  expect(publish).not.toHaveBeenCalled();
   await createWatchSource(f.conversations, publish, (error) => { throw error; }).inquiries();
-  expect(publish).toHaveBeenCalledOnce();
+  expect(publish).toHaveBeenCalledTimes(2);
+  for (const [notice] of publish.mock.calls) expect(notice.conversationId).toBe(directorId);
 });
 
 it('observes tasks and goals above 256 KiB without excluding runs, PRs or inquiries', async () => {
@@ -1817,7 +2355,7 @@ it('delivers one patrol result to the connected TUI without displaying inspectio
   expect(f.outputs.filter((output) => output.kind === 'result')).toEqual([
     { kind: 'result', operationId: turn.turn.operationId, result: { kind: 'reply', message } },
   ]);
-  const snapshot = await f.conversations.snapshot(f.id);
+  const snapshot = await f.conversations.snapshot(f.id, { toolHistory: false });
   const messages: string[] = [];
   for await (const item of snapshot.items) if (item.kind === 'display_event') messages.push(item.event.message);
   snapshot.complete();

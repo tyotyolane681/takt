@@ -264,3 +264,82 @@ describe('resolveMcpAssignment — target resolution (MCP-RESOLVE)', () => {
     expect(result.enabled).toBe(false);
   });
 });
+
+describe('resolveMcpAssignment — guidance of the effective set', () => {
+  function guidedServers(): McpAssignmentSection['servers'] {
+    return {
+      b: { type: 'stdio', command: 'b-srv' },
+      a: { type: 'stdio', command: 'a-srv' },
+      c: { type: 'stdio', command: 'c-srv' },
+    };
+  }
+  const guidanceTexts = { b: 'GUIDE-B', a: 'GUIDE-A', c: 'GUIDE-C' } as const;
+
+  function guidedSection(overrides: Partial<McpAssignmentSection> = {}): McpAssignmentSection {
+    return {
+      servers: guidedServers(),
+      defaults: { servers: ['b', 'a'] },
+      targets: {
+        steps: { 'default/extra': { servers: ['a'] }, 'default/no-b': { exclude: ['b'] } },
+      },
+      ...overrides,
+    };
+  }
+
+  function withGuidance(section: McpAssignmentSection): McpAssignmentSection {
+    const servers = Object.fromEntries(
+      Object.entries(section.servers ?? {}).map(([name, server]) => [
+        name,
+        { ...server, guidance: guidanceTexts[name as keyof typeof guidanceTexts] },
+      ]),
+    );
+    return { ...section, servers } as McpAssignmentSection;
+  }
+
+  it('returns guidance for the effective set only, ordered by server name, once each', () => {
+    const result = resolveMcpAssignment(
+      withGuidance(guidedSection()),
+      baseContext({ stepQualifiedName: 'default/extra' }),
+    );
+    expect(result.guidance).toEqual([
+      { name: 'a', text: 'GUIDE-A' },
+      { name: 'b', text: 'GUIDE-B' },
+    ]);
+  });
+
+  it('drops the guidance of an excluded server and never includes an unassigned one', () => {
+    const result = resolveMcpAssignment(
+      withGuidance(guidedSection()),
+      baseContext({ stepQualifiedName: 'default/no-b' }),
+    );
+    expect(result.guidance).toEqual([{ name: 'a', text: 'GUIDE-A' }]);
+  });
+
+  it('omits servers that have no guidance', () => {
+    const section = withGuidance(guidedSection());
+    delete (section.servers?.a as { guidance?: string }).guidance;
+    const result = resolveMcpAssignment(section, baseContext());
+    expect(result.guidance).toEqual([{ name: 'b', text: 'GUIDE-B' }]);
+  });
+
+  it('returns an empty guidance list when no server defines guidance', () => {
+    const result = resolveMcpAssignment(guidedSection(), baseContext());
+    expect(result.guidance).toEqual([]);
+  });
+
+  it('does not leak guidance into provider server configs, and keeps identity unchanged', () => {
+    const plain = resolveMcpAssignment(guidedSection(), baseContext());
+    const guided = resolveMcpAssignment(withGuidance(guidedSection()), baseContext());
+    const other = guidedSection();
+    for (const server of Object.values(other.servers ?? {})) (server as { guidance?: string }).guidance = 'DIFFERENT';
+    const different = resolveMcpAssignment(other, baseContext());
+
+    expect(guided.servers).toEqual(plain.servers);
+    expect(different.servers).toEqual(plain.servers);
+    for (const server of Object.values(guided.servers ?? {})) {
+      expect(Object.keys(server)).not.toContain('guidance');
+    }
+    expect(guided.identity).toBe(plain.identity);
+    expect(different.identity).toBe(plain.identity);
+  });
+});

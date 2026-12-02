@@ -1,4 +1,5 @@
 import { isQuietMode } from '../../../shared/context.js';
+import { registerManagerImageRun } from '../managerImageAttachments.js';
 import { cacciaEffect } from '../../caccia/system-effect.js';
 import { resolveTaskPrExecutionContext } from './prExecutionContext.js';
 import { WorkflowEngine, createDenyAskUserQuestionHandler } from '../../../core/workflow/index.js';
@@ -8,8 +9,11 @@ import { workflowEntryMatchesWorkflow } from '../../../core/workflow/workflow-re
 import { ManagedProviderInstallRequiredError } from '../../../infra/managed-providers/loader.js';
 import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
+import { resolveTaskRepositoryIdentityEnv } from '../../../infra/git/repository-env.js';
 import { getLabel } from '../../../shared/i18n/index.js';
-import type { AgentResponse, WorkflowConfig, WorkflowStep } from '../../../core/models/index.js';
+import type { AgentResponse, WorkflowConfig, WorkflowState, WorkflowStep } from '../../../core/models/index.js';
+import { getWorkflowTrustInfo } from '../../../infra/config/loaders/workflowTrustSource.js';
+import { DEFAULT_PR_PREPARE_WORKFLOW } from '../../merge/settings.js';
 import type { WorkflowExecutionResult, WorkflowExecutionOptions } from './types.js';
 import { createDefaultSystemStepServices } from '../../../infra/workflow/system/DefaultSystemStepServices.js';
 import { createDefaultStructuredOutputNormalizers } from '../../../infra/workflow/structured-output/followup-task-normalizer.js';
@@ -78,6 +82,7 @@ import {
   reportWorkflowFailure,
 } from './workflowExecutionReporting.js';
 import { stageTaskSpecForExecution } from './taskSpecContext.js';
+import { stageGoalSpecificationsForExecution } from './goalSpecificationContext.js';
 import { persistDeliveredLiveInstructions } from './liveInterventionPersistence.js';
 import { GitSelectorCommandRunner } from '../../../infra/task/selector-git-command-runner.js';
 import { GitCompanionDiffReader } from '../../../infra/task/companion-git-diff-reader.js';
@@ -95,6 +100,21 @@ import { sanitizeTerminalText } from '../../../shared/utils/text.js';
 import { closeOpenCodeServersForExternalDirectories } from '../../../infra/opencode/server-pool.js';
 
 export type { WorkflowExecutionResult, WorkflowExecutionOptions };
+
+function readPreparedPrHead(state: WorkflowState): string | undefined {
+  if (state.status !== 'completed') return undefined;
+  const caccia = state.effectResults.get('caccia')?.caccia;
+  const status = state.systemContexts.get('wait_ci')?.status;
+  if (typeof caccia !== 'object' || caccia === null || !('headSha' in caccia) || typeof caccia.headSha !== 'string'
+    || !('outcome' in caccia) || typeof status !== 'object' || status === null
+    || !('headSha' in status) || status.headSha !== caccia.headSha
+    || !('ci' in status) || typeof status.ci !== 'object' || status.ci === null
+    || !('passed' in status.ci) || status.ci.passed !== true) return undefined;
+  if (caccia.outcome !== 'success' && !(caccia.outcome === 'skipped' && 'skipReason' in caccia
+    && (caccia.skipReason === 'no_review_threads' || caccia.skipReason === 'config_disabled'
+      || caccia.skipReason === 'github_unavailable'))) return undefined;
+  return caccia.headSha;
+}
 
 function warnUnconsumedLiveInstructions(
   out: ReturnType<typeof createOutputFns>,
@@ -233,17 +253,16 @@ async function executeWorkflowInternal(
     ? { prExecutionContext: options.prExecutionContext, prGitOperations: options.prGitOperations }
     : await resolveTaskPrExecutionContext({ ...options, cwd, prContext, gitProvider: runContext?.gitProvider });
   const parentRunPid = process.pid;
-  const liveWorkflowCallResolver = createWorkflowCallResolver(
-    createWorkflowExecutionContext(
-      workflowConfig,
-      options.projectCwd,
-      options.workflowResourceRoot,
-      options.workflowSystemCommandsPolicy,
-    ),
-  );
-  const preparedBundle = prepareWorkflowExecutionBundle({
+  const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
     rootWorkflow: workflowConfig,
-    workflowCallResolver: liveWorkflowCallResolver,
+    workflowCallResolver: createWorkflowCallResolver(
+      createWorkflowExecutionContext(
+        workflowConfig,
+        options.projectCwd,
+        options.workflowResourceRoot,
+        options.workflowSystemCommandsPolicy,
+      ),
+    ),
     projectCwd: options.projectCwd,
     lookupCwd: cwd,
     centralExecution: options.runPathsDirectory !== undefined,
@@ -277,6 +296,7 @@ async function executeWorkflowInternal(
   const artifactResumeSource = resumeLineage.artifactResumeSource;
   const publishedResumeSource = resumeLineage.publishedResumeSource;
   let bootstrap: WorkflowExecutionBootstrap;
+  let goalSpecificationPaths: string[];
   let executionBundle: ReturnType<typeof loadWorkflowExecutionBundle>;
   let runtimeReportDiagnostics: ReturnType<typeof validateWorkflowReportReferences>;
   const bootstrapFailureOut = createOutputFns(undefined, options.outputMode);
@@ -299,8 +319,10 @@ async function executeWorkflowInternal(
       throw new Error(errors.map(({ message }) => message).join('\n'));
     }
     if (options.taskSpec !== undefined) {
+      await registerManagerImageRun(options.taskSpec.sourceTaskDir, activeRun.runPaths);
       stageTaskSpecForExecution(options.taskSpec, activeRun.runPaths);
     }
+    goalSpecificationPaths = stageGoalSpecificationsForExecution(options.projectCwd, options.goalId, activeRun.runPaths);
     bootstrap = await createWorkflowExecutionBootstrap(
       bundledWorkflowConfig,
       task,
@@ -352,10 +374,15 @@ async function executeWorkflowInternal(
   const terminalPayloads = createWorkflowTerminalPayloadFactory(
     terminalPublicationContext,
   );
-  const liveIntervention = cwd === options.projectCwd
+  const liveIntervention: LiveInterventionFileStore | undefined = cwd === options.projectCwd
     ? undefined
     : new LiveInterventionFileStore(options.projectCwd, bootstrap.runSlug, (instructions) => {
       persistDeliveredLiveInstructions(options.projectCwd, cwd, options.taskSpec, activeRun.runPaths, instructions);
+      if (options.onLiveInterventionDelivery !== undefined) {
+        const context = liveIntervention!.read().lastDelivery;
+        if (context === undefined) throw new Error('Live intervention delivery has no saved context');
+        options.onLiveInterventionDelivery(instructions.map((instruction) => instruction.instructionId), context);
+      }
     });
   const phase1ProcessSafetyByStep = resolvePhase1ProcessSafetyByStep(bootstrap.effectiveWorkflowConfig, parentRunPid);
   let engine: WorkflowEngine | null = null;
@@ -440,10 +467,10 @@ async function executeWorkflowInternal(
         internalController: executionControl,
         getEngine: () => engine,
       });
-      const childProcessEnv = resolveNestedChildProcessEnv(
-        bootstrap.observability,
-        buildChildProcessEnv(),
-      );
+      const ambientEnv = buildChildProcessEnv();
+      const childProcessEnv = resolveNestedChildProcessEnv(bootstrap.observability, ambientEnv);
+      // Resolved for the run; each workflow's `repository_identity` decides whether it is passed on.
+      const repositoryIdentityEnv = resolveTaskRepositoryIdentityEnv(cwd, options.projectCwd, ambientEnv);
       const gitSafety = prExecution.prExecutionContext
         ? resolveConfigValues(options.projectCwd, ['allowGitHooks', 'allowGitFilters'])
         : {};
@@ -472,6 +499,7 @@ async function executeWorkflowInternal(
         onAskUserQuestion: options.onAskUserQuestion ?? createDenyAskUserQuestionHandler(),
         ignoreIterationLimit: runContext?.ignoreIterationLimit === true,
         projectCwd: options.projectCwd,
+        goalSpecificationPaths,
         ...(liveIntervention === undefined ? {} : {
           liveIntervention,
           onLiveInterventionWarning: (count: number) => {
@@ -482,6 +510,7 @@ async function executeWorkflowInternal(
         observabilityRunId: bootstrap.runSlug,
         sanitizeObservabilityText: bootstrap.sanitizeObservabilityText,
         childProcessEnv,
+        repositoryIdentityEnv,
         language: options.language,
         provider: bootstrap.currentProvider,
         providerSource: bootstrap.currentProviderSource,
@@ -636,8 +665,13 @@ async function executeWorkflowInternal(
       liveInterventionTerminalizationOwned = true;
       const finalState = await engine.run();
       await eventBridge.flushEventSink();
+      const preparedPrHeadSha = options.cacciaExecutionSource === 'merge' && options.preparedWorkflowBundle === undefined
+        && workflowConfig.name === DEFAULT_PR_PREPARE_WORKFLOW
+        && getWorkflowTrustInfo(workflowConfig, options.projectCwd).source === 'builtin'
+        ? readPreparedPrHead(finalState) : undefined;
       executionResult = {
         interrupted: eventBridge.getStagedAbort()?.status === 'aborted',
+        ...(preparedPrHeadSha === undefined ? {} : { preparedPrHeadSha }),
         success: finalState.status === 'completed',
         workflowHasCaccia: [...startedWorkflows].some((workflow) => hasCacciaEffect(workflow.steps)),
         reason: eventBridge.state.failure?.error ?? eventBridge.state.abortReason,
@@ -696,6 +730,7 @@ async function executeWorkflowInternal(
       }
     }
   } finally {
+    captureError(terminalizationErrors, () => bootstrap.providerEventLogger.flush());
     let committedPublication: WorkflowTerminalPublicationPayload | undefined;
     if (runExecution !== undefined || primaryError !== undefined) {
       if (liveIntervention !== undefined && !liveInterventionTerminalizationOwned) {

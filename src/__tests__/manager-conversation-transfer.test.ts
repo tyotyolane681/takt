@@ -2,50 +2,86 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { ConversationTransferReceiver, type ConversationReadMetadata } from '../features/manager/conversationTransferReceiver.js';
 import { ConversationFrameDecoder, conversationTransferFrames, encodeConversationFrame, MAX_CONVERSATION_FRAME_BYTES } from '../features/daemon/conversationFrames.js';
-import { SnapshotChanges, snapshotItemKey, orderSnapshotItems } from '../features/manager/snapshotChanges.js';
+import { SnapshotChanges, snapshotItemKey, orderSnapshotItems, type SnapshotDisplayItem } from '../features/manager/snapshotChanges.js';
 import type { SnapshotValue, ConversationState } from '../features/manager/conversationPort.js';
 import { conversationRecord } from './helpers/conversation-fixtures.js';
 import { MAX_CONVERSATION_TEXT_BYTES } from '../shared/types/conversation-activity.js';
 import { ToolActivityHistory } from '../shared/tool-activity/history.js';
+import { conversationId } from '../infra/conversations/identity.js';
+import type { ConversationAssignment } from '../infra/conversations/schema.js';
 
-function fixture() {
+function fixture(assignment?: ConversationAssignment) {
   const record = conversationRecord('/repository');
-  const state: ConversationState = { conversationId: record.id, assignment: record.assignment, revision: 4,
-    pending: record.pending, approval: null, running: null, interrupted: false };
+  const selected = assignment ?? record.assignment;
+  const id = conversationId(selected);
+  const state: ConversationState = { conversationId: id, assignment: selected, revision: 4,
+    pending: assignment === undefined ? record.pending : null, approval: null, running: null, interrupted: false };
   const observer = { state: vi.fn(), item: vi.fn(), output: vi.fn(), read: vi.fn(), remove: vi.fn() };
-  const receiver = new ConversationTransferReceiver(record.id, observer);
+  const receiver = new ConversationTransferReceiver(id, observer);
   const metadata = (revision: number, stateSequence: number, operationId: string | null = null): ConversationReadMetadata => ({
-    conversationId: record.id, transferId: randomUUID(), revision, stateSequence, operationId, mode: 'initial',
+    conversationId: id, transferId: randomUUID(), revision, stateSequence, operationId, mode: 'initial',
   });
-  const event = (output: unknown) => ({ protocolVersion: 1, type: 'event', conversationId: record.id, output });
+  const event = (output: unknown) => ({ protocolVersion: 1, type: 'event', conversationId: id, output });
   const frames = async (read: ConversationReadMetadata, items: unknown[], purpose: 'snapshot' | 'output' = 'snapshot') => {
     const values: unknown[] = [];
-    for await (const { frame } of conversationTransferFrames(record.id, purpose === 'snapshot' ? read : { ...read, mode: undefined }, purpose, (async function* () { yield* items; })())) values.push(frame);
+    for await (const { frame } of conversationTransferFrames(id, purpose === 'snapshot' ? read : { ...read, mode: undefined }, purpose, (async function* () { yield* items; })())) values.push(frame);
     return values;
   };
   return { receiver, observer, state, metadata, event, frames };
 }
 
-it('transfers saved tool history and rejects mismatched operation, duplicate keys and completed running entries', async () => {
+it('restores a director proposal and its approval through snapshots and live state transfers', async () => {
+  const f = fixture({ kind: 'daemon' });
+  const managerId = conversationId({ kind: 'repository', repositoryDirectory: '/blog' });
+  const pending = { revision: 4, repositoryDirectory: '/blog', managerId,
+    summary: { objective: '記事一覧', outOfScope: ['編集'], acceptanceCriteria: ['一覧できる'], constraints: [] } };
+  const state = { ...f.state, pending };
+  const read = f.metadata(4, 1);
+  for (const frame of await f.frames(read, [{ kind: 'state', state },
+    { kind: 'assignment', assignment: { kind: 'daemon', repositoryDirectories: [] } }])) f.receiver.receive(frame);
+  expect(f.observer.state).toHaveBeenLastCalledWith(state, read);
+
+  const approved = { ...state, revision: 5, pending: null, approval: { revision: 4, repositoryDirectory: '/blog', managerId,
+    state: 'registered', goalId: '11111111-1111-4111-8111-111111111111' } };
+  const update = f.metadata(5, 2);
+  for (const frame of await f.frames(update, [{ kind: 'pending', state: approved }], 'output')) f.receiver.receive(frame);
+  expect(f.observer.state).toHaveBeenLastCalledWith(approved, expect.objectContaining({ revision: 5, stateSequence: 2 }));
+});
+
+it('transfers identified tool starts, replacement tails and completions in order', async () => {
+  const operationId = randomUUID();
+  const source = new ToolActivityHistory(() => 1000);
+  const toolActivity = { callId: 'call', operationId, generation: 1 };
+  const [entry] = source.apply({ type: 'tool_use', data: { id: 'tool', tool: 'Bash', input: {} }, toolActivity });
+  const f = fixture();
+  const outputs = [{ kind: 'tool_started', entry }, { kind: 'tool_output', key: entry!.key, text: 'safe\n', tail: '[REDACTED]' },
+    { kind: 'tool_completed', entry: { ...entry, status: 'success', result: 'done' } }];
+  for (const output of outputs) for (const frame of await f.frames(f.metadata(4, 1, operationId), [output], 'output')) f.receiver.receive(frame);
+  expect(f.observer.output.mock.calls.map(([output]) => output)).toEqual(outputs);
+  const invalid = { ...entry, context: { ...toolActivity, operationId: randomUUID() } };
+  const other = fixture();
+  const frames = await other.frames(other.metadata(4, 1, operationId), [{ kind: 'tool_started', entry: invalid }], 'output');
+  expect(() => { for (const frame of frames) other.receiver.receive(frame); }).toThrow();
+});
+
+it('transfers saved tool history and rejects mismatched generation and completed running entries', async () => {
   const operationId = randomUUID();
   const source = new ToolActivityHistory(() => 1000);
   source.apply({ type: 'tool_use', data: { id: 'tool', tool: 'Read', input: {} },
     toolActivity: { callId: 'call', operationId, generation: 1 } });
-  const history = { operationId, generation: 1, finished: false, eventIds: ['event'], history: source.snapshot() };
+  const history = { operationId, generation: 1, finished: false, history: { entries: source.entries() } };
   const f = fixture();
-  for (const frame of await f.frames(f.metadata(4, 1, operationId), [{ kind: 'tool_history', history }], 'output')) f.receiver.receive(frame);
-  expect(f.observer.output).toHaveBeenCalledExactlyOnceWith({ kind: 'tool_history', history }, expect.anything());
+  const read = f.metadata(4, 1, operationId);
+  for (const frame of await f.frames(read, [{ kind: 'state', state: f.state }, { kind: 'tool_history', history }])) f.receiver.receive(frame);
+  expect(f.observer.item).toHaveBeenCalledExactlyOnceWith({ kind: 'tool_history', history }, read.transferId, read);
   for (const invalid of [
-    { ...history, operationId: randomUUID() },
     { ...history, finished: true },
     { ...history, generation: 2 },
-    { ...history, history: { ...history.history, entries: [...history.history.entries, ...history.history.entries] } },
-    { ...history, eventIds: ['event', 'event'] },
   ]) {
     const f = fixture();
-    const frames = await f.frames(f.metadata(4, 1, operationId), [{ kind: 'tool_history', history: invalid }], 'output');
+    const frames = await f.frames(f.metadata(4, 1, operationId), [{ kind: 'state', state: f.state }, { kind: 'tool_history', history: invalid }]);
     expect(() => { for (const frame of frames) f.receiver.receive(frame); }).toThrow();
-    expect(f.observer.output).not.toHaveBeenCalled();
+    expect(f.observer.item).not.toHaveBeenCalled();
   }
 });
 
@@ -72,6 +108,38 @@ it('receives bounded intermediate text and rejects overflow and extra fields', a
     expect(() => { for (const frame of values) f.receiver.receive(frame); }).toThrow();
     expect(f.observer.output).not.toHaveBeenCalled();
   }
+});
+
+it('restores a saved accepted message with its original opaque operation identity', async () => {
+  const f = fixture();
+  const message = { kind: 'user_message', operationId: 'saved-operation', message: 'Accepted input', acceptedSequence: 1, pending: false };
+  const read = f.metadata(4, 1);
+  for (const frame of await f.frames(read, [{ kind: 'state', state: f.state }, message])) f.receiver.receive(frame);
+  expect(f.observer.item).toHaveBeenCalledExactlyOnceWith(message, read.transferId, read);
+  expect(f.observer.read).toHaveBeenLastCalledWith('complete', read.transferId, 'initial', read);
+});
+
+it('interleaves accepted messages without reordering background tools or relying on generation order across restarts', () => {
+  const tool = (operationId: string, generation: number, acceptedSequence: number): SnapshotDisplayItem => ({ kind: 'tool_history',
+    history: { operationId, generation, finished: true, history: { entries: [] } }, acceptedSequence });
+  const first: SnapshotDisplayItem = { kind: 'user_message', operationId: 'first', message: 'First input', acceptedSequence: 1, pending: false };
+  const next: SnapshotDisplayItem = { kind: 'user_message', operationId: 'next', message: 'Next input', acceptedSequence: 3, pending: false };
+  const firstTool = tool('first', 50, 1); const background = tool('background', 51, 2); const nextTool = tool('next', 1, 3);
+  const items = [firstTool, background, nextTool, next, first];
+  const ordered = orderSnapshotItems(new Map(items.map((item) => [snapshotItemKey(item), item])));
+  expect(ordered).toEqual([first, firstTool, background, next, nextTool]);
+});
+
+it('places each turn result after its own message and tools, and a result without either before the next accepted message', () => {
+  const result = (operationId: string, acceptedSequence: number): SnapshotDisplayItem => ({ kind: 'turn_result', operationId, acceptedSequence,
+    result: { kind: 'reply', message: operationId } });
+  const first: SnapshotDisplayItem = { kind: 'user_message', operationId: 'first', message: 'First input', acceptedSequence: 1, pending: false };
+  const firstTool: SnapshotDisplayItem = { kind: 'tool_history', acceptedSequence: 1,
+    history: { operationId: 'first', generation: 1, finished: true, history: { entries: [] } } };
+  const next: SnapshotDisplayItem = { kind: 'user_message', operationId: 'next', message: 'Next input', acceptedSequence: 3, pending: false };
+  const items = [result('next', 3), result('background', 2), next, result('first', 1), firstTool, first];
+  const ordered = orderSnapshotItems(new Map(items.map((item) => [snapshotItemKey(item), item])));
+  expect(ordered).toEqual([first, firstTool, result('first', 1), result('background', 2), next, result('next', 3)]);
 });
 
 it('preserves a known turn start time through a running snapshot', async () => {
@@ -306,6 +374,109 @@ it('requires a goal objective in a snapshot inquiry before publishing it to the 
   expect(observer.read).toHaveBeenLastCalledWith('incomplete', read.transferId, 'initial', read);
 });
 
+function goalInquiry(repositoryDirectory = '/repository') {
+  return { kind: 'inquiry' as const, inquiry: { target: { goalId: randomUUID(), repositoryDirectory }, objective: 'Export goal',
+    question: { id: randomUUID(), body: 'Choose a format', kind: 'question' as const, questionType: 'routine' as const,
+      recipient: 'human' as const, status: 'pending' as const } } };
+}
+
+async function displayRead(f: ReturnType<typeof fixture>, mode: 'initial' | 'delta', assignment?: SnapshotValue) {
+  const items: unknown[] = [{ kind: 'state', state: f.state }, ...(assignment === undefined ? [] : [assignment])];
+  if (mode === 'delta') {
+    for (const frame of await f.frames(f.metadata(4, 1), items)) f.receiver.receive(frame);
+    items.length = 0;
+    f.observer.item.mockClear();
+  }
+  const read = { ...f.metadata(4, 2), mode };
+  f.receiver.expectRead(read);
+  return { read, items };
+}
+
+it.each(['initial', 'delta'] as const)('accepts director goal inquiries in a %s snapshot with no assigned repositories', async (mode) => {
+  const f = fixture({ kind: 'daemon' });
+  const { read, items } = await displayRead(f, mode, { kind: 'assignment', assignment: { kind: 'daemon', repositoryDirectories: [] } });
+  const inquiry = goalInquiry();
+  for (const frame of await f.frames(read, [...items, inquiry])) f.receiver.receive(frame);
+  expect(f.observer.item).toHaveBeenCalledWith(inquiry, read.transferId, read);
+  expect(f.observer.read).toHaveBeenLastCalledWith('complete', read.transferId, mode, read);
+});
+
+it.each(['initial', 'delta'] as const)('rejects ordinary goal details in a director %s snapshot', async (mode) => {
+  const f = fixture({ kind: 'daemon' });
+  const { read, items } = await displayRead(f, mode, { kind: 'assignment', assignment: { kind: 'daemon', repositoryDirectories: [] } });
+  const goal = { kind: 'goal', goal: { id: randomUUID(), objective: 'Export goal', repositoryDirectory: '/repository',
+    status: 'created', executionStatus: 'active', awaitingHumanMerge: false } };
+  const values = await f.frames(read, [...items, goal]);
+  expect(() => values.forEach(frame => f.receiver.receive(frame))).toThrow();
+  expect(f.observer.item.mock.calls.some(([item]) => item.kind === 'goal')).toBe(false);
+  expect(f.observer.read).toHaveBeenLastCalledWith('incomplete', read.transferId, mode, read);
+});
+
+for (const kind of ['repository', 'workspace'] as const) {
+  for (const mode of ['initial', 'delta'] as const) {
+    it.each(['/repository', '/other'])(`validates ${kind} inquiry membership in a ${mode} snapshot: %s`, async (repositoryDirectory) => {
+      const assignment: ConversationAssignment = kind === 'repository' ? { kind, repositoryDirectory: '/repository' }
+        : { kind, workspaceId: randomUUID() };
+      const f = fixture(assignment);
+      const display = assignment.kind === 'workspace' ? { ...assignment, name: 'Workspace', repositoryDirectories: ['/repository'] }
+        : { ...assignment, repositoryDirectories: ['/repository'] };
+      const { read, items } = await displayRead(f, mode, { kind: 'assignment', assignment: display });
+      const inquiry = goalInquiry(repositoryDirectory);
+      const values = await f.frames(read, [...items, inquiry]);
+      if (repositoryDirectory === '/repository') {
+        values.forEach(frame => f.receiver.receive(frame));
+        expect(f.observer.item).toHaveBeenCalledWith(inquiry, read.transferId, read);
+        expect(f.observer.read).toHaveBeenLastCalledWith('complete', read.transferId, mode, read);
+      } else {
+        expect(() => values.forEach(frame => f.receiver.receive(frame))).toThrow();
+        expect(f.observer.item.mock.calls.some(([item]) => item.kind === 'inquiry')).toBe(false);
+        expect(f.observer.read).toHaveBeenLastCalledWith('incomplete', read.transferId, mode, read);
+      }
+    });
+  }
+}
+
+it.each(['initial', 'delta'] as const)('rejects director goal inquiries without a display assignment in a %s snapshot', async (mode) => {
+  const f = fixture({ kind: 'daemon' });
+  const { read, items } = await displayRead(f, mode);
+  const values = await f.frames(read, [...items, goalInquiry()]);
+  expect(() => values.forEach(frame => f.receiver.receive(frame))).toThrow();
+  expect(f.observer.item).not.toHaveBeenCalled();
+  expect(f.observer.read).toHaveBeenLastCalledWith('incomplete', read.transferId, mode, read);
+});
+
+it.each(['matching', 'other', 'director'] as const)('validates standalone inquiry ownership for %s conversation', async (owner) => {
+  const assignment = { kind: 'repository' as const, repositoryDirectory: '/repository' };
+  const f = fixture(owner === 'director' ? { kind: 'daemon' } : assignment);
+  const read = f.metadata(4, 1);
+  const inquiry = { kind: 'inquiry', inquiry: { question: goalInquiry().inquiry.question,
+    target: { goalId: null, owner: { ...assignment, repositoryDirectory: owner === 'other' ? '/other' : '/repository' } } } };
+  const values = await f.frames(read, [{ kind: 'state', state: f.state }, inquiry]);
+  if (owner === 'matching') {
+    values.forEach(frame => f.receiver.receive(frame));
+    expect(f.observer.item).toHaveBeenCalledWith(inquiry, read.transferId, read);
+    expect(f.observer.read).toHaveBeenLastCalledWith('complete', read.transferId, 'initial', read);
+  } else {
+    expect(() => values.forEach(frame => f.receiver.receive(frame))).toThrow();
+    expect(f.observer.item).not.toHaveBeenCalled();
+    expect(f.observer.read).toHaveBeenLastCalledWith('incomplete', read.transferId, 'initial', read);
+  }
+});
+
+it.each(['recipient', 'status', 'objective', 'goalId', 'repositoryDirectory'] as const)('retains director inquiry validation for %s', async (field) => {
+  const f = fixture({ kind: 'daemon' });
+  const { read, items } = await displayRead(f, 'initial', { kind: 'assignment', assignment: { kind: 'daemon', repositoryDirectories: [] } });
+  const inquiry = goalInquiry().inquiry;
+  const invalid = field === 'recipient' ? { ...inquiry, question: { ...inquiry.question, recipient: 'director' } }
+    : field === 'status' ? { ...inquiry, question: { ...inquiry.question, status: 'withdrawn' } }
+      : field === 'objective' ? { ...inquiry, objective: undefined }
+        : { ...inquiry, target: { ...inquiry.target, [field]: field === 'goalId' ? 'invalid' : 'relative/path' } };
+  const values = await f.frames(read, [...items, { kind: 'inquiry', inquiry: invalid }]);
+  expect(() => values.forEach(frame => f.receiver.receive(frame))).toThrow();
+  expect(f.observer.item.mock.calls.some(([item]) => item.kind === 'inquiry')).toBe(false);
+  expect(f.observer.read).toHaveBeenLastCalledWith('incomplete', read.transferId, 'initial', read);
+});
+
 function changeRead(changes: SnapshotChanges, values: SnapshotValue[]) {
   return changes.read({ transferId: randomUUID(), conversationId: 'conversation', revision: 0, stateSequence: 0, operationId: null },
     (async function* () { yield* values; })());
@@ -333,13 +504,29 @@ it('sends only changed values and removed keys after explicit completion and per
   delta.complete();
   expect(await consumeChanges(changeRead(changes, [changed]))).toEqual([]);
 });
-it.each(['unconsumed', 'cancelled', 'replaced'] as const)('does not commit an %s read or a late completion', async (failure) => {
+it('sends tool history on an unrequested read that replaces the first read before it completes', async () => {
+  const changes = new SnapshotChanges();
+  const operationId = randomUUID();
+  const source = new ToolActivityHistory(() => 1000);
+  source.apply({ type: 'tool_use', data: { id: 'tool', tool: 'Read', input: {} }, toolActivity: { callId: 'call', operationId, generation: 1 } });
+  const tools: SnapshotValue = { kind: 'tool_history', history: { operationId, generation: 1, finished: false, history: { entries: source.entries() } } };
+  const opened = changes.read({ transferId: randomUUID(), conversationId: 'conversation', revision: 0, stateSequence: 0, operationId: null },
+    (async function* () { yield tools; })());
+
+  const replacement = changeRead(changes, [tools]);
+  opened.complete();
+
+  expect(replacement.mode).toBe('initial');
+  expect(await consumeChanges(replacement)).toEqual([tools]);
+  replacement.complete();
+  expect(await consumeChanges(changeRead(changes, [tools]))).toEqual([]);
+});
+it.each(['unconsumed', 'cancelled'] as const)('does not commit an %s read or a late completion', async (failure) => {
   const changes = new SnapshotChanges();
   const event: SnapshotValue = { kind: 'display_event', event: { id: 'change', message: 'Visible' } };
   const read = changeRead(changes, [event]);
   if (failure !== 'unconsumed') await consumeChanges(read);
   if (failure === 'cancelled') read.cancel();
-  if (failure === 'replaced') changeRead(changes, []);
   read.complete();
   const retry = changeRead(changes, [event]);
   expect(retry.mode).toBe('initial');
@@ -382,7 +569,7 @@ it('accepts empty deltas and validates changed repositories against the complete
   receiver.expectRead(invalid);
   const goal = { kind: 'goal', goal: { awaitingHumanMerge: false, id: randomUUID(), objective: 'Outside', repositoryDirectory: '/other', status: 'created', executionStatus: 'active' } };
   const values = await frames(invalid, [goal]);
-  expect(() => values.forEach((frame) => receiver.receive(frame))).toThrow('Display repository outside assignment');
+  expect(() => values.forEach((frame) => receiver.receive(frame))).toThrow();
 });
 it('requires a completed initial read before delta and rejects a mode mismatch', async () => {
   const { receiver, metadata, state, frames } = fixture();

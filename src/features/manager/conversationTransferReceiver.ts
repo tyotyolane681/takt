@@ -8,7 +8,7 @@ import { ApprovalSchema, ConversationAssignmentSchema, ManagerConversationAssign
 import { GoalQuestionSchema, GoalRecordObjectSchema, GoalSchema } from '../../infra/goals/schema.js';
 import type { ConversationState, OutputVersion, PortOutput, SnapshotValue, SnapshotMode } from './conversationPort.js';
 import { snapshotItemKey } from './snapshotChanges.js';
-import { ToolActivityTurnStateSchema } from '../../shared/tool-activity/schema.js';
+import { ToolActivityTurnStateSchema, ManagerToolActivityEntrySchema } from '../../shared/tool-activity/schema.js';
 import type { ConversationDisplayAssignment } from './conversationPort.js';
 
 const sequence = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -22,8 +22,8 @@ const stateSchema = z.object({ conversationId: ConversationIdSchema, assignment:
   running: RunningOperationSchema.omit({ owner: true }).extend({ kind: z.string().min(1), generation: sequence.optional(), startedAt: sequence.optional() }).nullable(), interrupted: z.boolean(),
   queuedMessageCount: sequence.optional() }).strict()
   .superRefine((state, ctx) => {
-    if (state.assignment.kind === 'daemon' && (state.pending !== null || state.approval !== null)) {
-      ctx.addIssue({ code: 'custom', message: 'Director state contains manager operations' });
+    if (state.assignment.kind === 'daemon' && [state.pending, state.approval].some((value) => value !== null && value.managerId === undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'Director proposal requires its manager' });
     }
     if (conversationId(state.assignment) !== state.conversationId || state.pending !== null && state.pending.revision !== state.revision) {
       ctx.addIssue({ code: 'custom', message: 'Inconsistent conversation state' });
@@ -48,17 +48,6 @@ const displayAssignmentSchema = z.union([
   z.object({ kind: z.literal('repository'), repositoryDirectory: repository, repositoryDirectories: z.array(repository) }).strict(),
   z.object({ kind: z.literal('workspace'), workspaceId: z.uuid(), name: z.string(), repositoryDirectories: z.array(repository) }).strict(),
 ]);
-const snapshotItemSchema = z.discriminatedUnion('kind', [
-  EpicSnapshotSchema,
-  z.object({ kind: z.literal('tool_history'), history: ToolActivityTurnStateSchema }).strict(),
-  z.object({ kind: z.literal('state'), state: stateSchema }).strict(),
-  z.object({ kind: z.literal('assignment'), assignment: displayAssignmentSchema }).strict(),
-  z.object({ kind: z.literal('goal'), goal: GoalRecordObjectSchema.pick({ id: true, objective: true, status: true, executionStatus: true })
-    .extend({ repositoryDirectory: repository, awaitingHumanMerge: z.boolean() }).strict() }).strict(),
-  z.object({ kind: z.literal('inquiry'), inquiry: inquirySchema }).strict(),
-  z.object({ kind: z.literal('display_event'), event: z.object({ id: z.string(), message: z.string() }).strict() }).strict(),
-  z.object({ kind: z.literal('remove'), key: z.string().min(1) }).strict(),
-]);
 const operationResultSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('reply'), message: z.string() }).strict(),
   z.object({ kind: z.literal('notice'), message: z.string() }).strict(),
@@ -66,8 +55,25 @@ const operationResultSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('answer_saved'), answerSaved: z.boolean(), message: z.string() }).strict(),
   z.object({ kind: z.literal('error'), code: z.string(), message: z.string(), answerSaved: z.boolean().optional() }).strict(),
 ]);
+const savedOperationId = z.string().min(1).max(128);
+const snapshotItemSchema = z.discriminatedUnion('kind', [
+  EpicSnapshotSchema,
+  z.object({ kind: z.literal('tool_history'), history: ToolActivityTurnStateSchema, acceptedSequence: sequence.optional() }).strict(),
+  z.object({ kind: z.literal('user_message'), operationId: savedOperationId, message: z.string(), acceptedSequence: sequence, pending: z.boolean() }).strict(),
+  z.object({ kind: z.literal('turn_result'), operationId: savedOperationId, acceptedSequence: sequence, result: operationResultSchema }).strict(),
+  z.object({ kind: z.literal('state'), state: stateSchema }).strict(),
+  z.object({ kind: z.literal('assignment'), assignment: displayAssignmentSchema }).strict(),
+  z.object({ kind: z.literal('goal'), goal: GoalRecordObjectSchema.pick({ id: true, objective: true, status: true, executionStatus: true })
+    .extend({ repositoryDirectory: repository, awaitingHumanMerge: z.boolean() }).strict() }).strict(),
+  z.object({ kind: z.literal('inquiry'), inquiry: inquirySchema }).strict(),
+  z.object({ kind: z.literal('display_event'), event: z.object({ id: z.string(), message: z.string() }).strict(),
+    directorNotificationRecordedAt: z.iso.datetime().optional() }).strict(),
+  z.object({ kind: z.literal('remove'), key: z.string().min(1) }).strict(),
+]);
 const outputItemSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('tool_history'), history: ToolActivityTurnStateSchema }).strict(),
+  z.object({ kind: z.literal('tool_started'), entry: ManagerToolActivityEntrySchema }).strict(),
+  z.object({ kind: z.literal('tool_output'), key: z.string().min(1), text: z.string(), tail: z.string().optional() }).strict(),
+  z.object({ kind: z.literal('tool_completed'), entry: ManagerToolActivityEntrySchema }).strict(),
   ConversationTextSchema.extend({ operationId: z.uuid(), generation: sequence }).strict(),
   z.object({ kind: z.literal('activity'), operationId: z.uuid(), generation: sequence,
     activity: ConversationActivitySchema }).strict(),
@@ -230,7 +236,8 @@ export class ConversationTransferReceiver {
           }
           const directory = parsed.kind === 'goal' ? parsed.goal.repositoryDirectory
             : parsed.kind === 'inquiry' && parsed.inquiry.target.goalId !== null ? parsed.inquiry.target.repositoryDirectory : undefined;
-          if (directory !== undefined && (transfer.assignment === undefined || !transfer.assignment.repositoryDirectories.includes(directory))) {
+          const directorInquiry = transfer.assignment?.kind === 'daemon' && parsed.kind === 'inquiry' && parsed.inquiry.target.goalId !== null;
+          if (directory !== undefined && !directorInquiry && (transfer.assignment === undefined || !transfer.assignment.repositoryDirectories.includes(directory))) {
             throw new Error('Display repository outside assignment');
           }
           if (parsed.kind === 'epic' && (transfer.assignment?.kind !== 'workspace' || parsed.epic.workspaceId !== transfer.assignment.workspaceId
@@ -244,7 +251,8 @@ export class ConversationTransferReceiver {
         const parsed = outputItemSchema.parse(item);
         if (parsed.kind === 'pending' || parsed.kind === 'running') this.applyState(parsed.state, transfer.metadata);
         else {
-          if (parsed.kind === 'tool_history' && parsed.history.operationId !== transfer.metadata.operationId) {
+          const toolOperation = parsed.kind === 'tool_started' || parsed.kind === 'tool_completed' ? parsed.entry.context?.operationId : undefined;
+          if ((parsed.kind === 'tool_started' || parsed.kind === 'tool_completed') && toolOperation !== transfer.metadata.operationId) {
             throw new Error('Tool history operation mismatch');
           }
           if ('operationId' in parsed && parsed.operationId !== transfer.metadata.operationId) throw new Error('Output operation mismatch');

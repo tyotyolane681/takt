@@ -11,13 +11,22 @@ import { createManagerTurnExecutor, type ManagerTurnInput } from './turnExecutor
 import type { ProviderType } from '../../infra/providers/types.js';
 import type { AssistantCliOverrides } from '../../core/config/provider-resolution.js';
 import type { ConversationDisplayAssignment } from './conversationPort.js';
+import { CODEX_SESSION_CONTRACT } from '../../shared/codex-session-contract.js';
+import { closeOpenCodeWorkspaceServers } from '../../infra/opencode/server-pool.js';
+
+type ManagerTurnOutput = Awaited<ReturnType<ReturnType<typeof createManagerTurnExecutor>['execute']>>;
+type ConversationTurnOutput = Omit<ManagerTurnOutput, 'summary'> & {
+  summary: (NonNullable<ManagerTurnOutput['summary']> & { managerId?: string; replacesRevision?: number }) | null;
+};
 
 export interface PreparedConversationRuntime {
   provider: ProviderType;
   model: string | null;
   language: 'ja' | 'en';
   contextKey: string;
-  executor: ReturnType<typeof createManagerTurnExecutor>;
+  executor: {
+    execute(input: ManagerTurnInput): Promise<ConversationTurnOutput>;
+  };
   release?(): Promise<void>;
 }
 export interface ConversationRuntime {
@@ -44,6 +53,7 @@ export function createConversationRuntime(configDirectory: string): Conversation
         mcp: plan.ctx.mcpServers, prompt: plan.strategy.systemPrompt, assignment,
         language: plan.ctx.lang,
         aiReviewPermissions: plan.ctx.aiReviewPermissions,
+        ...(plan.ctx.providerType === 'codex' ? { sessionContract: CODEX_SESSION_CONTRACT } : {}),
       })).digest('hex');
       const id = conversationId(identity);
       const existing = entries.get(id);
@@ -72,7 +82,14 @@ export function createConversationRuntime(configDirectory: string): Conversation
             activeTurn = { patrol: turn.patrol === true, signal: turn.abortSignal, requestDaemon: turn.requestDaemon };
             try { return await executor.execute(turn); }
             finally { await turnScope.end(); activeTurn = undefined; }
-          } }, dispose: mcp.dispose };
+          } }, async dispose() {
+            const results = await Promise.allSettled([
+              mcp.dispose(),
+              ...(plan.ctx.providerType === 'opencode' ? [closeOpenCodeWorkspaceServers(id)] : []),
+            ]);
+            const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
+            if (errors.length > 0) throw new AggregateError(errors, 'Manager runtime cleanup failed');
+          } };
         entries.set(id, entry);
         return entry;
       } catch (error) { await mcp.dispose(); throw error; }

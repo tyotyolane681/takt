@@ -234,6 +234,93 @@ describe('ParallelRunner live intervention integration', () => {
     });
   });
 
+  it('delivers a completed gate failure with a live instruction only to its own sub-step', async () => {
+    const store = new LiveInterventionFileStore(projectCwd, REPORT_DIR);
+    const firstInstruction = 'Revise the parallel implementation';
+    const secondInstruction = 'Preserve the finished files';
+    const guidance = 'Inspect the generated fixture.';
+    const privateOutput = 'fixture command output';
+    const attempts = join(projectCwd, 'gate-attempts');
+    const firstSiblingTurn = createDeferred<void>();
+    writeFileSync(join(projectCwd, 'check.mjs'), [
+      "import { appendFileSync, existsSync, readFileSync } from 'node:fs';",
+      'const attempt = existsSync("gate-attempts") ? readFileSync("gate-attempts", "utf8").trim().split("\\n").length + 1 : 1;',
+      'appendFileSync("gate-attempts", String(attempt) + "\\n");',
+      'while (attempt <= 2 && !existsSync("release-gate-" + attempt)) await new Promise((resolve) => setTimeout(resolve, 20));',
+      `if (attempt === 1) { process.stderr.write(${JSON.stringify(privateOutput)}); process.exitCode = 7; }`,
+    ].join('\n'));
+    let firstSibling = true;
+    vi.mocked(runAgent).mockImplementation(async (persona, instruction, options) => {
+      markProviderDispatch(persona, instruction, options);
+      if (persona === '../personas/b.md' && firstSibling) {
+        firstSibling = false;
+        await firstSiblingTurn.promise;
+      }
+      return makeResponse({ content: 'approved', sessionId: `${persona}-session` });
+    });
+    const step = makeStep('reviewers', {
+      concurrency: 2,
+      parallel: [
+        makeStep('a', {
+          passPreviousResponse: false,
+          qualityGates: [{
+            type: 'command', runAt: 'before_report', name: 'fixture-check', command: 'node check.mjs', guidance, timeoutMs: 10000,
+          }],
+          rules: [makeRule('approved', 'COMPLETE')],
+        }),
+        makeStep('b', { rules: [makeRule('approved', 'COMPLETE')] }),
+      ],
+      rules: [makeRule('all("approved")', 'COMPLETE')],
+    });
+    engine = new WorkflowEngine({
+      name: 'live-intervention-parallel-gate', maxSteps: 5, initialStep: step.name, steps: [step],
+    }, projectCwd, 'test task', createEngineOptions(projectCwd, store));
+    const execution = engine.run();
+
+    try {
+      await vi.waitFor(() => expect(readFileSync(attempts, 'utf8')).toBe('1\n'));
+      await store.issue(firstInstruction);
+      firstSiblingTurn.resolve(undefined);
+      writeFileSync(join(projectCwd, 'release-gate-1'), 'ready');
+
+      await vi.waitFor(() => expect(readFileSync(attempts, 'utf8')).toBe('1\n2\n'));
+      await store.issue(secondInstruction);
+      writeFileSync(join(projectCwd, 'release-gate-2'), 'ready');
+      const result = await execution;
+      expect(result.status).toBe('completed');
+      expect(result.stepOutputs.get(step.name)?.parallelBeforeReportGateFailures).toBeUndefined();
+      expect(readFileSync(attempts, 'utf8')).toBe('1\n2\n3\n');
+
+      const calls = vi.mocked(runAgent).mock.calls;
+      const workerPrompts = calls.filter(([persona]) => persona === '../personas/a.md').map(([, prompt]) => prompt);
+      const siblingPrompts = calls.filter(([persona]) => persona === '../personas/b.md').map(([, prompt]) => prompt);
+      expect(workerPrompts).toHaveLength(3);
+      expect(siblingPrompts).toHaveLength(3);
+      const retry = workerPrompts[1]!;
+      expect(retry).toContain(firstInstruction);
+      expect(retry).toContain('Quality gate failed: fixture-check');
+      expect(retry).toContain('Exit code: 7');
+      expect(retry).toContain(`Guidance for the failed check:\n\n${JSON.stringify(guidance)}`);
+      const logRef = retry.match(/^Output log: (.+)$/m)?.[1];
+      expect(logRef).toBeDefined();
+      expect(readFileSync(join(projectCwd, logRef!), 'utf8')).toContain(privateOutput);
+      expect(retry).not.toContain(privateOutput);
+      for (const prompt of siblingPrompts.slice(1)) {
+        expect(prompt).toContain(firstInstruction);
+        expect(prompt).not.toMatch(/fixture-check|Exit code: 7|Output log:|Inspect the generated fixture/);
+      }
+      expect(workerPrompts[2]).toContain(secondInstruction);
+      expect(workerPrompts[2]).toContain('Quality gate failed: fixture-check');
+      expect(workerPrompts[2]).toContain('Exit code: 7');
+    } finally {
+      firstSiblingTurn.resolve(undefined);
+      for (const attempt of [1, 2]) {
+        writeFileSync(join(projectCwd, `release-gate-${attempt}`), 'cleanup');
+      }
+      await execution.catch(() => undefined);
+    }
+  });
+
   it('reruns the whole parallel step when the parent status judgment receives an instruction', async () => {
     const store = new LiveInterventionFileStore(projectCwd, REPORT_DIR);
     let issued = false;
@@ -435,6 +522,99 @@ describe('ParallelRunner live intervention integration', () => {
     expect(vi.mocked(runAgent).mock.calls[0]?.[1]).not.toContain('instruction during report phase');
     expect(vi.mocked(runAgent).mock.calls[1]?.[1]).toContain('instruction during report phase');
     expect(state.stepOutputs.get('reviewer')?.content).toBe('parallel result 2');
+  });
+
+  it('settles live delivery before the completion judge under lock contention', async () => {
+    const store = new LiveInterventionFileStore(projectCwd, REPORT_DIR);
+    const content = 'Inspect the live parallel review boundary';
+    await store.issue(content);
+    const dispatched = createDeferred<void>();
+    const judgeRequirements: string[] = [];
+    const lockPath = `${store.getFilePath()}.lock`;
+    let lockFd: number | undefined;
+    const releaseLock = (): void => {
+      if (lockFd === undefined) return;
+      closeSync(lockFd);
+      lockFd = undefined;
+      unlinkSync(lockPath);
+    };
+    vi.mocked(runAgent).mockImplementation(async (persona, instruction, options) => {
+      if (options.internalAgentName === 'review-completion-judge') {
+        expect(store.read()).toMatchObject({ pending: 0, deliveredNextStep: 1 });
+        const payload = JSON.parse(instruction.slice(instruction.indexOf('{'))) as { review_requirements: string };
+        judgeRequirements.push(payload.review_requirements);
+        return makeResponse({
+          structuredOutput: { complete: true, reason: 'covered', missing_paths: [] },
+        });
+      }
+      lockFd = openSync(lockPath, 'wx');
+      markProviderDispatch(persona, instruction, options);
+      dispatched.resolve();
+      return makeResponse({ content: 'approved', sessionId: 'review-session' });
+    });
+    const config: WorkflowConfig = {
+      name: 'parallel-review-delivery-settlement',
+      maxSteps: 1,
+      initialStep: 'reviewers',
+      steps: [makeStep('reviewers', {
+        parallel: [makeStep('reviewer', {
+          completionRetry: { minRetry: 0, maxRetry: 1, retryInstruction: 'Recheck review gaps.' },
+          rules: [makeRule('approved', 'COMPLETE')],
+        })],
+        rules: [makeRule('all("approved")', 'COMPLETE')],
+      })],
+    };
+    engine = new WorkflowEngine(config, projectCwd, 'test task', createEngineOptions(projectCwd, store));
+    const runPromise = engine.run();
+    try {
+      await dispatched.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(store.read()).toMatchObject({ pending: 1, deliveredNextStep: 0 });
+      expect(vi.mocked(runAgent).mock.calls.filter(([, , options]) =>
+        options.internalAgentName === 'review-completion-judge')).toHaveLength(0);
+      releaseLock();
+
+      expect((await runPromise).status).toBe('completed');
+      expect(judgeRequirements).toHaveLength(1);
+      expect(judgeRequirements[0]!.split(content)).toHaveLength(2);
+      expect(store.read()).toMatchObject({ pending: 0, deliveredNextStep: 1 });
+    } finally {
+      releaseLock();
+      await runPromise;
+    }
+  });
+
+  it('aborts without judging when live delivery persistence fails', async () => {
+    const failure = new Error('delivery persistence failed');
+    const store = new LiveInterventionFileStore(projectCwd, REPORT_DIR, async () => {
+      throw failure;
+    });
+    await store.issue('Inspect the live parallel review boundary');
+    vi.mocked(runAgent).mockImplementation(async (persona, instruction, options) => {
+      markProviderDispatch(persona, instruction, options);
+      return makeResponse({ content: 'approved', sessionId: 'review-session' });
+    });
+    const config: WorkflowConfig = {
+      name: 'parallel-review-delivery-failure',
+      maxSteps: 1,
+      initialStep: 'reviewers',
+      steps: [makeStep('reviewers', {
+        parallel: [makeStep('reviewer', {
+          completionRetry: { minRetry: 0, maxRetry: 1, retryInstruction: 'Recheck review gaps.' },
+          rules: [makeRule('approved', 'COMPLETE')],
+        })],
+        rules: [makeRule('all("approved")', 'COMPLETE')],
+      })],
+    };
+    engine = new WorkflowEngine(config, projectCwd, 'test task', createEngineOptions(projectCwd, store));
+    const abort = vi.fn();
+    engine.on('workflow:abort', abort);
+
+    expect((await engine.run()).status).toBe('aborted');
+    expect(abort.mock.calls[0]?.[3]).toMatchObject({ kind: 'runtime_error', error: failure.message });
+    expect(vi.mocked(runAgent).mock.calls.filter(([, , options]) =>
+      options.internalAgentName === 'review-completion-judge')).toHaveLength(0);
+    expect(store.read()).toMatchObject({ pending: 0, deliveredNextStep: 1, terminalStatus: 'failed' });
   });
 
   it('settles the current delivery before preparing a restart snapshot under lock contention', async () => {

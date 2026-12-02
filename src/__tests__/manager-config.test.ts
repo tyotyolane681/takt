@@ -5,6 +5,31 @@ vi.mock('../infra/config/global/globalConfig.js', () => ({ loadGlobalConfig: dou
 import { resolveManagerConfig } from '../infra/config/managerConfig.js';
 import { resolveDirectorConfig } from '../infra/config/directorConfig.js';
 import { GlobalConfigSchema, ProjectConfigSchema } from '../core/models/config-schemas.js';
+
+it.each([0, 1, 3])('accepts daemon builtin worker concurrency %s without changing its value', (concurrency) => {
+  const input = { daemon: { builtin_worker: { concurrency } } };
+  expect(GlobalConfigSchema.parse(input)).toMatchObject(input);
+});
+
+it.each([-1, 0.5, '3', null, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+  'rejects invalid daemon builtin worker concurrency %j', (concurrency) => {
+    expect(GlobalConfigSchema.safeParse({ daemon: { builtin_worker: { concurrency } } }).success).toBe(false);
+  },
+);
+
+it.each([{}, { daemon: {} }, { daemon: { builtin_worker: {} } }])(
+  'keeps omitted builtin concurrency unspecified: %j', (input) => {
+    const parsed = GlobalConfigSchema.parse(input);
+    expect(parsed).not.toHaveProperty('daemon.builtin_worker.concurrency');
+  },
+);
+
+it.each([0, 3])('serializes daemon builtin worker concurrency %s', async (concurrency) => {
+  const { serializeGlobalConfig } = await import('../infra/config/global/globalConfigSerializer.js');
+  const config = { language: 'en' as const, autoFetch: true, daemon: { builtinWorker: { concurrency } } };
+  expect(serializeGlobalConfig(config)).toMatchObject({ daemon: { builtin_worker: { concurrency } } });
+});
+
 beforeEach(() => { vi.resetAllMocks(); doubles.project.mockReturnValue({}); doubles.global.mockReturnValue({}); });
 it.each([
   { global: ['default', { simple: 'Small changes' }], project: undefined, expected: ['default', { simple: 'Small changes' }] },
@@ -28,6 +53,33 @@ it.each(['default', null, 1, [''], [' '], [{}], [{ '': 'empty' }], [{ ' ': 'blan
     }
   },
 );
+it.each([
+  { global: ['slow'], project: ['fast'], expected: ['fast'] },
+  { global: ['slow'], project: undefined, expected: ['slow'] },
+  { global: undefined, project: undefined, expected: undefined },
+])('replaces the global manager runtime assignment selection with the project value: %j', ({ global, project, expected }) => {
+  doubles.global.mockReturnValue({ manager: { runtimeAssignments: global } });
+  doubles.project.mockReturnValue({ manager: { runtimeAssignments: project } });
+  expect(resolveManagerConfig('/project').runtimeAssignments).toEqual(expected);
+});
+it('accepts manager runtime assignments at both scopes', () => {
+  const runtime_assignments = ['fast', { slow: 'Slow-path tasks' }];
+  for (const schema of [ProjectConfigSchema, GlobalConfigSchema]) {
+    expect(schema.parse({ manager: { runtime_assignments } }).manager?.runtime_assignments).toEqual(runtime_assignments);
+  }
+});
+it.each(['all', [''], [' '], [{}], [{ '': 'empty' }], [{ ' ': 'blank' }], [{ fast: 'Fast', slow: 'Slow' }]])(
+  'rejects malformed manager runtime assignments %j at both scopes', (runtime_assignments) => {
+    for (const schema of [ProjectConfigSchema, GlobalConfigSchema]) {
+      expect(schema.safeParse({ manager: { runtime_assignments } }).success).toBe(false);
+    }
+  },
+);
+it('tracks manager runtime assignments at both scopes', async () => {
+  const { getGlobalTracedSchema, getProjectTracedSchema } = await import('../infra/config/traced/tracedConfigSchema.js');
+  expect(Object.keys(getProjectTracedSchema())).toContain('manager.runtime_assignments');
+  expect(Object.keys(getGlobalTracedSchema())).toContain('manager.runtime_assignments');
+});
 it('defaults to automatic execution, goal worktree cleanup, and approval for main merges', () => {
   expect(resolveManagerConfig('/project')).toMatchObject({ permission: 'auto', autoRun: true, preserveGoalWorktree: false, mainMerge: 'approve' });
 });
@@ -226,4 +278,21 @@ it('serializes manager patrol configuration while leaving director patrol disabl
   expect(parsed.manager).toMatchObject({ auto_run: false, preserve_goal_worktree: true });
   expect(parsed.manager).toHaveProperty('patrol_interval', 1800);
   expect(parsed.director).not.toHaveProperty('patrol_interval');
+});
+it.each([2000, 1, 2147483647])('accepts refresh_interval_ms=%s at both scopes', (refresh_interval_ms) => {
+  for (const schema of [ProjectConfigSchema, GlobalConfigSchema]) {
+    expect(schema.parse({ manager: { refresh_interval_ms } }).manager?.refresh_interval_ms).toBe(refresh_interval_ms);
+  }
+});
+it.each([0, -100, 1.5, 2147483648, '2000', null])('rejects invalid refresh_interval_ms=%j at both scopes', (refresh_interval_ms) => {
+  for (const schema of [ProjectConfigSchema, GlobalConfigSchema]) {
+    expect(schema.safeParse({ manager: { refresh_interval_ms } }).success).toBe(false);
+  }
+});
+it('resolves the manager refresh interval with project before global and a 500ms default', () => {
+  expect(resolveManagerConfig('/project').refreshIntervalMs).toBe(500);
+  doubles.global.mockReturnValue({ manager: { refreshIntervalMs: 2000 } });
+  expect(resolveManagerConfig('/project').refreshIntervalMs).toBe(2000);
+  doubles.project.mockReturnValue({ manager: { refreshIntervalMs: 3000 } });
+  expect(resolveManagerConfig('/project').refreshIntervalMs).toBe(3000);
 });

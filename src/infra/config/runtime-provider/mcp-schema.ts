@@ -33,23 +33,36 @@ function isSse(server: McpServerConfig): server is McpSseServerConfig {
   return server.type === 'sse';
 }
 
+/**
+ * Guidance text shown to agents when the server is in their effective set. It is given either inline
+ * or as `{ file }` (resolved by the runtime.yaml loader into inline text). It is never part of the
+ * provider-facing server config or the server identity.
+ */
+const McpGuidanceSchema = z.union([
+  z.string().refine((value) => value.trim().length > 0, { message: 'guidance must not be empty' }),
+  z.object({ file: z.string().min(1) }).strict(),
+]);
+
 const McpStdioServerSchema = z.object({
   type: z.literal('stdio').optional(),
   command: z.string().min(1),
   args: z.array(z.string()).optional(),
   env: z.record(z.string(), z.string()).optional(),
+  guidance: McpGuidanceSchema.optional(),
 }).strict();
 
 const McpSseServerSchema = z.object({
   type: z.literal('sse'),
   url: z.string().min(1),
   headers: z.record(z.string(), z.string()).optional(),
+  guidance: McpGuidanceSchema.optional(),
 }).strict();
 
 const McpHttpServerSchema = z.object({
   type: z.literal('http'),
   url: z.string().min(1),
   headers: z.record(z.string(), z.string()).optional(),
+  guidance: McpGuidanceSchema.optional(),
 }).strict();
 
 export const McpServerEntrySchema = z.union([

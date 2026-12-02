@@ -58,6 +58,14 @@ export interface ResolvedMcpServers {
   serverNames: string[];
   /** Deterministic identity including non-secret server structure. */
   identity: string;
+  /** Guidance of effective servers that define it, ordered by server name. */
+  guidance?: McpServerGuidance[];
+}
+
+/** Guidance text for one MCP server, kept apart from the provider-facing server config. */
+export interface McpServerGuidance {
+  name: string;
+  text: string;
 }
 
 function collectAdditions(
@@ -199,14 +207,21 @@ export function resolveMcpAssignment(
       servers: {},
       serverNames: [],
       identity: '',
+      guidance: [],
     };
   }
 
   const resolvedServers: Record<string, McpServerConfig> = {};
+  const guidance: McpServerGuidance[] = [];
   const serverDefinitions = section.servers ?? {};
   for (const name of serverNames) {
     // validateMcpSectionReferences above guarantees every effective name is defined.
-    resolvedServers[name] = interpolateMcpEnv(serverDefinitions[name]!);
+    const definition = serverDefinitions[name]!;
+    resolvedServers[name] = interpolateMcpEnv(definition);
+    // The loader resolves file references to text, so only text reaches this point.
+    if (typeof definition.guidance === 'string') {
+      guidance.push({ name, text: definition.guidance });
+    }
   }
 
   return {
@@ -214,6 +229,7 @@ export function resolveMcpAssignment(
     servers: resolvedServers,
     serverNames,
     identity: buildMcpServerSetIdentity(resolvedServers),
+    guidance,
   };
 }
 
@@ -227,6 +243,7 @@ export function resolveMcpAssignment(
 export interface ResolvedInternalAgentMcpServers {
   servers: Record<string, McpServerConfig>;
   identity: string | undefined;
+  guidance: McpServerGuidance[];
 }
 
 export function resolveInternalAgentMcpServers(
@@ -234,7 +251,7 @@ export function resolveInternalAgentMcpServers(
   persona?: string,
 ): ResolvedInternalAgentMcpServers {
   if (section === undefined) {
-    return { servers: {}, identity: undefined };
+    return { servers: {}, identity: undefined, guidance: [] };
   }
 
   const resolved = resolveMcpAssignment(section, {
@@ -245,7 +262,7 @@ export function resolveInternalAgentMcpServers(
     isInternalAgent: true,
   });
   if (!resolved.enabled) {
-    return { servers: {}, identity: undefined };
+    return { servers: {}, identity: undefined, guidance: [] };
   }
-  return { servers: resolved.servers, identity: resolved.identity };
+  return { servers: resolved.servers, identity: resolved.identity, guidance: resolved.guidance ?? [] };
 }

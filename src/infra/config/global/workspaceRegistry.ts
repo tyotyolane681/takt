@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { writeFileAtomic } from '../project/sessionStore.js';
+import { writePrivateFile } from '../../daemon/privateFile.js';
 import { resolveGitRepositoryDirectory } from '../../task/repositoryDirectory.js';
+import { conversationId } from '../../conversations/identity.js';
+import { withManagerLifecycleLock } from '../../conversations/managerLifecycleLock.js';
+import { withRepositoryAssignmentLocks } from '../../conversations/assignmentLock.js';
 
 const WORKSPACE_FILE_NAME = 'workspace.json';
 const WorkspaceIdSchema = z.uuid();
@@ -18,11 +21,10 @@ function workspaceDirectory(globalConfigDirectory: string, id: string): string {
   return join(globalConfigDirectory, 'workspaces', WorkspaceIdSchema.parse(id));
 }
 
-async function writeWorkspace(globalConfigDirectory: string, workspace: Workspace): Promise<Workspace> {
+async function writeWorkspace(globalConfigDirectory: string, workspace: Workspace, signal: AbortSignal): Promise<Workspace> {
   const parsed = WorkspaceSchema.parse(workspace);
   const directory = workspaceDirectory(globalConfigDirectory, parsed.id);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  writeFileAtomic(join(directory, WORKSPACE_FILE_NAME), `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+  await writePrivateFile(join(directory, WORKSPACE_FILE_NAME), `${JSON.stringify(parsed, null, 2)}\n`, signal);
   return parsed;
 }
 
@@ -83,9 +85,28 @@ export async function createWorkspace(options: {
   readonly repositoryDirectories: readonly string[];
 }): Promise<Workspace> {
   const repositoryDirectories = [...new Set(await Promise.all(options.repositoryDirectories.map(resolveGitRepositoryDirectory)))];
-  const workspace = WorkspaceSchema.parse({ id: randomUUID(), name: options.name, repositoryDirectories });
-  for (const directory of repositoryDirectories) await assertUnassigned(options.globalConfigDirectory, directory, workspace.id);
-  return writeWorkspace(options.globalConfigDirectory, workspace);
+  const signal = new AbortController().signal;
+  return withRepositoryAssignmentLocks(options.globalConfigDirectory, repositoryDirectories, signal,
+    () => publishWorkspace(options.globalConfigDirectory, options.name, repositoryDirectories, signal));
+}
+
+async function publishWorkspace(globalConfigDirectory: string, name: string, repositoryDirectories: readonly string[], signal: AbortSignal): Promise<Workspace> {
+  signal.throwIfAborted();
+  const workspace = WorkspaceSchema.parse({ id: randomUUID(), name, repositoryDirectories });
+  for (const directory of repositoryDirectories) await assertUnassigned(globalConfigDirectory, directory, workspace.id);
+  signal.throwIfAborted();
+  return writeWorkspace(globalConfigDirectory, workspace, signal);
+}
+
+// The director retains assignment locks until its response completes; reacquiring them here would deadlock.
+export async function getOrCreateWorkspaceForRepositories(globalConfigDirectory: string, canonicalRepositories: readonly string[],
+  signal: AbortSignal): Promise<Workspace> {
+  signal.throwIfAborted();
+  const requested = new Set(canonicalRepositories);
+  const existing = (await readWorkspaceRegistry(globalConfigDirectory)).find(workspace =>
+    workspace.repositoryDirectories.length === requested.size && workspace.repositoryDirectories.every(directory => requested.has(directory)));
+  signal.throwIfAborted();
+  return existing ?? publishWorkspace(globalConfigDirectory, generateWorkspaceName(canonicalRepositories), canonicalRepositories, signal);
 }
 
 export function generateWorkspaceName(repositoryDirectories: readonly string[]): string {
@@ -94,19 +115,30 @@ export function generateWorkspaceName(repositoryDirectories: readonly string[]):
 
 export async function addWorkspaceRepository(globalConfigDirectory: string, id: string, repositoryDirectory: string): Promise<Workspace> {
   const directory = await resolveGitRepositoryDirectory(repositoryDirectory);
-  const workspace = await requireWorkspace(globalConfigDirectory, id);
-  await assertUnassigned(globalConfigDirectory, directory, id);
-  if (workspace.repositoryDirectories.includes(directory)) return workspace;
-  return writeWorkspace(globalConfigDirectory, { ...workspace, repositoryDirectories: [...workspace.repositoryDirectories, directory] });
-}
-
-export async function removeWorkspaceRepository(globalConfigDirectory: string, id: string, repositoryDirectory: string): Promise<Workspace> {
-  const workspace = await requireWorkspace(globalConfigDirectory, id);
-  return writeWorkspace(globalConfigDirectory, {
-    ...workspace, repositoryDirectories: workspace.repositoryDirectories.filter((directory) => directory !== repositoryDirectory),
+  return updateWorkspace(globalConfigDirectory, id, [directory], async (workspace) => {
+    await assertUnassigned(globalConfigDirectory, directory, id);
+    return workspace.repositoryDirectories.includes(directory) ? workspace
+      : { ...workspace, repositoryDirectories: [...workspace.repositoryDirectories, directory] };
   });
 }
 
+export async function removeWorkspaceRepository(globalConfigDirectory: string, id: string, repositoryDirectory: string): Promise<Workspace> {
+  return updateWorkspace(globalConfigDirectory, id, [repositoryDirectory], async (workspace) => ({
+    ...workspace, repositoryDirectories: workspace.repositoryDirectories.filter((directory) => directory !== repositoryDirectory),
+  }));
+}
+
 export async function renameWorkspace(globalConfigDirectory: string, id: string, name: string): Promise<Workspace> {
-  return writeWorkspace(globalConfigDirectory, { ...await requireWorkspace(globalConfigDirectory, id), name });
+  return updateWorkspace(globalConfigDirectory, id, [], async (workspace) => ({ ...workspace, name }));
+}
+
+async function updateWorkspace(globalConfigDirectory: string, id: string, repositories: readonly string[],
+  update: (workspace: Workspace) => Promise<Workspace>): Promise<Workspace> {
+  const managerId = conversationId({ kind: 'workspace', workspaceId: WorkspaceIdSchema.parse(id) });
+  const signal = new AbortController().signal;
+  return withManagerLifecycleLock(globalConfigDirectory, managerId, signal, () => withRepositoryAssignmentLocks(globalConfigDirectory, repositories, signal, async () => {
+    const workspace = await requireWorkspace(globalConfigDirectory, id);
+    const updated = await update(workspace);
+    return updated === workspace ? workspace : writeWorkspace(globalConfigDirectory, updated, signal);
+  }));
 }

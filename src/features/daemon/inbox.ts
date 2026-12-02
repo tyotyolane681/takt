@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { readFile, unlink } from 'node:fs/promises';
+import { isDirectorDelegation } from '../../core/daemon/managerResult.js';
 import type { EventInput } from '../../core/daemon/events.js';
 import type { DaemonIngress, EventStore } from '../../core/daemon/ports.js';
 import { DaemonPersistedFiles } from '../../infra/daemon/persistedFiles.js';
@@ -41,8 +42,10 @@ export async function receiveInboxChange(change: WatchFileChange, files: DaemonP
     const assignment = await conversations.routing.resolve({ kind: 'repository', repositoryDirectory: directory });
     await conversations.ensure(assignment);
     const event = managerInboxTurnEvent(directory, saved);
-    const id = saved.kind === 'answer' && saved.goalId === null
-      ? `standalone-answer-${createHash('sha256').update(JSON.stringify([await files.inboxDirectory(directory), saved.questionId])).digest('hex')}`
+    const id = saved.kind === 'answer'
+      ? saved.goalId === null
+        ? `standalone-answer-${createHash('sha256').update(JSON.stringify([await files.inboxDirectory(directory), saved.questionId])).digest('hex')}`
+        : `goal-answer-${createHash('sha256').update(JSON.stringify([await files.inboxDirectory(directory), saved.goalId, saved.questionId])).digest('hex')}`
       : `inbox-${createHash('sha256').update(change.path).digest('hex')}`;
     const input: EventInput = { eventId: id, requestId: id, conversationId: conversationId(assignment), source: 'run', occurredAt: saved.createdAt, event };
     const admission = await ingress.accept(input);
@@ -99,9 +102,11 @@ export async function restoreLegacyConversations(conversations: DaemonConversati
       const result = { conversationId: record.id, operationId: running.operationId, generation: 1, event: canonical, outcome };
       await store.markStarted(id, result);
       await store.saveResult(id, result);
-      await conversations.apply(result);
-      await conversations.notifyResult(result);
-      await store.markSettled(id, result);
+      if (!isDirectorDelegation(canonical)) {
+        await conversations.apply(result);
+        await conversations.notifyResult(result);
+        await store.markSettled(id, result);
+      }
       await conversations.store.retireLegacy(record.id, null);
     }
   }

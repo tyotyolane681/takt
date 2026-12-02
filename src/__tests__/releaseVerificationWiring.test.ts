@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -14,8 +15,9 @@ import { basename, dirname, join, relative } from 'node:path';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
+import { loadProjectConfig } from '../infra/config/project/projectConfig.js';
 import { describe, expect, it, vi } from 'vitest';
+import type { JsonTestResults } from 'vitest/reporters';
 import {
   auditedIntegrationBoundaryTestFiles,
   fileSystemIntegrationTestFiles,
@@ -34,7 +36,9 @@ import lightIntegrationConfig, { resolveLightItMaxWorkers } from '../../vitest.c
 import serialGitConfig from '../../vitest.config.it.serial.git.js';
 import serialWorkflowConfig from '../../vitest.config.it.serial.workflow.js';
 import unitConfig from '../../vitest.config.unit.parallel.js';
+import defaultConfig from '../../vitest.config.js';
 import { selectNpmTestRuns } from '../../scripts/run-npm-test.mjs';
+import { hasIntegrationBoundary } from '../../scripts/test-integration-boundary.mjs';
 import {
   RELEASE_GATE_SCRIPTS,
   RELEASE_LOG_RELATIVE_PATH,
@@ -75,28 +79,6 @@ function runDependencyPostinstall(
   });
 }
 
-const integrationBoundaryNames = new Set([
-  'WorkflowEngine',
-  'TeamLeaderRunner',
-  'captureReviewScopeProofSnapshot',
-  'createWorkflowRunLifecycle',
-  'runAllTasks',
-  'runCommandQualityGate',
-  'spawnManagedProcess',
-  'runProbeProcess',
-  'runSmokeScript',
-  'prepareRuntimeEnvironment',
-  'resolveTask',
-  'initializeGitFixture',
-]);
-
-const integrationBuiltinModules = new Set([
-  'node:child_process',
-  'node:fs',
-  'node:fs/promises',
-  'node:net',
-]);
-
 function listTestFiles(directory: string): string[] {
   return readdirSync(directory).flatMap((entry) => {
     const path = join(directory, entry);
@@ -105,70 +87,6 @@ function listTestFiles(directory: string): string[] {
       ? listTestFiles(path)
       : isTestFile ? [path] : [];
   });
-}
-
-function hasIntegrationBoundary(filePath: string): boolean {
-  const sourceText = readFileSync(filePath, 'utf8');
-  const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
-  const importedBoundaryNames = new Set<string>();
-  const importedBuiltinModules = new Set<string>();
-  const mockedModules = new Set<string>();
-  let invokesBoundary = false;
-
-  for (const statement of sourceFile.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) {
-      continue;
-    }
-    const importClause = statement.importClause;
-    if (
-      integrationBuiltinModules.has(statement.moduleSpecifier.text)
-      && !importClause?.isTypeOnly
-    ) {
-      importedBuiltinModules.add(statement.moduleSpecifier.text);
-    }
-    const namedBindings = importClause?.namedBindings;
-    if (!namedBindings || !ts.isNamedImports(namedBindings)) {
-      continue;
-    }
-    for (const element of namedBindings.elements) {
-      const importedName = element.propertyName?.text ?? element.name.text;
-      if (!element.isTypeOnly && integrationBoundaryNames.has(importedName)) {
-        importedBoundaryNames.add(element.name.text);
-      }
-    }
-  }
-
-  function visit(node: ts.Node): void {
-    if (ts.isCallExpression(node)) {
-      const firstArgument = node.arguments[0];
-      if (
-        ts.isPropertyAccessExpression(node.expression)
-        && ts.isIdentifier(node.expression.expression)
-        && ['vi', 'jest'].includes(node.expression.expression.text)
-        && node.expression.name.text === 'mock'
-        && firstArgument !== undefined
-        && ts.isStringLiteral(firstArgument)
-      ) {
-        mockedModules.add(firstArgument.text);
-      }
-      if (ts.isIdentifier(node.expression) && importedBoundaryNames.has(node.expression.text)) {
-        invokesBoundary = true;
-      }
-    }
-    if (
-      ts.isNewExpression(node)
-      && ts.isIdentifier(node.expression)
-      && importedBoundaryNames.has(node.expression.text)
-    ) {
-      invokesBoundary = true;
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(sourceFile);
-
-  const importsUnmockedBuiltin = [...importedBuiltinModules]
-    .some((moduleName) => !mockedModules.has(moduleName));
-  return invokesBoundary || importsUnmockedBuiltin;
 }
 
 function hasIntegrationFileName(filePath: string): boolean {
@@ -180,10 +98,103 @@ function hasIntegrationFileName(filePath: string): boolean {
     || fileName.endsWith('.performance.test.ts');
 }
 
-function executeReleaseScript(failingCommand: string | undefined): {
+const wiringTestPath = 'src/__tests__/releaseVerificationWiring.test.ts';
+
+function withChangedInputFixture(
+  files: Record<string, string>,
+  exercise: (fixture: {
+    cwd: string;
+    git: (...args: string[]) => void;
+    write: (file: string, content: string) => void;
+    run: (script: string, args?: string[], npmBehavior?: 'pass' | 'empty' | 'fail' | 'partial' | 'windows-skips') => {
+      status: number | null;
+      stdout: string;
+      stderr: string;
+    };
+  }) => void,
+): void {
+  const cwd = mkdtempSync(join(tmpdir(), 'takt-changed-input-gates-'));
+  const npmExecPath = join(cwd, 'npm-cli.js');
+  const git = (...args: string[]): void => {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+  };
+  const write = (file: string, content: string): void => {
+    const path = join(cwd, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  };
+  try {
+    git('init', '-q');
+    for (const [file, content] of Object.entries(files)) write(file, content);
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'baseline');
+    write('npm-cli.js', String.raw`
+const args = process.argv.slice(2);
+process.stdout.write(JSON.stringify(args) + '\n');
+const mode = process.env.TAKT_FIXTURE_NPM_BEHAVIOR;
+if (mode === 'fail') process.exitCode = 23;
+const reportArg = args.find((arg) => arg.startsWith('--outputFile.json='));
+if (reportArg !== undefined && !['empty', 'fail'].includes(mode)) {
+  const skippedTitles = mode === 'partial' ? ['an ordinary skipped case']
+    : mode === 'windows-skips' ? [
+        'should prefer lowercase npm config when both spellings exist',
+        'should prepare Heavy IT when the npm CLI re-enables lifecycle scripts',
+      ] : [];
+  import('node:fs').then(({ writeFileSync }) => {
+    writeFileSync(reportArg.slice('--outputFile.json='.length), JSON.stringify({
+      success: true,
+      testResults: [{
+        name: process.cwd() + '/' + args[2],
+        status: 'passed',
+        assertionResults: [
+          { status: 'passed', title: 'a completed case' },
+          ...skippedTitles.map((title) => ({ status: 'skipped', title })),
+        ],
+      }],
+    }));
+  });
+}
+    `);
+    exercise({
+      cwd, git, write,
+      run(script, args = [], npmBehavior = 'pass') {
+        const result = spawnSync(process.execPath, [join(process.cwd(), 'scripts', script), ...args], {
+          cwd, encoding: 'utf8', timeout: 10_000,
+          env: { ...process.env, npm_execpath: npmExecPath, TAKT_FIXTURE_NPM_BEHAVIOR: npmBehavior },
+        });
+        if (result.error !== undefined) throw result.error;
+        return result;
+      },
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+function readChangedInputRun(stdout: string) {
+  const [record, invocation, ...remaining] = stdout.trim().split('\n');
+  expect(remaining).toEqual([]);
+  expect(invocation, stdout).toBeDefined();
+  return {
+    record: JSON.parse(record!.slice(record!.indexOf('{'))) as unknown,
+    invocation: JSON.parse(invocation!) as string[],
+  };
+}
+
+const localHeavyItEnv = {
+  GITHUB_ACTIONS: '',
+  GITHUB_EVENT_NAME: '',
+  TAKT_ALLOW_FULL_HEAVY_IT: '',
+};
+const fullReleaseEnv = { ...localHeavyItEnv, TAKT_ALLOW_FULL_HEAVY_IT: '1' };
+const staleReleaseLog = 'stale log entry\n';
+
+function executeReleaseScript(failingCommand: string | undefined, heavyItEnv: NodeJS.ProcessEnv): {
   commands: string[];
   status: number | null;
   stdout: string;
+  stderr: string;
   log: string;
 } {
   const tempRoot = mkdtempSync(join(tmpdir(), 'takt-release-verification-'));
@@ -205,7 +216,7 @@ if (command === process.env.TAKT_FAIL_COMMAND) {
 }
   `);
   mkdirSync(dirname(releaseLogPath), { recursive: true });
-  writeFileSync(releaseLogPath, 'stale log entry\\n');
+  writeFileSync(releaseLogPath, staleReleaseLog);
 
   try {
     const result = spawnSync(process.execPath, [join(repositoryRoot, 'scripts/run-release-check.mjs')], {
@@ -213,16 +224,106 @@ if (command === process.env.TAKT_FAIL_COMMAND) {
       cwd: tempRoot,
       env: {
         ...process.env,
+        ...heavyItEnv,
         npm_execpath: npmStubPath,
         TAKT_FAIL_COMMAND: failingCommand === undefined ? '' : failingCommand,
         TAKT_RELEASE_LOG: logPath,
       },
+      timeout: 10_000,
     });
-    const commands = readFileSync(logPath, 'utf8').trim().split('\n');
+    if (result.error !== undefined) {
+      throw result.error;
+    }
+    const commands = existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n') : [];
     const log = readFileSync(releaseLogPath, 'utf8');
-    return { commands, status: result.status, stdout: result.stdout, log };
+    return { commands, status: result.status, stdout: result.stdout, stderr: result.stderr, log };
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+function executeHeavyItFixture(
+  entrypoint: string,
+  args: string[],
+  heavyItEnv: NodeJS.ProcessEnv,
+  configuredSearch?: 'root' | 'dir',
+) {
+  const root = mkdtempSync(join(tmpdir(), 'takt-heavy-it-guard-'));
+  try {
+    const cwd = join(root, 'caller');
+    const testDir = join(root, 'src/__tests__');
+    const callerTestDir = join(cwd, 'src/__tests__');
+    mkdirSync(testDir, { recursive: true });
+    mkdirSync(callerTestDir, { recursive: true });
+    mkdirSync(join(root, 'scripts'));
+    writeFileSync(join(root, 'scripts/test-notification-silence.cjs'), '');
+    writeFileSync(join(testDir, 'test-setup.ts'), '');
+    writeFileSync(join(testDir, 'it-heavy-guard-target.test.ts'), 'test("requested", () => expect(1).toBe(1));');
+    writeFileSync(join(testDir, 'it-collision-it-heavy-guard-target.test.ts'), 'test("outside selection", () => expect(1).toBe(1));');
+    writeFileSync(join(callerTestDir, 'it-heavy-guard-target.test.ts'), 'test("caller directory", () => expect(1).toBe(1));');
+
+    let locationArgs = ['--root', root];
+    if (configuredSearch !== undefined) {
+      const configPath = join(root, 'vitest.config.ts');
+      const configRoot = configuredSearch === 'root' ? root : join(root, 'scripts');
+      const dir = configuredSearch === 'dir' ? '..' : undefined;
+      const guardPath = fileURLToPath(new URL('../../scripts/vitest-heavy-it-guard.ts', import.meta.url));
+      writeFileSync(configPath, `
+import { heavyItGuard } from ${JSON.stringify(guardPath)};
+export default {
+  plugins: [heavyItGuard],
+  root: ${JSON.stringify(configRoot)},
+  test: ${JSON.stringify({ dir, include: ['src/__tests__/it-*.test.ts'] })},
+};
+      `);
+      locationArgs = ['--config', configPath];
+    }
+
+    const npmStub = join(root, 'npm-cli.js');
+    const preparationLog = join(root, 'npm-args.json');
+    const reportPath = join(root, 'vitest-report.json');
+    writeFileSync(npmStub, `
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.TAKT_PREPARATION_LOG, JSON.stringify(process.argv.slice(2)));
+    `);
+
+    const inheritedEnv = Object.fromEntries(Object.entries(process.env).filter(
+      ([key]) => key.toLowerCase() !== 'npm_config_ignore_scripts',
+    ));
+    const result = spawnSync(process.execPath, [
+      join(process.cwd(), entrypoint), ...args, ...locationArgs, '--globals',
+      '--reporter=json', '--outputFile.json', reportPath,
+    ], {
+      encoding: 'utf8',
+      cwd,
+      env: {
+        ...inheritedEnv,
+        ...localHeavyItEnv,
+        ...heavyItEnv,
+        npm_execpath: npmStub,
+        TAKT_PREPARATION_LOG: preparationLog,
+      },
+      timeout: 10_000,
+    });
+    if (result.error !== undefined) {
+      throw result.error;
+    }
+    const report = result.status === 0
+      ? JSON.parse(readFileSync(reportPath, 'utf8')) as JsonTestResults
+      : undefined;
+    const passedTestTitles = report?.testResults
+      .flatMap(({ assertionResults }) => assertionResults)
+      .filter(({ status }) => status === 'passed')
+      .map(({ title }) => title)
+      .sort();
+    return {
+      status: result.status,
+      stderr: result.stderr,
+      passedTestTitles,
+      preparation: existsSync(preparationLog) ? readFileSync(preparationLog, 'utf8') : '',
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -273,7 +374,7 @@ describe('release verification wiring', () => {
   });
 
   it('should execute the complete release path when every gate succeeds', () => {
-    const result = executeReleaseScript(undefined);
+    const result = executeReleaseScript(undefined, fullReleaseEnv);
 
     expect(result.commands).toEqual([
       'run sync:nix-deps',
@@ -294,6 +395,103 @@ describe('release verification wiring', () => {
     expect(result.log).not.toContain('stale log entry');
   });
 
+  it('should refuse a full release check before starting dependency sync or opening its log', () => {
+    const result = executeReleaseScript(undefined, { ...localHeavyItEnv, CI: 'true' });
+
+    expect(result.status).toBe(1);
+    expect(result.commands).toEqual([]);
+    expect(result.log).toBe(staleReleaseLog);
+    expect(result.stderr).toContain('TAKT_ALLOW_FULL_HEAVY_IT=1');
+  });
+
+  it.each([
+    { filter: [], env: { CI: 'true' } },
+    { filter: [], env: { GITHUB_EVENT_NAME: 'pull_request' } },
+    { filter: [], env: { TAKT_ALLOW_FULL_HEAVY_IT: 'true' } },
+    { filter: ['--shard=1/6'], env: { GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'push' } },
+    { filter: ['-t', 'it-heavy-guard-target.test.ts'], env: {} },
+    { filter: ['--reporter', 'it-heavy-guard-target.test.ts'], env: {} },
+    { filter: ['src/__tests__'], env: {} },
+    { filter: ['it-*.test.ts'], env: {} },
+  ])('should refuse unscoped Heavy IT before SDK preparation ($filter)', ({ filter, env }) => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', filter, env);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('npm test -- src/__tests__/<file>.test.ts');
+    expect(result.preparation).toBe('');
+  });
+
+  it('should refuse unscoped execution of a directly loaded Heavy IT config', () => {
+    const result = executeHeavyItFixture('node_modules/vitest/vitest.mjs', [
+      'run', '--config', join(process.cwd(), 'vitest.config.it.heavy.parallel.ts'),
+    ], {});
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('TAKT_ALLOW_FULL_HEAVY_IT=1');
+  });
+
+  it.each([
+    'it-heavy-guard-target.test.ts',
+    'src/__tests__/it-heavy-guard-target.test.ts',
+  ])('should prepare and run only the explicitly selected Heavy IT file (%s)', (filter) => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', [
+      filter,
+    ], {});
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.preparation).toBe(JSON.stringify(['run', 'test:deepseek-harness:types']));
+    expect(result.passedTestTitles).toEqual(['requested']);
+  });
+
+  it.each(['root', 'dir'] as const)('should use the scan directory from Vitest config (%s)', (setting) => {
+    const result = executeHeavyItFixture('node_modules/vitest/vitest.mjs', [
+      'run', 'src/__tests__/it-collision-it-heavy-guard-target.test.ts',
+    ], {}, setting);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.passedTestTitles).toEqual(['outside selection']);
+  });
+
+  it('should skip Heavy IT setup when npm disables lifecycle scripts via the uppercase variable', () => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', [
+      'src/__tests__/it-heavy-guard-target.test.ts',
+    ], { NPM_CONFIG_IGNORE_SCRIPTS: 'true' });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.passedTestTitles).toEqual(['requested']);
+    expect(result.preparation).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('should prefer lowercase npm config when both spellings exist', () => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', [
+      'src/__tests__/it-heavy-guard-target.test.ts',
+    ], { npm_config_ignore_scripts: 'true', NPM_CONFIG_IGNORE_SCRIPTS: 'false' });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.passedTestTitles).toEqual(['requested']);
+    expect(result.preparation).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('should prepare Heavy IT when the npm CLI re-enables lifecycle scripts', () => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', [
+      'src/__tests__/it-heavy-guard-target.test.ts',
+    ], { npm_config_ignore_scripts: '', NPM_CONFIG_IGNORE_SCRIPTS: 'true' });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.passedTestTitles).toEqual(['requested']);
+    expect(result.preparation).toBe(JSON.stringify(['run', 'test:deepseek-harness:types']));
+  });
+
+  it('should allow an unscoped Heavy IT run in GitHub Actions pull-request CI', () => {
+    const result = executeHeavyItFixture('scripts/run-heavy-it-parallel.mjs', [], {
+      GITHUB_ACTIONS: 'true',
+      GITHUB_EVENT_NAME: 'pull_request',
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.passedTestTitles).toEqual(['outside selection', 'requested']);
+  });
+
   it('should fail when the release log rejects the final result write', async () => {
     const logStream = new Writable({
       write(chunk, _encoding, callback) {
@@ -305,10 +503,15 @@ describe('release verification wiring', () => {
     });
     const runCommand = vi.fn().mockResolvedValue({ code: 0, signal: null, output: '' });
 
-    const code = await runReleaseCheck(runCommand, async () => logStream);
+    vi.stubEnv('TAKT_ALLOW_FULL_HEAVY_IT', '1');
+    try {
+      const code = await runReleaseCheck(runCommand, async () => logStream);
 
-    expect(runCommand).toHaveBeenCalledTimes(RELEASE_GATE_SCRIPTS.length);
-    expect(code).toBe(1);
+      expect(runCommand).toHaveBeenCalledTimes(RELEASE_GATE_SCRIPTS.length);
+      expect(code).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each([
@@ -341,7 +544,7 @@ describe('release verification wiring', () => {
     failingCommand,
     expectedCommands,
   }) => {
-    const result = executeReleaseScript(failingCommand);
+    const result = executeReleaseScript(failingCommand, fullReleaseEnv);
 
     expect(result.commands).toEqual(expectedCommands);
     expect(result.status).toBe(23);
@@ -349,6 +552,232 @@ describe('release verification wiring', () => {
     expect(result.stdout).toContain('[takt] check:release failed (exit=23)');
     expect(result.log).toContain('[takt] check:release failed (exit=23)');
     expect(result.log).not.toContain('stale log entry');
+  });
+
+  it.each([
+    'scripts/test-classification.mjs',
+    'vitest.config.unit.parallel.ts',
+    'vitest.config.shared.ts',
+  ])(
+    'runs the classification contract when %s changes',
+    (classificationInput) => {
+      const testFile = 'src/__tests__/retired-classification-fixture.test.ts';
+      const removesTest = classificationInput === 'scripts/test-classification.mjs';
+      const vitestConfigBody = classificationInput === 'vitest.config.shared.ts'
+        ? (exclude: string) => `export const unitTestExcludes = ${exclude};`
+        : (exclude: string) => `export default { test: { exclude: ${exclude} } };`;
+      withChangedInputFixture({
+        [testFile]: "import { describe } from 'vitest';\nvoid describe;",
+        [classificationInput]: removesTest
+          ? `export const integrationTests = [${JSON.stringify(testFile)}];`
+          : vitestConfigBody('["integration.test.ts"]'),
+        'tsconfig.tests.json': JSON.stringify({ files: [testFile] }),
+      }, ({ cwd, write, run }) => {
+        if (removesTest) rmSync(join(cwd, testFile));
+        const updatedInput = removesTest ? 'export const integrationTests = [];' : vitestConfigBody('[]');
+        write(classificationInput, updatedInput);
+
+        const execution = run('check-changed-it-wiring.mjs');
+        expect(execution.status, execution.stderr).toBe(0);
+        const { record, invocation } = readChangedInputRun(execution.stdout);
+        expect(invocation.slice(0, 3)).toEqual(['test', '--', wiringTestPath]);
+        expect(record).toMatchObject({
+          changedClassificationInputs: [classificationInput],
+          integrationTests: [],
+          fileHashes: expect.arrayContaining([
+            { file: classificationInput, sha256: createHash('sha256').update(updatedInput).digest('hex') },
+            ...(removesTest ? [{ file: testFile, sha256: null }] : []),
+          ]),
+        });
+      });
+    },
+  );
+
+  it.each([
+    { script: 'test:types', before: 'tsc -p tsconfig.tests.json', after: 'node --version' },
+    { script: 'posttest:it:heavy:parallel', before: undefined, after: 'node summarize-testing.mjs' },
+    { script: 'test:it:heavy:serial:workflow', before: 'vitest run', after: undefined },
+  ])('checks classification when only the $script npm script changes', ({ script, before, after }) => {
+    withChangedInputFixture({
+      'package.json': JSON.stringify({ scripts: { [script]: before } }),
+    }, ({ write, run, git }) => {
+      const updated = JSON.stringify({ scripts: { [script]: after } });
+      write('package.json', updated);
+      if (script.startsWith('posttest')) git('add', 'package.json');
+
+      const execution = run('check-changed-it-wiring.mjs');
+      expect(execution.status, execution.stderr).toBe(0);
+      const { record, invocation } = readChangedInputRun(execution.stdout);
+      expect(invocation.slice(0, 3)).toEqual(['test', '--', wiringTestPath]);
+      expect(record).toMatchObject({
+        changedClassificationInputs: ['package.json'],
+        changedScripts: [script],
+        fileHashes: expect.arrayContaining([
+          { file: 'package.json', sha256: createHash('sha256').update(updated).digest('hex') },
+        ]),
+      });
+    });
+  });
+
+  it('skips classification when only unrelated manifest metadata and scripts change', () => {
+    withChangedInputFixture({
+      'package.json': JSON.stringify({ version: '1.0.0', scripts: { lint: 'eslint src/' } }),
+    }, ({ write, run }) => {
+      write('package.json', JSON.stringify({ version: '1.0.1', scripts: { lint: 'node lint.mjs' } }));
+
+      const execution = run('check-changed-it-wiring.mjs');
+      expect(execution.status, execution.stderr).toBe(0);
+      expect(execution.stdout.trim().split('\n')).toEqual([expect.stringContaining('skipped')]);
+    });
+  });
+
+  it.each([
+    { npmBehavior: 'empty', status: 1, message: 'without a test report' },
+    { npmBehavior: 'fail', status: 23, message: '' },
+  ] as const)('propagates a classification failure when npm returns $npmBehavior', ({ npmBehavior, status, message }) => {
+    withChangedInputFixture({
+      'package.json': JSON.stringify({ scripts: { test: 'node scripts/run-npm-test.mjs' } }),
+    }, ({ write, run }) => {
+      write('package.json', JSON.stringify({ scripts: { test: 'node --version' } }));
+
+      const execution = run('check-changed-it-wiring.mjs', [], npmBehavior);
+      expect(execution.status, execution.stderr).toBe(status);
+      expect(readChangedInputRun(execution.stdout).invocation.slice(0, 3)).toEqual(['test', '--', wiringTestPath]);
+      if (message.length > 0) expect(execution.stderr).toContain(message);
+    });
+  });
+
+  it.each([
+    { npmBehavior: 'partial', exitCode: 1 },
+    { npmBehavior: 'windows-skips', exitCode: process.platform === 'win32' ? 0 : 1 },
+  ] as const)('validates classification coverage for $npmBehavior', ({ npmBehavior, exitCode }) => {
+    withChangedInputFixture({
+      'package.json': JSON.stringify({ scripts: { 'test:types': 'tsc -p tsconfig.tests.json' } }),
+    }, ({ write, run }) => {
+      write('package.json', JSON.stringify({ scripts: { 'test:types': 'node --version' } }));
+
+      const execution = run('check-changed-it-wiring.mjs', [], npmBehavior);
+      expect(execution.status, execution.stderr).toBe(exitCode);
+      expect(readChangedInputRun(execution.stdout).invocation.slice(0, 3)).toEqual(['test', '--', wiringTestPath]);
+    });
+  });
+
+  it.each(['build', 'lint'] as const)('skips %s when just documentation changes', (check) => {
+    withChangedInputFixture({ 'docs/README.md': 'Original' }, ({ write, run }) => {
+      write('docs/README.md', 'Updated');
+      write('src/shared/README.md', 'Development notes');
+      write('vendor/faceted-prompting/README.md', 'Vendored library notes');
+
+      const execution = run('check-changed-project.mjs', [check]);
+      expect(execution.status, execution.stderr).toBe(0);
+      expect(execution.stdout.trim().split('\n')).toEqual([expect.stringContaining('skipped')]);
+    });
+  });
+
+  it.each([
+    { check: 'build', input: 'src/added file.ts', withBaseline: false },
+    { check: 'lint', input: 'scripts/daemon-lint-rules.mjs', withBaseline: true },
+    { check: 'build', input: 'src/shared/prompts/ja/perform_phase1_message.md', withBaseline: true },
+    { check: 'lint', input: 'package-lock.json', withBaseline: false },
+  ])('runs $check for the changed input $input', ({ check, input, withBaseline }) => {
+    withChangedInputFixture({
+      'docs/README.md': 'Baseline',
+      ...(withBaseline ? { [input]: 'Original' } : {}),
+    }, ({ write, run }) => {
+      write(input, 'Updated');
+
+      const execution = run('check-changed-project.mjs', [check]);
+      expect(execution.status, execution.stderr).toBe(0);
+      expect(readChangedInputRun(execution.stdout)).toEqual({
+        record: expect.objectContaining({ changedPaths: [input] }),
+        invocation: ['run', check],
+      });
+    });
+  });
+
+  it.each([
+    {
+      input: 'vendor/faceted-prompting/dist/cli/facet-includes.d.ts',
+      original: 'export declare const value: string;',
+      updated: 'export declare const value: number;',
+    },
+    {
+      input: 'vendor/faceted-prompting/package.json',
+      original: '{"type":"module"}',
+      updated: '{"type":"commonjs"}',
+    },
+  ])('builds without running lint when only $input changes', ({ input, original, updated }) => {
+    withChangedInputFixture({ [input]: original }, ({ write, run }) => {
+      write(input, updated);
+
+      const build = run('check-changed-project.mjs', ['build']);
+      expect(build.status, build.stderr).toBe(0);
+      expect(readChangedInputRun(build.stdout)).toEqual({
+        record: expect.objectContaining({ changedPaths: [input] }),
+        invocation: ['run', 'build'],
+      });
+      const lint = run('check-changed-project.mjs', ['lint']);
+      expect(lint.status, lint.stderr).toBe(0);
+      expect(lint.stdout.trim().split('\n')).toEqual([expect.stringContaining('skipped')]);
+    });
+  });
+
+  it('detects a staged source rename out of the build scope and preserves the build exit code', () => {
+    withChangedInputFixture({
+      'docs/README.md': 'Baseline',
+      'src/retired.ts': 'export const retired = true;',
+    }, ({ git, run }) => {
+      git('mv', 'src/retired.ts', 'docs/retired.txt');
+
+      const execution = run('check-changed-project.mjs', ['build'], 'fail');
+      expect(execution.status, execution.stderr).toBe(23);
+      expect(readChangedInputRun(execution.stdout)).toEqual({
+        record: expect.objectContaining({ changedPaths: ['src/retired.ts'] }),
+        invocation: ['run', 'build'],
+      });
+    });
+  });
+
+  it('runs only the affected build and lint commands when manifest inputs change', () => {
+    withChangedInputFixture({
+      'package.json': JSON.stringify({ scripts: { prebuild: 'npm run patch:dependencies' } }),
+    }, ({ write, run }) => {
+      write('package.json', JSON.stringify({ scripts: { prebuild: 'node prepare-build.mjs' } }));
+      const build = run('check-changed-project.mjs', ['build']);
+      expect(build.status, build.stderr).toBe(0);
+      expect(readChangedInputRun(build.stdout)).toEqual({
+        record: expect.objectContaining({ packageChanges: ['scripts.prebuild'] }),
+        invocation: ['run', 'build'],
+      });
+
+      const skippedLint = run('check-changed-project.mjs', ['lint']);
+      expect(skippedLint.status, skippedLint.stderr).toBe(0);
+      expect(skippedLint.stdout.trim().split('\n')).toEqual([expect.stringContaining('skipped')]);
+
+      write('package.json', JSON.stringify({ devDependencies: { eslint: '9.0.0' } }));
+      const lint = run('check-changed-project.mjs', ['lint']);
+      expect(lint.status, lint.stderr).toBe(0);
+      expect(readChangedInputRun(lint.stdout)).toEqual({
+        record: expect.objectContaining({ packageChanges: ['devDependencies'] }),
+        invocation: ['run', 'lint'],
+      });
+    });
+  });
+
+  it('loads the project completion gates for every editing step that requires build and lint', () => {
+    const overrides = loadProjectConfig(process.cwd()).workflowOverrides?.steps;
+    for (const step of ['implement', 'reimplement', 'fix', 'fix-retry', 'ai-antipattern-fix']) {
+      const gates = overrides?.[step]?.qualityGates;
+      for (const check of ['build', 'lint']) {
+        expect(gates).toContainEqual(expect.objectContaining({
+          type: 'command',
+          runAt: 'before_report',
+          covers: [`npm run ${check}`],
+        }));
+        const instructions = gates?.filter((gate): gate is string => typeof gate === 'string') ?? [];
+        expect(instructions.some((instruction) => instruction.includes(`npm run ${check}`))).toBe(false);
+      }
+    }
   });
 
   it('should keep fast unit and integration classifications disjoint', () => {
@@ -406,6 +835,7 @@ describe('release verification wiring', () => {
       ...parallelIntegrationTestFiles,
       ...serialFiles,
     ]);
+    expect(defaultConfig.test?.exclude).toEqual(unitConfig.test?.exclude);
   });
 
   it.each([
@@ -487,6 +917,15 @@ describe('release verification wiring', () => {
     ]);
   });
 
+  it('routes daemon startup with real builtin children through the heavy integration gate', () => {
+    const testFile = 'src/__tests__/daemon-startup.integration.test.ts';
+    expect(lightIntegrationConfig.test?.include).not.toContain(testFile);
+    expect(heavyParallelIntegrationConfig.test?.exclude).not.toContain(testFile);
+    expect(selectNpmTestRuns([testFile])).toEqual([
+      { npmArgs: ['run', 'test:it:heavy:parallel', '--ignore-scripts', '--', testFile] },
+    ]);
+  });
+
   it('routes tell publication concurrency through the heavy integration gate', () => {
     const testFile = 'src/__tests__/it-live-intervention-task-spec-concurrency.test.ts';
     expect(selectNpmTestRuns([testFile])).toEqual([
@@ -537,6 +976,15 @@ describe('release verification wiring', () => {
     expect(packageJson.scripts.test).toContain('test:types');
   });
 
+  it.each(['new engine.WorkflowEngine(config)', 'engine.runAllTasks(tasks)'])(
+    'recognizes namespace-imported integration boundaries in %s',
+    (invocation) => {
+      const source = `import * as engine from './engine.js';
+${invocation};`;
+      expect(hasIntegrationBoundary('sample.test.ts', source)).toBe(true);
+    },
+  );
+
   it('should keep process, Git, storage, and workflow-engine boundaries out of unit tests', () => {
     const explicitlyClassified = new Set([
       ...parallelIntegrationTestFiles,
@@ -545,7 +993,7 @@ describe('release verification wiring', () => {
     ]);
     const testRoot = fileURLToPath(new URL('.', import.meta.url));
     const unclassifiedBoundaryFiles = listTestFiles(testRoot)
-      .filter(hasIntegrationBoundary)
+      .filter((file) => hasIntegrationBoundary(file, readFileSync(file, 'utf8')))
       .map((filePath) => relative(process.cwd(), filePath).replaceAll('\\', '/'))
       .filter((filePath) => !hasIntegrationFileName(filePath) && !explicitlyClassified.has(filePath))
       .sort();

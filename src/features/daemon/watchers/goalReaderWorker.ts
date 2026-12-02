@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { GoalSchema, type Goal } from '../../../infra/goals/schema.js';
+import { isMissing } from './files.js';
 import type { WatchReadReply, WatchReadRequest, WatchGoal } from './goalReader.js';
 import { watchGoalDirectory } from './goalPaths.js';
 
@@ -19,7 +20,7 @@ port.on('message', (request: WatchReadRequest) => {
           break;
       }
     } catch (error) {
-      reply = { id: request.id, ok: false, message: error instanceof Error ? error.message : String(error) };
+      reply = { id: request.id, ok: false, message: error instanceof Error ? error.message : String(error), ...(isMissing(error) ? { code: 'ENOENT' } : {}) };
     }
     port.postMessage(reply);
   });
@@ -43,7 +44,7 @@ async function readStoredGoal(cwd: string, goalId: string): Promise<Goal> {
 
 async function readGoal(cwd: string, goalId: string): Promise<WatchGoal> {
   const goal = await readStoredGoal(cwd, goalId);
-  const value: WatchGoal = { id: goal.id, status: goal.status, executionStatus: goal.executionStatus,
+  const value: WatchGoal = { id: goal.id, questionRoute: goal.questionRoute, status: goal.status, executionStatus: goal.executionStatus,
     questions: goal.questions, pullRequest: goal.pullRequest, branch: goal.branch, integrationBranch: goal.integrationBranch,
     blockedNotifications: (goal.notifications ?? []).filter((entry) => entry.kind === 'blocked').map((entry) => entry.id).sort() };
 

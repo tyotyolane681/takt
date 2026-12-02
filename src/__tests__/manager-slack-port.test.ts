@@ -20,9 +20,9 @@ beforeEach(() => {
 });
 const endpoint = { teamId: 'T1', channelId: 'C0123', userId: 'U0AAA', parentTs: '1700000000.000001' };
 function fixture(language: 'ja' | 'en' = 'ja') {
-  const input: ConversationInput = { open: vi.fn(), submit: vi.fn(), snapshot: vi.fn(), detach: vi.fn() };
+  const input: ConversationInput = { prepareImage: vi.fn<ConversationInput['prepareImage']>().mockRejectedValue(new Error('Images are not supported by Slack')), open: vi.fn(), submit: vi.fn(), snapshot: vi.fn(), detach: vi.fn() };
   const client: SlackClient = { start: vi.fn(), postMessage: vi.fn().mockResolvedValue({ kind: 'delivered', parentTs: endpoint.parentTs }),
-    postThreadMessage: vi.fn().mockResolvedValue({ kind: 'delivered' }), stopAccepting: vi.fn(), close: vi.fn() };
+    updateMessage: vi.fn<SlackClient['updateMessage']>().mockResolvedValue({ kind: 'delivered' }), postThreadMessage: vi.fn().mockResolvedValue({ kind: 'delivered' }), stopAccepting: vi.fn(), close: vi.fn() };
   const resolveAssignment = vi.fn<() => Promise<ManagerAssignment>>(async () => ({ kind: 'repository', repositoryDirectory: '/canonical', repositoryDirectories: ['/canonical'] }));
   const port = createSlackConversationPort({ repositoryDirectory: '/canonical', configDirectory: '/config', resolveAssignment, channelId: 'C0123', input, client, language });
   return { input, client, port, resolveAssignment };
@@ -383,7 +383,7 @@ it('stops receiving and releases accepted attachments on close without posting n
   expect(input.detach).toHaveBeenCalledExactlyOnceWith('attachment');
   expect(client.postThreadMessage).toHaveBeenCalledOnce();
 });
-it('turns an inquiry reply into an answer command without creating a conversation message', async () => {
+it.each(['80', '/make-goal'])('turns inquiry reply %s into an answer command without requesting a proposal', async (text) => {
   const { port, input } = fixture();
   const question = createInquiry({ body: 'Width?' });
   const target = { goalId: '550e8400-e29b-41d4-a716-446655440000', repositoryDirectory: '/canonical' };
@@ -391,9 +391,9 @@ it('turns an inquiry reply into an answer command without creating a conversatio
   vi.mocked(input.open).mockImplementation(async () => ({ attachmentId: 'read-attachment', read: read([{ kind: 'inquiry', inquiry: { target, question, objective: 'Goal' } }]) }));
   vi.mocked(input.open).mockResolvedValue({ attachmentId: 'attachment', read: read([{ kind: 'inquiry', inquiry: { target, question, objective: 'Goal' } }]) });
   vi.mocked(input.submit).mockResolvedValue({ kind: 'accepted', operationId: 'operation' });
-  await port.receive(endpoint, '80');
+  await port.receive(endpoint, text);
   expect(input.submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command: {
-    kind: 'answer_question', target, questionId: question.id, answer: { text: '80' }, source: 'slack',
+    kind: 'answer_question', target, questionId: question.id, answer: { text }, source: 'slack',
   } }));
   await port.close();
 });
@@ -418,6 +418,23 @@ it('rejects an unreadable inquiry binding without misrouting its answer as conve
   await port.close();
 });
 
+
+it.each(['ja', 'en'] as const)('marks only explicit /make-goal messages as proposal requests in Slack (%s)', async (language) => {
+  const { port, input } = fixture(language);
+  vi.mocked(input.open).mockResolvedValue({ attachmentId: 'attachment', read: read() });
+  vi.mocked(input.submit).mockResolvedValue({ kind: 'accepted', operationId: 'operation' });
+  try {
+    for (const text of ['hello', '/make-goal please', getLabel('manager.goSummaryRequest', language), '  /make-goal  ']) {
+      await port.receive(endpoint, text);
+    }
+    expect(vi.mocked(input.submit).mock.calls.map(([request]) => request.command)).toEqual([
+      { kind: 'message', text: 'hello' },
+      { kind: 'message', text: '/make-goal please' },
+      { kind: 'message', text: getLabel('manager.goSummaryRequest', language) },
+      { kind: 'message', text: getLabel('manager.goSummaryRequest', language), display: false, requestProposal: true },
+    ]);
+  } finally { await port.close(); }
+});
 
 it('passes a human /verify message from Slack to the manager conversation', async () => {
   const { port, input } = fixture();

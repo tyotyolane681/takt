@@ -13,7 +13,7 @@ import type {
   StepProviderOptions,
 } from '../../core/models/workflow-types.js';
 import type { PersonaProviderEntry, ProviderRoutingConfig } from '../../core/models/config-types.js';
-import { assertCodexConfigProfilePermissionControl } from '../../core/models/workflow-provider-options.js';
+import { assertCodexPermissionControlOptions } from '../../core/models/workflow-provider-options.js';
 import type {
   ProviderOptionsOriginResolver,
   ProviderOptionsSource,
@@ -36,6 +36,7 @@ type RawProviderOptions = {
     network_access?: boolean;
     permission_control?: CodexPermissionControl;
     config_profile?: string;
+    readonly_permission_base?: string;
     reasoning_effort?: CodexReasoningEffort;
     fast_mode?: boolean;
     guards?: RawProviderGuardOptions;
@@ -49,6 +50,7 @@ type RawProviderOptions = {
     skills?: { enabled?: boolean };
     variant?: string;
     allowed_tools?: string[];
+    readonly_directories?: string[];
     guards?: {
       profile?: OpenCodeGuardProfile;
       model_profiles?: Record<string, OpenCodeGuardProfile>;
@@ -293,6 +295,7 @@ export function normalizeProviderOptions(
     || options.codex?.network_access !== undefined
     || options.codex?.permission_control !== undefined
     || options.codex?.config_profile !== undefined
+    || options.codex?.readonly_permission_base !== undefined
     || options.codex?.reasoning_effort !== undefined
     || options.codex?.fast_mode !== undefined
     || options.codex?.guards !== undefined
@@ -313,6 +316,9 @@ export function normalizeProviderOptions(
         : {}),
       ...(options.codex.config_profile !== undefined
         ? { configProfile: options.codex.config_profile }
+        : {}),
+      ...(options.codex.readonly_permission_base !== undefined
+        ? { readonlyPermissionBase: options.codex.readonly_permission_base }
         : {}),
       ...(options.codex.reasoning_effort !== undefined
         ? { reasoningEffort: options.codex.reasoning_effort }
@@ -338,6 +344,7 @@ export function normalizeProviderOptions(
     || options.opencode?.skills?.enabled !== undefined
     || options.opencode?.variant !== undefined
     || options.opencode?.allowed_tools !== undefined
+    || options.opencode?.readonly_directories !== undefined
     || options.opencode?.guards !== undefined
   ) {
     result.opencode = {
@@ -352,6 +359,9 @@ export function normalizeProviderOptions(
         : {}),
       ...(options.opencode.allowed_tools !== undefined
         ? { allowedTools: options.opencode.allowed_tools }
+        : {}),
+      ...(options.opencode.readonly_directories !== undefined
+        ? { readonlyDirectories: options.opencode.readonly_directories }
         : {}),
       ...(options.opencode.guards !== undefined
         ? {
@@ -574,6 +584,9 @@ export function mergeProviderOptions(
     if (layer.codex) {
       result.codex = {
         ...result.codex,
+        ...(layer.codex.contextWindow !== undefined
+          ? { contextWindow: layer.codex.contextWindow }
+          : {}),
         ...(layer.codex.baseUrl !== undefined
           ? { baseUrl: layer.codex.baseUrl }
           : {}),
@@ -585,6 +598,9 @@ export function mergeProviderOptions(
           : {}),
         ...(layer.codex.configProfile !== undefined
           ? { configProfile: layer.codex.configProfile }
+          : {}),
+        ...(layer.codex.readonlyPermissionBase !== undefined
+          ? { readonlyPermissionBase: layer.codex.readonlyPermissionBase }
           : {}),
         ...(layer.codex.reasoningEffort !== undefined
           ? { reasoningEffort: layer.codex.reasoningEffort }
@@ -632,6 +648,9 @@ export function mergeProviderOptions(
           };
       result.opencode = {
         ...result.opencode,
+        ...(layer.opencode.contextWindow !== undefined
+          ? { contextWindow: layer.opencode.contextWindow }
+          : {}),
         ...(layer.opencode.skills?.enabled !== undefined
           ? { skills: { enabled: layer.opencode.skills.enabled } }
           : {}),
@@ -643,6 +662,9 @@ export function mergeProviderOptions(
           : {}),
         ...(layer.opencode.allowedTools !== undefined
           ? { allowedTools: layer.opencode.allowedTools }
+          : {}),
+        ...(layer.opencode.readonlyDirectories !== undefined
+          ? { readonlyDirectories: [...layer.opencode.readonlyDirectories] }
           : {}),
         ...(guards !== undefined ? { guards } : {}),
       };
@@ -983,13 +1005,13 @@ export function resolveEffectiveProviderOptions(
   if (!resolvedConfigOptions) {
     const merged = mergeProviderOptions(personaOptions, stepOptions);
     if (resolvedProvider === 'codex') {
-      assertCodexConfigProfilePermissionControl(merged?.codex);
+      assertCodexPermissionControlOptions(merged?.codex);
     }
     return merged;
   }
   if (!personaOptions && !stepOptions) {
     if (resolvedProvider === 'codex') {
-      assertCodexConfigProfilePermissionControl(resolvedConfigOptions.codex);
+      assertCodexPermissionControlOptions(resolvedConfigOptions.codex);
     }
     return resolvedConfigOptions;
   }
@@ -1062,6 +1084,11 @@ export function resolveEffectiveProviderOptions(
     resolveProviderOptionOrigin(originResolver, 'claude.guards.callTimeoutMs', source),
   );
 
+  const codexContextWindow = selectProviderValueByScope(
+    resolvedConfigOptions.codex?.contextWindow,
+    personaOptions?.codex?.contextWindow,
+    stepOptions?.codex?.contextWindow,
+  );
   const codexNetworkAccess = selectProviderValue(
     resolvedConfigOptions.codex?.networkAccess,
     personaOptions?.codex?.networkAccess,
@@ -1079,6 +1106,12 @@ export function resolveEffectiveProviderOptions(
     personaOptions?.codex?.configProfile,
     stepOptions?.codex?.configProfile,
     resolveProviderOptionOrigin(originResolver, 'codex.configProfile', source),
+  );
+  const codexReadonlyPermissionBase = selectProviderValue(
+    resolvedConfigOptions.codex?.readonlyPermissionBase,
+    personaOptions?.codex?.readonlyPermissionBase,
+    stepOptions?.codex?.readonlyPermissionBase,
+    resolveProviderOptionOrigin(originResolver, 'codex.readonlyPermissionBase', source),
   );
   const codexReasoningEffort = selectProviderValue(
     resolvedConfigOptions.codex?.reasoningEffort,
@@ -1115,6 +1148,11 @@ export function resolveEffectiveProviderOptions(
     stepOptions?.codex?.guards?.callTimeoutMs,
     resolveProviderOptionOrigin(originResolver, 'codex.guards.callTimeoutMs', source),
   );
+  const opencodeContextWindow = selectProviderValueByScope(
+    resolvedConfigOptions.opencode?.contextWindow,
+    personaOptions?.opencode?.contextWindow,
+    stepOptions?.opencode?.contextWindow,
+  );
   const opencodeSkillsEnabled = selectProviderValue(
     resolvedConfigOptions.opencode?.skills?.enabled,
     personaOptions?.opencode?.skills?.enabled,
@@ -1138,6 +1176,12 @@ export function resolveEffectiveProviderOptions(
     personaOptions?.opencode?.allowedTools,
     stepOptions?.opencode?.allowedTools,
     resolveProviderOptionOrigin(originResolver, 'opencode.allowedTools', source),
+  );
+  const opencodeReadonlyDirectories = selectProviderValue(
+    resolvedConfigOptions.opencode?.readonlyDirectories,
+    personaOptions?.opencode?.readonlyDirectories,
+    stepOptions?.opencode?.readonlyDirectories,
+    resolveProviderOptionOrigin(originResolver, 'opencode.readonlyDirectories', source),
   );
   const opencodeGuardProfile = selectProviderValue(
     resolvedConfigOptions.opencode?.guards?.profile,
@@ -1337,10 +1381,12 @@ export function resolveEffectiveProviderOptions(
   );
 
   const result: StepProviderOptions = {
-    ...(codexBaseUrl !== undefined
+    ...(codexContextWindow !== undefined
+      || codexBaseUrl !== undefined
       || codexNetworkAccess !== undefined
       || codexPermissionControl !== undefined
       || codexConfigProfile !== undefined
+      || codexReadonlyPermissionBase !== undefined
       || codexReasoningEffort !== undefined
       || codexFastMode !== undefined
       || codexCallTimeoutMs !== undefined
@@ -1348,10 +1394,14 @@ export function resolveEffectiveProviderOptions(
       || codexUserSkills !== undefined
       ? {
           codex: {
+            ...(codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
             ...(codexBaseUrl !== undefined ? { baseUrl: codexBaseUrl } : {}),
             ...(codexNetworkAccess !== undefined ? { networkAccess: codexNetworkAccess } : {}),
             ...(codexPermissionControl !== undefined ? { permissionControl: codexPermissionControl } : {}),
             ...(codexConfigProfile !== undefined ? { configProfile: codexConfigProfile } : {}),
+            ...(codexReadonlyPermissionBase !== undefined
+              ? { readonlyPermissionBase: codexReadonlyPermissionBase }
+              : {}),
             ...(codexReasoningEffort !== undefined ? { reasoningEffort: codexReasoningEffort } : {}),
             ...(codexFastMode !== undefined ? { fastMode: codexFastMode } : {}),
             ...(codexCallTimeoutMs !== undefined
@@ -1368,10 +1418,12 @@ export function resolveEffectiveProviderOptions(
           },
         }
       : {}),
-    ...(opencodeNetworkAccess !== undefined
+    ...(opencodeContextWindow !== undefined
+      || opencodeNetworkAccess !== undefined
       || opencodeSkillsEnabled !== undefined
       || opencodeVariant !== undefined
       || opencodeAllowedTools !== undefined
+      || opencodeReadonlyDirectories !== undefined
       || opencodeGuardProfile !== undefined
       || opencodeGuardModelProfiles !== undefined
       || opencodeGuardCallTimeoutMs !== undefined
@@ -1380,10 +1432,12 @@ export function resolveEffectiveProviderOptions(
       || opencodeGuardReasoningByteLimit !== undefined
       ? {
           opencode: {
+            ...(opencodeContextWindow !== undefined ? { contextWindow: opencodeContextWindow } : {}),
             ...(opencodeSkillsEnabled !== undefined ? { skills: { enabled: opencodeSkillsEnabled } } : {}),
             ...(opencodeNetworkAccess !== undefined ? { networkAccess: opencodeNetworkAccess } : {}),
             ...(opencodeVariant !== undefined ? { variant: opencodeVariant } : {}),
             ...(opencodeAllowedTools !== undefined ? { allowedTools: opencodeAllowedTools } : {}),
+            ...(opencodeReadonlyDirectories !== undefined ? { readonlyDirectories: opencodeReadonlyDirectories } : {}),
             ...(opencodeGuardProfile !== undefined
               || opencodeGuardModelProfiles !== undefined
               || opencodeGuardCallTimeoutMs !== undefined
@@ -1536,7 +1590,7 @@ export function resolveEffectiveProviderOptions(
 
   const effective = Object.keys(result).length > 0 ? result : undefined;
   if (resolvedProvider === 'codex') {
-    assertCodexConfigProfilePermissionControl(effective?.codex);
+    assertCodexPermissionControlOptions(effective?.codex);
   }
   return effective;
 }
@@ -1693,6 +1747,7 @@ export const PROVIDER_OPTION_PATHS = [
   'codex.networkAccess',
   'codex.permissionControl',
   'codex.configProfile',
+  'codex.readonlyPermissionBase',
   'codex.reasoningEffort',
   'codex.guards.callTimeoutMs',
   'codex.skills.repo',

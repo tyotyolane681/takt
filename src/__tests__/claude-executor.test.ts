@@ -55,6 +55,7 @@ vi.mock('../shared/utils/index.js', async (importOriginal) => {
 });
 
 import { QueryExecutor } from '../infra/claude/executor.js';
+import * as managedLoader from '../infra/managed-providers/loader.js';
 import { buildSdkOptions } from '../infra/claude/options-builder.js';
 import { getActiveQueryCount } from '../infra/claude/query-manager.js';
 import { sdkMessageToStreamEvent } from '../infra/claude/stream-converter.js';
@@ -678,6 +679,33 @@ describe('QueryExecutor — structuredOutput 抽出', () => {
     expect(result.success).toBe(true);
     expect(result.content).toBe('final text');
     expect(result.structuredOutput).toEqual({ step: 1, reason: 'approved' });
+  });
+
+  it('成功 result が空なら、進捗メモを含む前の assistant message ではなく最後の message を content にする', async () => {
+    queryMock.mockReturnValue(createMockQuery([
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'Checked input.ts. Remaining: answer.' }] } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: 'a.ts' } }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read-1', content: 'ok' }] } },
+      { type: 'assistant', message: { content: [{ type: 'text', text: '{"step": 1}' }] } },
+      { type: 'result', subtype: 'success', result: '', structured_output: { step: 1 } },
+    ]));
+
+    const result = await new QueryExecutor().execute('test', { cwd: '/tmp' });
+
+    expect(result).toMatchObject({ success: true, content: '{"step": 1}', structuredOutput: { step: 1 } });
+  });
+
+  it('成功 result が空でツール呼び出しの後に本文がなければ、ツール前の進捗メモを content にせず空にする', async () => {
+    queryMock.mockReturnValue(createMockQuery([
+      { type: 'assistant', message: { content: [{ type: 'text', text: 'Progress note: editing retry.ts.' }] } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'edit-1', name: 'Edit', input: { file_path: 'retry.ts' } }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'edit-1', content: 'ok' }] } },
+      { type: 'result', subtype: 'success', result: '' },
+    ]));
+
+    const result = await new QueryExecutor().execute('test', { cwd: '/tmp' });
+
+    expect(result).toMatchObject({ success: true, content: '' });
   });
 
   it('result メッセージの usage を providerUsage として抽出する', async () => {
@@ -1653,5 +1681,36 @@ describe('sdkMessageToStreamEvent', () => {
         isUsingOverage: false,
       },
     });
+  });
+});
+
+describe('QueryExecutor CLI path from the managed SDK', () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  // Runs one query while the loader reports a verified managed CLI, and returns the CLI the SDK was given.
+  async function cliGivenToTheQuery(configured?: string): Promise<string | undefined> {
+    const loaded = await managedLoader.loadManagedSdk('claude-sdk');
+    const load = vi.spyOn(managedLoader, 'loadManagedSdk')
+      .mockResolvedValue({ ...loaded, cliPath: '/managed/claude' } as typeof loaded);
+    queryMock.mockReturnValueOnce(createMockQuery([{ type: 'result', subtype: 'success', result: 'done' }]));
+    try {
+      const result = await new QueryExecutor().execute('run', {
+        cwd: '/tmp/project', pathToClaudeCodeExecutable: configured,
+      });
+      expect(result).toMatchObject({ success: true, content: 'done' });
+      expect(load).toHaveBeenCalledExactlyOnceWith('claude-sdk');
+    } finally {
+      load.mockRestore();
+    }
+    expect(queryMock).toHaveBeenCalledOnce();
+    return (queryMock.mock.calls[0]![0] as { options: Options }).options.pathToClaudeCodeExecutable;
+  }
+
+  it('passes the integrity-checked CLI path to the SDK query when claude_cli_path is not set', async () => {
+    expect(await cliGivenToTheQuery()).toBe('/managed/claude');
+  });
+
+  it('keeps the configured claude_cli_path over the managed CLI path', async () => {
+    expect(await cliGivenToTheQuery('/configured/claude')).toBe('/configured/claude');
   });
 });

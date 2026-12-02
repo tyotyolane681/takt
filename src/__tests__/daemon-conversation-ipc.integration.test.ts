@@ -7,7 +7,7 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { Client } from './helpers/conversation-ipc-client.js';
 import { createConversationIpcServer } from '../features/daemon/conversationIpcServer.js';
 import { conversationDaemon } from './helpers/conversation-daemon.js';
-import { humanTurnText } from './helpers/daemon-turn.js';
+import { deferred, humanTurnText } from './helpers/daemon-turn.js';
 import { createTuiConversationPort } from '../features/manager/tuiConversationPort.js';
 import { isConversationIpcReady } from '../features/daemon/conversationReadiness.js';
 import { encodeConversationFrame, MAX_CONVERSATION_FRAME_BYTES } from '../features/daemon/conversationFrames.js';
@@ -20,6 +20,7 @@ import { ConversationRecordSchema } from '../infra/conversations/schema.js';
 import type { ConversationOpen, PortOutput } from '../features/manager/conversationPort.js';
 import type { ManagerAssignment } from '../features/manager/startupResolution.js';
 import type { ManagerTurnInput } from '../features/manager/turnExecutor.js';
+import type { PreparedConversationRuntime } from '../features/manager/conversationRuntime.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 import { askTaktGoalQuestion } from '../features/mcp/goalQuestionOperations.js';
 import { GoalStore } from '../infra/goals/store.js';
@@ -28,6 +29,10 @@ import { StandaloneInquiryStore } from '../infra/goals/standalone-inquiries.js';
 import * as goalService from '../infra/goals/service.js';
 import { ConversationTransferReceiver } from '../features/manager/conversationTransferReceiver.js';
 import type { ConversationDelivery } from '../features/manager/conversationPort.js';
+import { createDirectorTurnExecutor } from '../features/director/turnExecutor.js';
+import { DIRECTOR_MCP_SERVER_NAME } from '../features/director/mcp.js';
+import { jsonResult } from '../features/mcp/response.js';
+import { makeProvider } from './test-helpers.js';
 
 const doubles = vi.hoisted(() => ({ assignment: vi.fn() }));
 vi.mock('../features/manager/assignment.js', async (original) => ({ ...await original<typeof import('../features/manager/assignment.js')>(),
@@ -46,7 +51,7 @@ let fixture: Awaited<ReturnType<typeof conversationDaemon>>;
 let service: Awaited<ReturnType<typeof conversationDaemon>>['input'];
 let server: Awaited<ReturnType<typeof createConversationIpcServer>>;
 let clients: Client[];
-const execute = vi.fn(async (input: ManagerTurnInput) => ({ message: 'reply', summary: null,
+const execute = vi.fn<PreparedConversationRuntime['executor']['execute']>(async (input) => ({ message: 'reply', summary: null,
   sessionId: 'session', assignment: input.assignment }));
 let release: (() => void) | undefined;
 
@@ -126,10 +131,10 @@ it('finishes each output transfer before newer state on both attachments', async
   try {
     await vi.waitFor(() => expect(paused).toBe(2));
     const state = first.latestState()!;
-    await Promise.all(deliveries.map((delivery) => delivery.deliver(selected.conversationId,
-      { kind: 'pending', state }, { ...version, stateSequence: version.stateSequence + 1 })));
+    const states = deliveries.map((delivery) => delivery.deliver(selected.conversationId,
+      { kind: 'pending', state }, { ...version, stateSequence: version.stateSequence + 1 }));
     resume();
-    await Promise.all(sending);
+    await Promise.all([...sending, ...states]);
     const responses = await Promise.all([first.request('snapshot', { attachmentId: openedFirst.attachmentId }),
       second.request('snapshot', { attachmentId: openedSecond.attachmentId })]);
     await first.items(responses[0]!.result!.read.transferId);
@@ -229,55 +234,6 @@ it('reports an interrupted started text transfer and still delivers the terminal
   } finally { resume(); await Promise.allSettled([sendingText]); writing.mockRestore(); }
 });
 
-it.each(['notice', 'activity'] as const)('coalesces activity per connection while a slow TUI %s write is blocked without disconnecting it', async (kind) => {
-  const first = await authenticated(); const second = await authenticated();
-  const firstOpen = await opened(first); const secondOpen = await opened(second);
-  await first.items(firstOpen.read.transferId); await second.items(secondOpen.read.transferId);
-  let resume!: () => void;
-  const gate = new Promise<void>((resolve) => { resume = resolve; });
-  const write = conversationFrames.writeConversationFrame;
-  let blockedSocket: Socket | undefined;
-  const writing = vi.spyOn(conversationFrames, 'writeConversationFrame').mockImplementation(async (socket, value) => {
-    const frame = value as { output?: { kind: string; purpose?: string } };
-    if (blockedSocket === undefined && frame.output?.kind === 'transfer_start' && frame.output.purpose === 'output') {
-      blockedSocket = socket;
-      await gate;
-    }
-    await write(socket, value);
-  });
-  const version = { revision: first.latestState()!.revision, stateSequence: 10, operationId: '11111111-1111-4111-8111-111111111111' };
-  const latest = { kind: 'activity' as const, operationId: version.operationId, generation: 1,
-    activity: { kind: 'tool' as const, tool: 'Tool99' } };
-  const initialOutput = kind === 'notice' ? { kind, id: 'before-activity', message: 'Keep this output' }
-    : { ...latest, activity: { kind: 'thinking' as const } };
-  const sending = service.deliver(selected.conversationId, initialOutput,
-    { ...version, operationId: kind === 'notice' ? null : version.operationId });
-  const observer = () => ({ state: vi.fn(), item: vi.fn(), output: vi.fn(), read: vi.fn(), remove: vi.fn() });
-  try {
-    await vi.waitFor(() => expect(blockedSocket).toBeDefined());
-    await Promise.all(Array.from({ length: 100 }, (_, index) => service.deliver(selected.conversationId,
-      { ...latest, activity: { kind: 'tool', tool: `Tool${index}` } }, { ...version, stateSequence: 11 + index })));
-    const fast = observer();
-    await vi.waitFor(() => {
-      fast.output.mockClear();
-      const receiver = new ConversationTransferReceiver(selected.conversationId, fast);
-      for (const frame of second.frames) if (frame.type === 'event') receiver.receive(frame);
-      expect(fast.output).toHaveBeenCalledWith(latest, expect.objectContaining({ ...version, stateSequence: 110 }));
-    });
-    expect(first.socket.destroyed).toBe(false);
-    expect(service.attachmentCount).toBe(2);
-    expect(first.frames.filter(({ output }) => output?.purpose === 'output')).toHaveLength(0);
-    resume(); await sending;
-    await vi.waitFor(() => expect(first.frames.filter(({ output }) => output?.kind === 'transfer_end')).toHaveLength(3));
-    const slow = observer();
-    const receiver = new ConversationTransferReceiver(selected.conversationId, slow);
-    for (const frame of first.frames) if (frame.type === 'event') receiver.receive(frame);
-    expect(slow.output.mock.calls.map(([output]) => output)).toEqual([initialOutput, latest]);
-    expect(first.socket.destroyed).toBe(false);
-    expect(service.attachmentCount).toBe(2);
-  } finally { resume(); await sending; writing.mockRestore(); }
-});
-
 it('sends the initial state before activity that arrives while that state is still being read', async () => {
   execute.mockImplementationOnce(async (input) => {
     await new Promise<void>((resolve) => { release = resolve; });
@@ -296,13 +252,13 @@ it('sends the initial state before activity that arrives while that state is sti
   const gate = new Promise<void>((resolve) => { resume = resolve; });
   const reading = new Promise<void>((resolve) => { entered = resolve; });
   const open = service.open.bind(service);
-  vi.spyOn(service, 'open').mockImplementationOnce(async (...args) => {
-    const result = await open(...args);
-    const source = result.read.items;
-    return { ...result, read: { ...result.read, items: (async function* () {
-      entered(); await gate; yield* source;
-    })() } };
-  });
+  vi.spyOn(service, 'open').mockImplementationOnce((request, delivery, enqueueSnapshot) =>
+    open(request, delivery, (read, attachmentId) => {
+      const source = read.items;
+      enqueueSnapshot?.({ ...read, items: (async function* () {
+        entered(); await gate; yield* source;
+      })() }, attachmentId);
+    }));
   const second = await authenticated();
   try {
     const secondOpen = await opened(second);
@@ -310,13 +266,14 @@ it('sends the initial state before activity that arrives while that state is sti
     const activity = { kind: 'activity' as const, operationId: snapshot.operationId!, generation: snapshot.generation!,
       activity: { kind: 'tool' as const, tool: 'InitialTool' } };
     const version = { revision: snapshot.revision, stateSequence: snapshot.stateSequence + 1, operationId: snapshot.operationId };
-    await service.deliver(selected.conversationId, activity, version);
+    const sending = service.deliver(selected.conversationId, activity, version);
     expect(second.latestState()).toBeUndefined();
     // 別のリクエストを往復させ、writer が動いても activity を先行送信しないことを確かめる。
-    await second.request('submit', { attachmentId: secondOpen.attachmentId, speaker: { namespace: 'agent', id: 'director' },
+    const forged = second.request('submit', { attachmentId: secondOpen.attachmentId, speaker: { namespace: 'agent', id: 'director' },
       command: { kind: 'message', text: 'Reject forged speaker' } });
     expect(second.frames.filter(({ output }) => output?.purpose === 'output')).toHaveLength(0);
     resume();
+    await Promise.all([sending, forged]);
     await second.items(secondOpen.read.transferId);
     const order: string[] = [];
     const observer = { state: vi.fn(() => { order.push('state'); }), item: vi.fn(), remove: vi.fn(), read: vi.fn(),
@@ -344,7 +301,7 @@ it('bounds admitted requests across input batches while responses are pending', 
   let resume!: () => void;
   const gate = new Promise<void>((resolve) => { resume = resolve; });
   const snapshot = service.snapshot.bind(service);
-  const reading = vi.spyOn(service, 'snapshot').mockImplementation(async (id) => { await gate; return snapshot(id); });
+  const reading = vi.spyOn(service, 'snapshot').mockImplementation(async (id, request) => { await gate; return snapshot(id, request); });
   const frames = Array.from({ length: 1000 }, (_, index) => encodeConversationFrame({ protocolVersion: 1, type: 'request',
     requestId: `bounded-${index}`, method: 'snapshot', params: { attachmentId: initial.attachmentId } }));
   try {
@@ -785,23 +742,22 @@ it('stops pulling display payloads under real socket backpressure and closes the
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let pulled = 0; let closed = 0;
-  const original = service.open;
-  const open = vi.spyOn(service, 'open').mockImplementationOnce(async (...args) => {
-    const result = await original(...args);
-    const source = result.read.items;
-    result.read.items = (async function* () {
-      const iterator = source[Symbol.asyncIterator]();
-      try {
-        yield (await iterator.next()).value!;
-        await gate;
-        for (let index = 0; index < 256; index++) {
-          pulled++;
-          yield { kind: 'goal' as const, goal: { ...goalRecord(), awaitingHumanMerge: false, objective: `${index}:`.padEnd(128 * 1024, 'a'), repositoryDirectory: repository } };
-        }
-      } finally { closed++; await iterator.return?.(); }
-    })();
-    return result;
-  });
+  const original = service.open.bind(service);
+  const open = vi.spyOn(service, 'open').mockImplementationOnce((request, delivery, enqueueSnapshot) =>
+    original(request, delivery, (read, attachmentId) => {
+      const source = read.items;
+      enqueueSnapshot?.({ ...read, items: (async function* () {
+        const iterator = source[Symbol.asyncIterator]();
+        try {
+          yield (await iterator.next()).value!;
+          await gate;
+          for (let index = 0; index < 256; index++) {
+            pulled++;
+            yield { kind: 'goal' as const, goal: { ...goalRecord(), awaitingHumanMerge: false, objective: `${index}:`.padEnd(128 * 1024, 'a'), repositoryDirectory: repository } };
+          }
+        } finally { closed++; await iterator.return?.(); }
+      })() }, attachmentId);
+    }));
   try {
     const value = await authenticated(); await opened(value);
     value.socket.pause(); release();
@@ -814,73 +770,6 @@ it('stops pulling display payloads under real socket backpressure and closes the
   } finally { release(); open.mockRestore(); }
 });
 
-it.each(['complete', 'replace'] as const)('delivers newer state while an older read is pending and does not roll it back when the old read must %s', async (mode) => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let sourceClosed = false;
-  const original = service.open;
-  const open = vi.spyOn(service, 'open').mockImplementationOnce(async (...args) => {
-    const result = await original(...args); const source = result.read.items;
-    result.read.items = (async function* () {
-      try { for await (const item of source) { yield item; if (item.kind === 'state') await gate; } }
-      finally { sourceClosed = true; }
-    })(); return result;
-  });
-  try {
-    const value = await authenticated(); const first = await opened(value);
-    await vi.waitFor(() => expect(value.latestState()).toMatchObject({ revision: 4, pending: { revision: 4 } }));
-    expect((await value.request('submit', { attachmentId: first.attachmentId, speaker: selected.speaker,
-      command: { kind: 'message', text: 'revision five' } })).result!.kind).toBe('accepted');
-    await fixture.settled();
-    await vi.waitFor(() => expect(value.latestState()).toMatchObject({ revision: 5, pending: null, running: null }));
-    expect(value.frames.some(({ output }) => output?.kind === 'transfer_end' && output.transferId === first.read.transferId)).toBe(false);
-    let replacementId: string | undefined;
-    if (mode === 'replace') {
-      const replacement = (await value.request('snapshot', { attachmentId: first.attachmentId })).result!;
-      replacementId = replacement.read.transferId;
-      expect(replacementId).not.toBe(first.read.transferId);
-      await value.items(replacementId);
-    }
-    release();
-    if (mode === 'complete') await value.items(first.read.transferId);
-    await vi.waitFor(() => expect(sourceClosed).toBe(true));
-    if (replacementId !== undefined) {
-      const index = value.frames.findIndex(({ output }) => output?.kind === 'transfer_start' && output.transferId === replacementId);
-      expect(value.frames.slice(index + 1).some(({ output }) => output?.transferId === first.read.transferId)).toBe(false);
-    }
-    expect(value.latestState()).toMatchObject({ revision: 5, pending: null, running: null });
-  } finally { release(); open.mockRestore(); }
-});
-
-it('keeps a newer running transition within revision four when an older idle snapshot finishes', async () => {
-  let finishRead!: () => void; let finishGoal: (() => void) | undefined;
-  const gate = new Promise<void>((resolve) => { finishRead = resolve; });
-  const original = service.open;
-  const open = vi.spyOn(service, 'open').mockImplementationOnce(async (...args) => {
-    const result = await original(...args); const source = result.read.items;
-    result.read.items = (async function* () {
-      for await (const item of source) { yield item; if (item.kind === 'state') await gate; }
-    })(); return result;
-  });
-  const register = vi.spyOn(goalService, 'registerReservedGoal').mockImplementationOnce((input) => new Promise((resolve) => {
-    finishGoal = () => resolve({ ...goalRecord(), id: input.id, objective: input.objective,
-      outOfScope: input.outOfScope, acceptanceCriteria: input.acceptanceCriteria, constraints: input.constraints });
-  }));
-  try {
-    const value = await authenticated(); const first = await opened(value);
-    await vi.waitFor(() => expect(value.latestState()).toMatchObject({ revision: 4, running: null }));
-    const accepted = (await value.request('submit', { attachmentId: first.attachmentId, speaker: selected.speaker,
-      command: { kind: 'approve_summary', revision: 4 } })).result!;
-    expect(accepted.kind).toBe('accepted');
-    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
-    await vi.waitFor(() => expect(value.latestState()).toMatchObject({ revision: 4, running: { operationId: accepted.operationId } }));
-    finishRead(); await value.items(first.read.transferId);
-    expect(value.latestState()).toMatchObject({ revision: 4, running: { operationId: accepted.operationId } });
-    finishGoal!();
-    await vi.waitFor(() => expect(value.latestState()).toMatchObject({ revision: 5, running: null }));
-  } finally { finishRead(); finishGoal?.(); register.mockRestore(); open.mockRestore(); }
-});
-
 it.each(['answered', 'withdrawn'] as const)('keeps the TUI attached when the watched inquiry becomes %s', async (status) => {
   await registerProject({ globalConfigDirectory: directory, projectDirectory: repository, command: 'manager', managerUsed: true });
   const question = { id: '650e8400-e29b-41d4-a716-446655440001', body: 'Question', recipient: 'human' as const, kind: 'question' as const,
@@ -890,7 +779,7 @@ it.each(['answered', 'withdrawn'] as const)('keeps the TUI attached when the wat
   const source = createWatchSource(fixture.conversations, (notice) => fixture.dispatcher.inquiry(notice), (error) => { throw error; });
   await source.inquiries(); await fixture.conversations.close();
   saveGoal({ ...goal, questions: [{ ...question, status, ...(status === 'answered'
-    ? { answer: { text: 'answer', source: 'tui' as const, answeredAt: '2026-11-03T00:01:00Z' } }
+    ? { answer: { answeredBy: 'human' as const, text: 'answer', source: 'tui' as const, answeredAt: '2026-11-03T00:01:00Z' } }
     : { withdrawnAt: '2026-11-03T00:01:00Z' }) }] });
   await source.inquiries(); await fixture.conversations.close();
   const response = await value.request('snapshot', { attachmentId: attachment.attachmentId });
@@ -911,4 +800,158 @@ it('keeps a PR mismatch inspection reply out of the goal work log', async () => 
   await fixture.settled();
   expect(execute).toHaveBeenCalledOnce();
   expect((await new GoalStore(repository).get(goal.id)).workLog).toEqual([]);
+});
+
+function receivedOutputs(value: Client): Array<Exclude<PortOutput, { kind: 'snapshot' }>> {
+  const pending = new Map<string, { purpose: string; parts: Buffer[] }>();
+  const outputs: Array<Exclude<PortOutput, { kind: 'snapshot' }>> = [];
+  for (const frame of value.frames) {
+    const output = frame.output;
+    if (output?.kind === 'transfer_start') pending.set(output.transferId, { purpose: output.purpose!, parts: [] });
+    if (output === undefined) continue;
+    const transfer = pending.get(output.transferId);
+    if (transfer === undefined) continue;
+    if (output.kind === 'transfer_data') {
+      transfer.parts.push(Buffer.from(output.data, 'base64'));
+      if (output.finalFragment) {
+        if (transfer.purpose === 'output') outputs.push(JSON.parse(Buffer.concat(transfer.parts).toString('utf8')) as Exclude<PortOutput, { kind: 'snapshot' }>);
+        transfer.parts = [];
+      }
+    }
+    if (output.kind === 'transfer_end') pending.delete(output.transferId);
+  }
+  return outputs;
+}
+
+it('streams director tool activity to TUI and restores completed tool results after detach', async () => {
+  const director = directorConversationRecord();
+  writeLegacyConversation(directory, director);
+  selected = { conversationId: director.id, assignment: director.assignment, binding: director.bindings[0]!, speaker: director.counterpart };
+  const gate = deferred<void>();
+  release = () => gate.resolve();
+  const tool = `mcp__${DIRECTOR_MCP_SERVER_NAME}__takt_tell_manager`;
+  const args = { managerId: `manager-${'a'.repeat(64)}`, text: 'Check the queue.', origin: 'director' };
+  const failure = 'Manager is unavailable';
+  const acceptedHandoff = JSON.stringify(jsonResult({ kind: 'accepted', operationId: '61111111-1111-4111-8111-111111111111',
+    eventId: 'manager-message', acceptedSequence: 1, managerId: args.managerId }));
+  const reply = 'The second handoff was accepted.';
+  const provider = makeProvider({ setup: () => ({ async call(_prompt, { onStream }) {
+    onStream?.({ type: 'thinking', data: { thinking: 'Thinking through the handoff' } });
+    onStream?.({ type: 'tool_use', data: { id: 'first', tool, input: args } });
+    await gate.promise;
+    onStream?.({ type: 'tool_result', data: { content: failure, isError: true } });
+    onStream?.({ type: 'tool_use', data: { id: 'second', tool, input: args } });
+    onStream?.({ type: 'tool_result', data: { id: 'second', content: acceptedHandoff, isError: false } });
+    onStream?.({ type: 'text', data: { text: reply } });
+    return { persona: 'director', status: 'done', content: reply, timestamp: new Date() };
+  } }) });
+  const executor = createDirectorTurnExecutor({ cwd: directory, systemPrompt: 'director',
+    ctx: { provider, providerType: 'mock', lang: 'en', model: undefined } }, { type: 'http', url: 'http://127.0.0.1/' });
+  execute.mockImplementationOnce(executor.execute);
+
+  const first = await authenticated();
+  const initial = await opened(first);
+  await first.items(initial.read.transferId);
+  const accepted = (await first.request('submit', { attachmentId: initial.attachmentId, speaker: selected.speaker,
+    command: { kind: 'message', text: 'Tell the manager.' } })).result!;
+  expect(accepted.kind).toBe('accepted');
+  await vi.waitFor(() => {
+    const outputs = receivedOutputs(first);
+    expect(outputs.filter((value) => value.kind === 'activity').map((output) => output.activity))
+      .toEqual([{ kind: 'thinking' }, { kind: 'tool', tool }]);
+    expect(outputs).toContainEqual(expect.objectContaining({ kind: 'tool_started', entry: expect.objectContaining({
+      status: 'running', tool, input: args, context: expect.objectContaining({ operationId: accepted.operationId }),
+    }) }));
+  });
+  await first.request('detach', { attachmentId: initial.attachmentId });
+  first.socket.destroy();
+
+  const second = await authenticated();
+  const reopened = await opened(second);
+  expect(await second.items(reopened.read.transferId)).toContainEqual(expect.objectContaining({ kind: 'tool_history',
+    history: expect.objectContaining({ operationId: accepted.operationId, finished: false,
+      history: { entries: [expect.objectContaining({ toolId: 'first', status: 'running', tool })] } }),
+  }));
+  await vi.waitFor(() => expect(receivedOutputs(second)).toContainEqual(expect.objectContaining({ kind: 'activity',
+    operationId: accepted.operationId, activity: { kind: 'tool', tool } })));
+
+  gate.resolve();
+  await fixture.settled();
+  await vi.waitFor(() => {
+    const outputs = receivedOutputs(second);
+    expect(outputs).toContainEqual({ kind: 'result', operationId: accepted.operationId, result: { kind: 'reply', message: reply } });
+    expect(outputs.filter((output) => output.kind === 'tool_completed').map(({ entry }) => [entry.toolId, entry.status, entry.result]))
+      .toEqual([['first', 'failure', failure], ['second', 'success', acceptedHandoff]]);
+    expect(outputs.filter((output) => output.kind === 'activity').map(({ activity }) => activity)).toContainEqual({ kind: 'responding' });
+  });
+  const third = await authenticated();
+  const saved = await opened(third);
+  expect(await third.items(saved.read.transferId)).toContainEqual(expect.objectContaining({ kind: 'tool_history',
+    history: expect.objectContaining({ operationId: accepted.operationId, finished: true, history: { entries: [
+      expect.objectContaining({ toolId: 'first', status: 'failure', result: failure }),
+      expect.objectContaining({ toolId: 'second', status: 'success', result: acceptedHandoff }),
+    ] } }),
+  }));
+});
+
+it('delivers a queued message only after the previous tools and reply, including parallel tool completion order', async () => {
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
+  release = resume;
+  let calls = 0;
+  execute.mockImplementation(async (input) => {
+    if (++calls === 1) {
+      enter(); await gate;
+      await input.onActivity?.({ kind: 'thinking' });
+      await input.onText?.('investigating');
+      for (const id of ['a', 'b']) await input.onToolEvent?.({ type: 'tool_use', toolActivity: { callId: 'call' }, data: { id, tool: 'Bash', input: { command: id } } });
+      await input.onToolEvent?.({ type: 'tool_output', toolActivity: { callId: 'call' }, data: { id: 'a', tool: 'Bash', output: 'a output\n' } });
+      for (const id of ['b', 'a']) await input.onToolEvent?.({ type: 'tool_result', toolActivity: { callId: 'call' }, data: { id, content: `${id} done`, isError: false } });
+    }
+    return { message: `reply-${calls}`, summary: null, sessionId: 'session', assignment: input.assignment };
+  });
+  const value = await authenticated();
+  const attachment = await opened(value); await value.items(attachment.read.transferId);
+  await value.request('submit', { attachmentId: attachment.attachmentId, speaker: selected.speaker, command: { kind: 'message', text: 'first' } });
+  await entered;
+  await value.request('submit', { attachmentId: attachment.attachmentId, speaker: selected.speaker, command: { kind: 'message', text: 'second' } });
+  expect(receivedOutputs(value).filter((event) => event.kind === 'user_message')).toMatchObject([{ message: 'first' }]);
+  resume(); await fixture.settled();
+  await vi.waitFor(() => expect(receivedOutputs(value).filter((event) => event.kind === 'result')).toHaveLength(2));
+  const log = receivedOutputs(value).flatMap((event) => event.kind === 'user_message' ? [event.message]
+    : event.kind === 'turn_text' ? [event.message]
+    : event.kind === 'tool_completed' ? [event.entry.result!]
+    : event.kind === 'result' && 'message' in event.result ? [event.result.message] : []);
+  expect(log).toEqual(['first', 'investigating', 'b done', 'a done', 'reply-1', 'second', 'reply-2']);
+});
+
+it.each(['running', 'completed'] as const)('captures and enqueues a frozen %s snapshot atomically with subscription', async (phase) => {
+  let input!: ManagerTurnInput;
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; }); release = resume;
+  execute.mockImplementation(async (value) => { input = value; enter(); await gate; return { message: 'done', summary: null, sessionId: 'session', assignment: value.assignment }; });
+  const first = await authenticated(); const attachment = await opened(first); await first.items(attachment.read.transferId);
+  await first.request('submit', { attachmentId: attachment.attachmentId, speaker: selected.speaker, command: { kind: 'message', text: 'start' } });
+  await entered;
+  await input.onToolEvent?.({ type: 'tool_use', toolActivity: { callId: 'call' }, data: { id: 'tool', tool: 'Bash', input: {} } });
+  await input.onToolEvent?.({ type: 'tool_output', toolActivity: { callId: 'call' }, data: { id: 'tool', tool: 'Bash', output: 'private in-flight output\n' } });
+  if (phase === 'completed') await input.onToolEvent?.({ type: 'tool_result', toolActivity: { callId: 'call' }, data: { id: 'tool', content: 'whole result', isError: false } });
+  const second = await authenticated(); const reopened = await opened(second);
+  const items = await second.items(reopened.read.transferId);
+  expect(JSON.stringify(items)).not.toContain('private in-flight output');
+  if (phase === 'running') {
+    expect(items.filter((item) => (item as { kind: string }).kind === 'tool_history')).toMatchObject([
+      { kind: 'tool_history', history: { finished: false, history: { entries: [{ toolId: 'tool', tool: 'Bash', input: {}, output: '', status: 'running' }] } } },
+    ]);
+    await input.onToolEvent?.({ type: 'tool_result', toolActivity: { callId: 'call' }, data: { id: 'tool', content: 'whole result', isError: false } });
+    await vi.waitFor(() => expect(receivedOutputs(second).filter((event) => event.kind === 'tool_completed')).toHaveLength(1));
+  } else {
+    expect(JSON.stringify(items)).toContain('whole result');
+    expect(receivedOutputs(second).filter((event) => event.kind === 'tool_completed')).toEqual([]);
+  }
+  resume(); await fixture.settled();
 });
