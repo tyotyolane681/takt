@@ -2226,6 +2226,54 @@ pipeline:
 | `--auto-strategy <strategy>` | auto routing の strategy を上書き（`cost` \| `balanced` \| `performance`） |
 | `-q, --quiet` | 最小出力モード（AI 出力を抑制） |
 
+## Knowledge 自動検索（`knowledge`）
+
+`knowledge` を設定すると、TAKT は run 開始時に AI_Knowledge サーバーの MCP ツール `search_knowledge` を 1 回呼び、上位の結果を全 workflow の各 step の Phase 1 指示へ注入します。workflow の変更は不要です。結果はプロンプトのテキストとして注入するため、provider に依存せず動きます。
+
+```yaml
+# .takt/config.yaml または ~/.takt/config.yaml
+knowledge:
+  url: https://knowledge.example.com/mcp
+  token_env: AI_KNOWLEDGE_TOKEN   # トークンを持つ環境変数の名前
+  scope: proj-myrepo              # 任意。保存時の既定 scope
+  disabled: false                 # true なら url があっても検索しない
+  limit: 5                        # 上位 N 件（既定 5）
+  min_score: 0                    # score > min_score の結果だけ注入（既定 0）
+  timeout_ms: 5000                # 既定 5000
+```
+
+- トークンの値は設定に書けません。受け付けるのは環境変数名の `token_env` だけで、`token` などの未知のキーは拒否されます。
+- プロジェクト設定がグローバル設定にフィールド単位で優先します。
+- トークンを送るのは、**グローバル設定**が承認した origin だけです。有効な `url` の origin が `~/.takt/config.yaml` の `knowledge.url` の origin と一致しない場合は、環境変数を読まず、理由 `url_not_approved` で検索をスキップします。共有される `.takt/config.yaml` で `scope` や `limit` などは調整できますが、トークンの送信先は決められません。グローバルの `knowledge.url` がなく、プロジェクト設定だけの場合もスキップされます。
+- `knowledge` がない、`disabled: true`、または `url` / `token_env` が欠けている場合は何も実行せず、指示も変わりません。
+- クエリはタスクと repo 名から作ります。注入する抜粋には title、kind、scope、author_type、source、score が付きます。
+- 検索は失敗しても run を止めません。グローバル設定が承認していない送信先、環境変数の未設定、認証エラー、タイムアウト、接続不能、ツールエラー、不正な応答は記録して続行します。
+- 結果（status、件数、スキップ理由、注入した抜粋）は run の context ディレクトリの `knowledge-search.json` に記録します。URL は origin のみで、トークンは書きません。
+- 指示には保存方法も含まれます。scope は設定の `scope`、なければ `proj-<正規化した repo 名>`。`author_type` は `ai`。`source` は goal ID があればそれ、なければ run slug です。
+- `takt prompt` のプレビューはサーバーを呼ばず、knowledge の結果を含みません。
+
+### 導入手順
+
+AI_Knowledge の共有サーバーを起動します（`KNOWLEDGE_TOKEN` を設定し、必要なら `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST` も設定して `node dist/main.js`）。TAKT を実行するマシンに同じトークンを環境変数として設定し、次を実行します。
+
+```bash
+export AI_KNOWLEDGE_TOKEN='<トークン>'
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+takt knowledge status
+```
+
+`takt knowledge setup` は次を書きます。既存のキーとコメントは残し、再実行しても重複しません。
+
+1. `~/.takt/config.yaml`（または `$TAKT_CONFIG_DIR/config.yaml`）: `knowledge.url` と `knowledge.token_env`。トークンの送信先の承認になります。
+2. プロジェクトの `.takt/config.yaml`: `--scope` を指定したときだけ `knowledge.scope`。
+3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}` と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。
+
+トークンの値は書かず、表示もしません。https でない URL は警告します（`localhost`、`127.0.0.1`、`[::1]` を除く）。`--dry-run` は書き込まずに内容を表示します。
+
+### 保存の方針
+
+agent が `author_type: "ai"` で保存したナレッジは、人の承認なしでそのまま published になり、次の検索に出ます。出所（`author_type`、`source` は goal ID または run slug）が付くため、後から追跡できます。誤りや古くなった内容は `deprecate_knowledge` で deprecated にして回収します。deprecated は既定の検索から外れます。
+
 ## デバッグ
 
 ### デバッグログ

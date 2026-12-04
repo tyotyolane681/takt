@@ -824,6 +824,17 @@ export const ObservabilityConfigSchema = z.object({
   usage_events_phase: z.boolean().optional(),
 }).strict();
 
+/** Knowledge (AI_Knowledge MCP) auto-search config. The token itself is never stored: only the env var name. */
+export const KnowledgeConfigSchema = z.object({
+  url: z.string().url().optional(),
+  token_env: z.string().min(1).optional(),
+  scope: z.string().min(1).optional(),
+  disabled: z.boolean().optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  min_score: z.number().optional(),
+  timeout_ms: z.number().int().positive().optional(),
+}).strict();
+
 /** Analytics config schema */
 export const AnalyticsConfigSchema = z.object({
   enabled: z.boolean().optional(),

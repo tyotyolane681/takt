@@ -165,6 +165,7 @@ vi.mock('../infra/config/index.js', () => ({
 
 vi.mock('../infra/config/resolveConfigValue.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  resolveConfigValues: vi.fn(() => ({})),
   resolveConfigValueWithSource: vi.fn((_cwd, key) => key === 'provider'
     ? { value: 'claude', source: 'global' }
     : { value: undefined, source: 'default' }),
