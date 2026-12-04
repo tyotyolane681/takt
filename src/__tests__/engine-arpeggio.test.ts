@@ -603,6 +603,50 @@ describe('ArpeggioRunner integration', () => {
     }
   });
 
+  it('injects the run knowledge context into every arpeggio Phase 1 batch prompt', async () => {
+    const { tmpDir, csvPath, templatePath } = createArpeggioTestDir();
+    const config = buildArpeggioWorkflowConfig(createArpeggioConfig(csvPath, templatePath), tmpDir);
+    const phaseStarts: string[] = [];
+
+    mockRunAgentWithPrompt(
+      makeResponse({ content: 'A' }),
+      makeResponse({ content: 'B' }),
+      makeResponse({ content: 'C' }),
+    );
+    vi.mocked(mockRuleEvaluation).mockReturnValueOnce({ index: 0, method: 'phase3_tag' });
+
+    engine = new WorkflowEngine(config, tmpDir, 'test task', createEngineOptions(tmpDir, {
+      knowledgeContext: {
+        results: [{
+          title: 'ARPEGGIO_KNOWLEDGE_TITLE',
+          kind: 'decision',
+          scope: 'proj-test',
+          status: 'active',
+          author_type: 'human',
+          tags: [],
+          id: 'k-1',
+          excerpt: 'ARPEGGIO_KNOWLEDGE_EXCERPT',
+          score: 2,
+        }],
+        save: { scope: 'proj-test', authorType: 'ai', source: 'run-1' },
+      },
+    }));
+    engine.on('phase:start', (step, phase, phaseName, instruction) => {
+      if (step.name !== 'process' || phase !== 1 || phaseName !== 'execute') return;
+      phaseStarts.push(instruction);
+    });
+
+    const state = await engine.run();
+
+    expect(state.status).toBe('completed');
+    expect(phaseStarts).toHaveLength(3);
+    for (const instruction of phaseStarts) {
+      expect(instruction).toContain('ARPEGGIO_KNOWLEDGE_TITLE');
+      expect(instruction).toContain('ARPEGGIO_KNOWLEDGE_EXCERPT');
+      expect(instruction).toContain('proj-test');
+    }
+  });
+
   it('uses the prepared previous response in arpeggio workflow-wide rules', async () => {
     const { tmpDir, csvPath, templatePath } = createArpeggioTestDir();
     const baseConfig = buildArpeggioWorkflowConfig(

@@ -7,6 +7,7 @@ import {
 import { loadProjectConfig, loadProjectConfigTraceState } from './project/projectConfig.js';
 import { expandOptionalHomePath } from './pathExpansion.js';
 import { resolveObservabilityConfig } from './observabilityConfig.js';
+import { resolveKnowledgeConfig } from './knowledgeConfig.js';
 import {
   getProviderOptionRoots,
   PROVIDER_OPTIONS_TRACE_PATHS,
@@ -113,7 +114,7 @@ export function createDefaultProviderOptionsForProvider(
 type ResolutionLayer = 'local' | 'workflow' | 'global';
 interface ResolutionRule<K extends ConfigParameterKey> {
   layers: readonly ResolutionLayer[];
-  mergeMode?: 'analytics' | 'observability';
+  mergeMode?: 'analytics' | 'observability' | 'knowledge';
   workflowValue?: (workflowContext: WorkflowContext | undefined) => LoadedConfig[K] | undefined;
 }
 
@@ -159,6 +160,7 @@ const RESOLUTION_REGISTRY: Partial<{ [K in ConfigParameterKey]: ResolutionRule<K
   analytics: { layers: ['local', 'global'], mergeMode: 'analytics' },
   telemetry: { layers: ['local', 'global'] },
   observability: { layers: ['local', 'global'], mergeMode: 'observability' },
+  knowledge: { layers: ['local', 'global'], mergeMode: 'knowledge' },
   autoFetch: { layers: ['global'] },
   jev: { layers: ['global'] },
   baseBranch: { layers: ['local', 'global'] },
@@ -204,6 +206,15 @@ function resolveObservabilitySource(
 ): ConfigValueSource {
   if (project.observability !== undefined) return 'project';
   if (global.observability !== undefined) return 'global';
+  return 'default';
+}
+
+function resolveKnowledgeSource(
+  project: ReturnType<typeof loadProjectConfigCached>,
+  global: ReturnType<typeof globalConfigModule.loadGlobalConfig>,
+): ConfigValueSource {
+  if (project.knowledge !== undefined) return 'project';
+  if (global.knowledge !== undefined) return 'global';
   return 'default';
 }
 
@@ -346,6 +357,12 @@ function resolveByRegistry<K extends ConfigParameterKey>(
     return {
       value: resolveAnalyticsMerged(project, global) as LoadedConfig[K],
       source: resolveAnalyticsSource(project, global),
+    };
+  }
+  if (rule.mergeMode === 'knowledge') {
+    return {
+      value: resolveKnowledgeConfig(project.knowledge, global.knowledge) as LoadedConfig[K],
+      source: resolveKnowledgeSource(project, global),
     };
   }
   if (rule.mergeMode === 'observability') {

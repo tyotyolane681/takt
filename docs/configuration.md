@@ -2263,6 +2263,32 @@ pipeline:
 | `--auto-strategy <strategy>` | Override auto routing strategy (`cost` \| `balanced` \| `performance`) |
 | `-q, --quiet` | Minimal output mode (suppress AI output) |
 
+## Knowledge auto-search (`knowledge`)
+
+When `knowledge` is configured, TAKT calls the `search_knowledge` MCP tool of an AI_Knowledge server once at the start of a run and injects the top results into the Phase 1 instruction of every workflow step. No workflow changes are needed, and it works with any provider because the results are injected as prompt text.
+
+```yaml
+# .takt/config.yaml or ~/.takt/config.yaml
+knowledge:
+  url: https://knowledge.example.com/mcp
+  token_env: AI_KNOWLEDGE_TOKEN   # name of the environment variable that holds the token
+  scope: proj-myrepo              # optional; default scope used when saving
+  disabled: false                 # true turns the search off even when url is set
+  limit: 5                        # top N results (default 5)
+  min_score: 0                    # only results with score > min_score are injected (default 0)
+  timeout_ms: 5000                # default 5000
+```
+
+- The token value is never stored in config. Only `token_env` (an environment variable name) is accepted; unknown keys such as `token` are rejected.
+- Project config wins over global config per field.
+- The token is sent only to an origin that the **global** config approves. The effective `url` must have the same origin as `knowledge.url` in `~/.takt/config.yaml`; otherwise the search is skipped with reason `url_not_approved` and the environment variable is not read. A shared `.takt/config.yaml` can therefore tune `scope`, `limit` and the like, but cannot choose where the token goes. A project config alone (without a global `knowledge.url`) is skipped.
+- Without `knowledge`, with `disabled: true`, or without `url` / `token_env`, nothing runs and instructions are unchanged.
+- The query is built from the task and the repository name. Each injected excerpt shows its title, kind, scope, author_type, source and score.
+- The search fails open: a destination not approved by the global config, an unset token env, authentication failure, timeout, unreachable server, tool error or invalid response is recorded and the run continues.
+- Each run records the outcome (status, result count, skip reason, injected excerpts) in `knowledge-search.json` in the run context directory. The URL is recorded as its origin only, and the token is never written.
+- The instruction also tells the agent how to save knowledge: scope is the configured `scope`, otherwise `proj-<normalized repo name>`; `author_type` is `ai`; `source` is the goal ID if any, otherwise the run slug.
+- `takt prompt` previews do not call the server and do not include knowledge results.
+
 ## Debugging
 
 ### Debug Logging

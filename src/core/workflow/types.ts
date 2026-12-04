@@ -38,6 +38,7 @@ import type { StructuredCaller } from '../../agents/structured-caller.js';
 import type { WorkRequirementEstimator } from './auto-routing/contracts.js';
 import type { RoutingRuntime } from './auto-routing/runtime.js';
 import type { SystemStepServicesFactory } from './system/system-step-services.js';
+import type { RunKnowledgeContext } from './instruction/knowledge-context.js';
 import type { StructuredOutputNormalizerRegistry } from './engine/structured-output-normalizer.js';
 import type { ProviderOptionsOriginResolver, ProviderOptionsSource, ProviderResolutionSource } from './provider-options-trace.js';
 import type { RunResumeSource } from './run/run-meta.js';
@@ -555,6 +556,8 @@ export type AutoRoutingEstimatorSource = 'injected' | 'engine-default' | 'absent
 export interface WorkflowEngineOptions extends PrMergeOptions {
   /** Saved goal specifications staged at the run boundary; inherited by child workflows. */
   goalSpecificationPaths?: readonly string[];
+  /** Knowledge search excerpts and save guidance resolved at the run boundary; inherited by child workflows. */
+  knowledgeContext?: RunKnowledgeContext;
   toolDisplayMode?: ToolActivityDisplayMode;
   streamQuiet?: boolean;
   abortSignal?: AbortSignal;

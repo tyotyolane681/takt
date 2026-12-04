@@ -9,6 +9,9 @@ import { workflowEntryMatchesWorkflow } from '../../../core/workflow/workflow-re
 import { ManagedProviderInstallRequiredError } from '../../../infra/managed-providers/loader.js';
 import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
+import { loadGlobalConfig } from '../../../infra/config/index.js';
+import { prepareRunKnowledge } from '../../knowledge/prepareRunKnowledge.js';
+import { searchKnowledge } from '../../../infra/knowledge/knowledgeSearchClient.js';
 import { resolveTaskRepositoryIdentityEnv } from '../../../infra/git/repository-env.js';
 import { getLabel } from '../../../shared/i18n/index.js';
 import type { AgentResponse, WorkflowConfig, WorkflowState, WorkflowStep } from '../../../core/models/index.js';
@@ -467,6 +470,18 @@ async function executeWorkflowInternal(
         internalController: executionControl,
         getEngine: () => engine,
       });
+      const knowledgeContext = await prepareRunKnowledge({
+        config: resolveConfigValues(options.projectCwd, ['knowledge']).knowledge,
+        approvedUrl: loadGlobalConfig().knowledge?.url,
+        task,
+        projectCwd: options.projectCwd,
+        runSlug: bootstrap.runSlug,
+        goalId: options.goalId,
+        contextDir: activeRun.runPaths.contextAbs,
+        search: searchKnowledge,
+        out: (line) => bootstrap.out.info(line),
+        signal: executionControl.signal,
+      });
       const ambientEnv = buildChildProcessEnv();
       const childProcessEnv = resolveNestedChildProcessEnv(bootstrap.observability, ambientEnv);
       // Resolved for the run; each workflow's `repository_identity` decides whether it is passed on.
@@ -500,6 +515,7 @@ async function executeWorkflowInternal(
         ignoreIterationLimit: runContext?.ignoreIterationLimit === true,
         projectCwd: options.projectCwd,
         goalSpecificationPaths,
+        ...(knowledgeContext === undefined ? {} : { knowledgeContext }),
         ...(liveIntervention === undefined ? {} : {
           liveIntervention,
           onLiveInterventionWarning: (count: number) => {
