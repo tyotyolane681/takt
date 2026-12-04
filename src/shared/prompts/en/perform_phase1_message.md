@@ -6,7 +6,7 @@
         hasFallbackNotice, fallbackNotice,
         hasReport, reportInfo, hasTaskSection, userRequest, hasPreviousResponse,
         previousResponse, hasUserInputs, userInputs, hasRetryNote, retryNote, hasPrContext, prContext, hasPolicy,
-        policyContent, hasKnowledge, knowledgeContent, hasMcpGuidance, mcpGuidanceContent, hasQualityGates, qualityGatesContent,
+        policyContent, hasKnowledge, knowledgeContent, hasMcpGuidance, mcpGuidanceContent, hasKnowledgeContext, knowledgeContextContent, hasQualityGates, qualityGatesContent,
         beforeReportGates, beforeReportGateFailed, failedGateGuidance,
         hasWorkflowRulesAfterExecution, workflowRulesNoticeAfterExecution, workflowRulesAfterExecution,
         hasWorkflowRulesBeforeInstruction, workflowRulesNoticeBeforeInstruction, workflowRulesBeforeInstruction,
@@ -53,6 +53,10 @@ The following domain-specific information may inform the work. If it is truncate
 Usage guidance for the MCP servers available in this run. Follow it when using each server.
 
 {{mcpGuidanceContent}}
+{{/if}}
+{{#if hasKnowledgeContext}}
+
+{{knowledgeContextContent}}
 {{/if}}
 
 {{#if hasReport}}

@@ -24,6 +24,7 @@ import {
   resolveAliasedPreviewCount,
 } from '../configKeyAliases.js';
 import { normalizeObservabilityConfig } from '../observabilityConfig.js';
+import { normalizeKnowledgeConfig } from '../knowledgeConfig.js';
 import { getGlobalConfigPath } from '../paths.js';
 import { invalidateAllResolvedConfigCache } from '../resolutionCache.js';
 import { getConfigSnapshot } from '../configSnapshot.js';
@@ -157,6 +158,7 @@ export class GlobalConfigManager {
       } : undefined,
       telemetry: normalizeTelemetryConfig(parsed.telemetry),
       observability: normalizeObservabilityConfig(parsed.observability),
+      knowledge: normalizeKnowledgeConfig(parsed.knowledge),
       worktreeDir: expandOptionalHomePath(parsed.worktree_dir),
       allowGitHooks: parsed.allow_git_hooks,
       allowGitFilters: parsed.allow_git_filters,

@@ -38,6 +38,7 @@ import {
 import { buildGitRules } from '../instruction/instruction-context.js';
 import type { InstructionContext } from '../instruction/instruction-context.js';
 import type { TaskReviewScope } from '../review-scope.js';
+import { renderKnowledgeContext, type RunKnowledgeContext } from '../instruction/knowledge-context.js';
 import { preparePreviousResponseContent, renderGoalSpecificationNotice } from '../instruction/InstructionBuilder.js';
 import { renderFallbackNotice } from '../instruction/fallback-notice.js';
 import { renderWorkflowWideRules } from '../instruction/workflow-wide-rules.js';
@@ -58,6 +59,7 @@ const log = createLogger('arpeggio-runner');
 
 export interface ArpeggioRunnerDeps {
   readonly goalSpecificationPaths?: readonly string[];
+  readonly knowledgeContext?: RunKnowledgeContext;
   readonly optionsBuilder: OptionsBuilder;
   readonly stepExecutor: StepExecutor;
   readonly liveIntervention?: LiveInterventionChannel;
@@ -314,6 +316,7 @@ function buildArpeggioPrompt(
     phaseContext,
     gitRules,
     renderGoalSpecificationNotice(instructionContext.goalSpecificationPaths, language),
+    renderKnowledgeContext(instructionContext.knowledgeContext, language),
     renderedRules.noticeAfterExecutionRules,
     renderedRules.afterExecutionRules,
     fallbackNotice,
@@ -388,6 +391,7 @@ export class ArpeggioRunner {
       : undefined;
     const instructionContext: InstructionContext = {
       goalSpecificationPaths: this.deps.goalSpecificationPaths,
+      knowledgeContext: this.deps.knowledgeContext,
       workflowAssignment: agentOptions.workflowMeta?.context?.assignment,
       task: this.deps.getTask(),
       iteration: state.iteration,

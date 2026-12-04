@@ -17,6 +17,7 @@ import { loadTemplate } from '../../../shared/prompts/index.js';
 import type { PullRequestContext } from '../pr-context.js';
 import type { TaskReviewScope } from '../review-scope.js';
 import type { CompanionReviewMode } from '../../models/companion-types.js';
+import type { RunKnowledgeContext } from './knowledge-context.js';
 import type { DeclaredReportInputs } from './prepared-instruction.js';
 
 /**
@@ -27,6 +28,8 @@ export interface InstructionContext {
   /** The main task/prompt */
   task: string;
   goalSpecificationPaths?: readonly string[];
+  /** Knowledge search excerpts and save guidance for this run (absent when knowledge is not configured). */
+  knowledgeContext?: RunKnowledgeContext;
   /** Current iteration number (workflow-wide turn count) */
   iteration: number;
   /** Maximum steps allowed */

@@ -6,7 +6,7 @@
         hasFallbackNotice, fallbackNotice,
         hasReport, reportInfo, hasTaskSection, userRequest, hasPreviousResponse,
         previousResponse, hasUserInputs, userInputs, hasRetryNote, retryNote, hasPrContext, prContext, hasPolicy,
-        policyContent, hasKnowledge, knowledgeContent, hasMcpGuidance, mcpGuidanceContent, hasQualityGates, qualityGatesContent,
+        policyContent, hasKnowledge, knowledgeContent, hasMcpGuidance, mcpGuidanceContent, hasKnowledgeContext, knowledgeContextContent, hasQualityGates, qualityGatesContent,
         beforeReportGates, beforeReportGateFailed, failedGateGuidance,
         hasWorkflowRulesAfterExecution, workflowRulesNoticeAfterExecution, workflowRulesAfterExecution,
         hasWorkflowRulesBeforeInstruction, workflowRulesNoticeBeforeInstruction, workflowRulesBeforeInstruction,
@@ -54,6 +54,10 @@
 この実行で利用できる MCP サーバーの使い方です。各サーバーを使うときは従ってください。
 
 {{mcpGuidanceContent}}
+{{/if}}
+{{#if hasKnowledgeContext}}
+
+{{knowledgeContextContent}}
 {{/if}}
 
 {{#if hasReport}}
