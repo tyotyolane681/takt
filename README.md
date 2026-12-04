@@ -526,6 +526,18 @@ mcp:
 
 See [docs/configuration.md](docs/configuration.md) for the rules and errors.
 
+### Shared knowledge (AI_Knowledge)
+
+Enable automatic knowledge search and register the knowledge MCP server with one command, then check it:
+
+```bash
+export AI_KNOWLEDGE_TOKEN='<token>'
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN
+takt knowledge status
+```
+
+The token value is never written to config; only the environment variable name is. See [Configuration > Knowledge auto-search](docs/configuration.md#knowledge-auto-search-knowledge).
+
 ## Customization
 
 ### Custom workflows

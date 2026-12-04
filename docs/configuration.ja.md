@@ -2252,6 +2252,28 @@ knowledge:
 - 指示には保存方法も含まれます。scope は設定の `scope`、なければ `proj-<正規化した repo 名>`。`author_type` は `ai`。`source` は goal ID があればそれ、なければ run slug です。
 - `takt prompt` のプレビューはサーバーを呼ばず、knowledge の結果を含みません。
 
+### 導入手順
+
+AI_Knowledge の共有サーバーを起動します（`KNOWLEDGE_TOKEN` を設定し、必要なら `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST` も設定して `node dist/main.js`）。TAKT を実行するマシンに同じトークンを環境変数として設定し、次を実行します。
+
+```bash
+export AI_KNOWLEDGE_TOKEN='<トークン>'
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+takt knowledge status
+```
+
+`takt knowledge setup` は次を書きます。既存のキーとコメントは残し、再実行しても重複しません。
+
+1. `~/.takt/config.yaml`（または `$TAKT_CONFIG_DIR/config.yaml`）: `knowledge.url` と `knowledge.token_env`。トークンの送信先の承認になります。
+2. プロジェクトの `.takt/config.yaml`: `--scope` を指定したときだけ `knowledge.scope`。
+3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}` と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。
+
+トークンの値は書かず、表示もしません。https でない URL は警告します（`localhost`、`127.0.0.1`、`[::1]` を除く）。`--dry-run` は書き込まずに内容を表示します。
+
+### 保存の方針
+
+agent が `author_type: "ai"` で保存したナレッジは、人の承認なしでそのまま published になり、次の検索に出ます。出所（`author_type`、`source` は goal ID または run slug）が付くため、後から追跡できます。誤りや古くなった内容は `deprecate_knowledge` で deprecated にして回収します。deprecated は既定の検索から外れます。
+
 ## デバッグ
 
 ### デバッグログ

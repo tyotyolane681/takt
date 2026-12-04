@@ -2289,6 +2289,28 @@ knowledge:
 - The instruction also tells the agent how to save knowledge: scope is the configured `scope`, otherwise `proj-<normalized repo name>`; `author_type` is `ai`; `source` is the goal ID if any, otherwise the run slug.
 - `takt prompt` previews do not call the server and do not include knowledge results.
 
+### Setup
+
+Start the AI_Knowledge shared server (set `KNOWLEDGE_TOKEN`, optionally `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST`, then run `node dist/main.js`), export the same token on the machine that runs TAKT, and run:
+
+```bash
+export AI_KNOWLEDGE_TOKEN='<token>'
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+takt knowledge status
+```
+
+`takt knowledge setup` writes, keeping existing keys and comments and without duplicating on re-run:
+
+1. `~/.takt/config.yaml` (or `$TAKT_CONFIG_DIR/config.yaml`): `knowledge.url` and `knowledge.token_env`. This approves the token destination.
+2. `.takt/config.yaml` of the project, only when `--scope` is given: `knowledge.scope`.
+3. `.takt/runtime.yaml` of the project: an `http` server `git-knowledge` under `mcp.servers` with `headers.Authorization: Bearer ${<token_env>}` and a `guidance` text, and `git-knowledge` in `mcp.defaults.servers`. Agents can then call `search_knowledge`, `propose_knowledge` and `deprecate_knowledge` directly.
+
+The token value is never written or printed. A non-https url warns, except `localhost`, `127.0.0.1` and `[::1]`. `--dry-run` shows what would be written without writing.
+
+### Saving policy
+
+An entry saved by an agent with `author_type: "ai"` is published immediately and appears in the next search, with no human approval. Entries carry their origin (`author_type`, `source` = goal ID or run slug) so reviewers can trace them. Wrong or outdated entries are withdrawn with `deprecate_knowledge`, which removes them from default searches.
+
 ## Debugging
 
 ### Debug Logging

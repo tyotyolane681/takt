@@ -488,6 +488,18 @@ companion reviewer は既定で無効です。有効にするには `runtime.yam
 
 全設定項目・プロバイダープロファイル・モデル解決の詳細は [Configuration Guide](./configuration.ja.md) を参照してください。
 
+### 共有ナレッジ（AI_Knowledge）
+
+ナレッジの自動検索の有効化と、ナレッジ MCP サーバーの登録を 1 コマンドで行い、状態を確認できます。
+
+```bash
+export AI_KNOWLEDGE_TOKEN='<トークン>'
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN
+takt knowledge status
+```
+
+トークンの値は設定に書かず、環境変数名だけを書きます。詳しくは[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。
+
 ## カスタマイズ
 
 ### カスタム workflow

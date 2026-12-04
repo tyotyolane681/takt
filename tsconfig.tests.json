@@ -523,6 +523,8 @@
     "src/__tests__/kiro-session-existence.test.ts",
     "src/__tests__/knowledge-config.test.ts",
     "src/__tests__/knowledge-search-client.integration.test.ts",
+    "src/__tests__/knowledge-setup.test.ts",
+    "src/__tests__/knowledge-status.test.ts",
     "src/__tests__/listNonInteractive-completedActions.test.ts",
     "src/__tests__/listNonInteractive.test.ts",
     "src/__tests__/listTasksInteractiveStatusActions.test.ts",

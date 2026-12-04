@@ -760,6 +760,30 @@ takt telemetry enable
 takt telemetry disable
 ```
 
+### takt knowledge
+
+ナレッジの自動検索を導入し、状態を確認します（[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照）。
+
+```bash
+# サーバーを承認し、既定 scope を設定し、.takt/runtime.yaml に MCP サーバーを登録する
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+
+# 書き込まずに、書く内容を表示する
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --dry-run
+
+# 設定、トークン環境変数の有無、承認状態、疎通、直近の run の記録を表示する
+takt knowledge status
+```
+
+| オプション（`setup`） | 説明 |
+|----------------------|------|
+| `--url <url>` | ナレッジサーバーの MCP URL（必須）。https でない URL は警告（localhost を除く） |
+| `--token-env <name>` | トークンを持つ環境変数の名前（必須）。値は書かず、表示もしない |
+| `--scope <scope>` | 既定の scope。プロジェクトの `.takt/config.yaml` に書く |
+| `--dry-run` | 書き込まずに、書くファイルとキーを表示する |
+
+`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されているときだけ検索を送ります。トークンは表示しません。
+
 ### takt resume
 
 現在のプロジェクトディレクトリで直近に中断（aborted）・失敗（failed）したダイレクト（ワンショット）run を対象に対話メニュー（Requeue / Retry / Instruct / View reports / Cancel）を表示します。worktree/クローン実行は対象外で、再実行のレポートは新しい run ディレクトリに出力します。

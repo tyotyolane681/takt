@@ -760,6 +760,30 @@ takt telemetry enable
 takt telemetry disable
 ```
 
+### takt knowledge
+
+Set up and check automatic knowledge search (see [Configuration > Knowledge auto-search](./configuration.md#knowledge-auto-search-knowledge)).
+
+```bash
+# Approve the server, set the default scope, and register the MCP server in .takt/runtime.yaml
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+
+# Show what would be written without writing
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --dry-run
+
+# Show settings, token env var presence, approval, connectivity, and the latest run record
+takt knowledge status
+```
+
+| Option (`setup`) | Description |
+|------------------|-------------|
+| `--url <url>` | Knowledge server MCP url (required). A non-https url warns, except localhost |
+| `--token-env <name>` | Name of the environment variable that holds the token (required). The value is never written or printed |
+| `--scope <scope>` | Default scope; written to the project `.takt/config.yaml` |
+| `--dry-run` | Show the files and keys that would be written, without writing |
+
+`status` sends a search only when the url is approved by the global config and the token env var is set. It never prints the token.
+
 ### takt resume
 
 Show an interactive menu (Requeue / Retry / Instruct / View reports / Cancel) for the most recent aborted or failed direct (one-shot) run in the current project directory; worktree/clone runs are not eligible, and a resumed execution writes its reports to a new run directory.
