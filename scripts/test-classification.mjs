@@ -459,6 +459,8 @@ export const lightNamedIntegrationTestFiles = Object.freeze([
   'src/__tests__/kiro-provider-integration.test.ts',
   'src/__tests__/knowledge-config.test.ts',
   'src/__tests__/knowledge-search-client.integration.test.ts',
+  'src/__tests__/knowledge-setup.test.ts',
+  'src/__tests__/knowledge-status.test.ts',
   'src/__tests__/local-mcp-response-resources.integration.test.ts',
   'src/__tests__/manager-conversation-answers.integration.test.ts',
   'src/__tests__/manager-conversation-client.integration.test.ts',

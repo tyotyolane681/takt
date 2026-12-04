@@ -22,6 +22,12 @@
 |-----|------|
 | [ScopeBlind/examples/takt-workflow-receipts](https://github.com/ScopeBlind/examples/tree/main/takt-workflow-receipts) | Ed25519 署名レシートと Cedar によるポリシー検証を追加します。config の `workflow_mcp_servers` でトランスポートを許可したうえで、step の `mcp_servers` に MCP サーバーを宣言して使います。レシートは TAKT の NDJSON ログとともに生成され、オフラインで検証できます。TAKT コアの変更は不要です。 |
 
+## ナレッジサーバー（AI_Knowledge）
+
+| 連携 | 説明 |
+|------|------|
+| AI_Knowledge 共有サーバー | MCP で提供する共有ナレッジ（`search_knowledge`、`propose_knowledge`、`review_knowledge`、`deprecate_knowledge`）。`KNOWLEDGE_TOKEN` を設定した共有モードで起動し、TAKT 側で `takt knowledge setup --url <url> --token-env <ENV>` を実行して有効化します。TAKT は run 開始時に自動検索し（fail-open、結果は `knowledge-search.json` に記録）、`.takt/runtime.yaml` に http 型 MCP サーバーとして登録するため、agent が保存や deprecated 化を直接行えます。詳細は[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。 |
+
 ## Runtime MCP と legacy workflow `mcp_servers` の関係
 
 TAKT には2つの MCP 設定モードがあります。

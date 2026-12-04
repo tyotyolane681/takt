@@ -22,6 +22,12 @@ Workflows, facets, and scripts for using a particular development method with TA
 |-------------|-------------|
 | [ScopeBlind/examples/takt-workflow-receipts](https://github.com/ScopeBlind/examples/tree/main/takt-workflow-receipts) | Adds Ed25519-signed receipts and Cedar policy enforcement via an MCP server declared in a step's `mcp_servers` (the transport must first be allowed through the `workflow_mcp_servers` config policy). Receipts sit alongside TAKT's NDJSON logs and can be verified offline. No TAKT core changes required. |
 
+## Knowledge Server (AI_Knowledge)
+
+| Integration | Description |
+|-------------|-------------|
+| AI_Knowledge shared server | A shared knowledge base served over MCP (`search_knowledge`, `propose_knowledge`, `review_knowledge`, `deprecate_knowledge`). Run it in shared mode with `KNOWLEDGE_TOKEN` set, then enable it in TAKT with `takt knowledge setup --url <url> --token-env <ENV>`. TAKT searches it automatically at the start of a run (fail-open, recorded in `knowledge-search.json`) and registers it as an http MCP server in `.takt/runtime.yaml` so agents can save and deprecate knowledge. See [Configuration > Knowledge auto-search](./configuration.md#knowledge-auto-search-knowledge). |
+
 ## Runtime MCP vs legacy workflow `mcp_servers`
 
 TAKT has two MCP configuration modes:
