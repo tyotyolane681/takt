@@ -26,7 +26,7 @@
 
 | 連携 | 説明 |
 |------|------|
-| AI_Knowledge 共有サーバー | MCP で提供する共有ナレッジ（`search_knowledge`、`propose_knowledge`、`review_knowledge`、`deprecate_knowledge`）。`KNOWLEDGE_TOKEN` を設定した共有モードで起動し、TAKT 側で `takt knowledge setup --url <url> --token-env <ENV>` を実行して有効化します。TAKT は run 開始時に自動検索し（fail-open、結果は `knowledge-search.json` に記録）、`.takt/runtime.yaml` に http 型 MCP サーバーとして登録するため、agent が保存や deprecated 化を直接行えます。TAKT は `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を agent に自動で許可します（readonly の step では `search_knowledge` のみ。`review_knowledge` は許可しません）。そのため `.claude/settings.json` の許可ルールは不要です。provider ごとの対応は[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)の表を参照してください。詳細は[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。 |
+| AI_Knowledge 共有サーバー | MCP で提供する共有ナレッジ（`search_knowledge`、`propose_knowledge`、`review_knowledge`、`deprecate_knowledge`）。`KNOWLEDGE_TOKEN` を設定した共有モードで起動し、TAKT 側で `takt knowledge setup --url <url> --token-env <ENV>` を実行して有効化します。TAKT は run 開始時に自動検索し（fail-open、結果は `knowledge-search.json` に記録）、`.takt/runtime.yaml` に http 型 MCP サーバーとして登録するため、agent が保存や deprecated 化を直接行えます。TAKT は `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を agent に自動で許可します（`edit: false` の step も含みます。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` のみ。`review_knowledge` は許可しません）。そのため `.claude/settings.json` の許可ルールは不要です。provider ごとの対応は[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)の表を参照してください。詳細は[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。 |
 
 ## Runtime MCP と legacy workflow `mcp_servers` の関係
 

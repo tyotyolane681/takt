@@ -37,7 +37,7 @@ export interface RunKnowledgeContext {
 export interface KnowledgeToolApproval {
   serverName: string;
   tools: readonly string[];
-  /** Subset for steps that must not change anything (readonly mode, report phases). */
+  /** Search-only subset for strict-readonly internal agents and the report/status phases (Phase 2/3). */
   readonlyTools: readonly string[];
 }
 
