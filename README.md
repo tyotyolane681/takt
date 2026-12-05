@@ -536,7 +536,7 @@ takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOW
 takt knowledge status
 ```
 
-The token value is never written to config; only the environment variable name is. See [Configuration > Knowledge auto-search](docs/configuration.md#knowledge-auto-search-knowledge).
+The token value is never written to config; only the environment variable name is. Agents can then use `search_knowledge`, `propose_knowledge` and `deprecate_knowledge` without any extra permission setup (no `.claude/settings.json` allow rule needed): TAKT approves exactly these three tools, and only `search_knowledge` in readonly steps. See [Automatic tool approval](docs/configuration.md#automatic-tool-approval) for the per-provider support table. See [Configuration > Knowledge auto-search](docs/configuration.md#knowledge-auto-search-knowledge).
 
 ## Customization
 

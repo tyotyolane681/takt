@@ -325,4 +325,38 @@ describe('prepareRunKnowledge', () => {
       expect(context?.save).toMatchObject({ authorType: 'ai', source: 'goal-42' });
     });
   });
+
+  describe('auto-allowed tools in the run record', () => {
+    it('records the full and readonly tool sets for an approved, enabled configuration', async () => {
+      await run(vi.fn<SearchFn>(async () => ({ ok: true, results: [] })));
+
+      expect(readRecord().auto_allowed_tools).toEqual({
+        full: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
+        readonly: ['search_knowledge'],
+      });
+    });
+
+    it('records the sets even when the search itself fails, because the approval does not depend on search', async () => {
+      await run(vi.fn<SearchFn>(async () => ({ ok: false, reason: 'unreachable' })));
+
+      expect(readRecord().auto_allowed_tools).toEqual({
+        full: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
+        readonly: ['search_knowledge'],
+      });
+    });
+
+    it('records empty sets when the url is not approved', async () => {
+      await run(vi.fn<SearchFn>(), { approvedUrl: undefined });
+
+      expect(readRecord().auto_allowed_tools).toEqual({ full: [], readonly: [] });
+    });
+
+    it('never writes the token or token env name into the tool record', async () => {
+      await run(vi.fn<SearchFn>(async () => ({ ok: true, results: [] })));
+
+      const serialized = JSON.stringify(readRecord().auto_allowed_tools);
+      expect(serialized).not.toContain(TOKEN_VALUE);
+      expect(serialized).not.toContain(TOKEN_ENV);
+    });
+  });
 });

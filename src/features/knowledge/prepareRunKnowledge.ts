@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import type { KnowledgeConfig } from '../../core/models/config-types.js';
 import type { RunKnowledgeContext, KnowledgeSaveGuidance } from '../../core/workflow/instruction/knowledge-context.js';
 import { isKnowledgeUrlApproved } from '../../infra/config/knowledgeConfig.js';
+import { resolveKnowledgeToolApproval } from './knowledgeToolApproval.js';
 import type { searchKnowledge } from '../../infra/knowledge/knowledgeSearchClient.js';
 
 type SearchOutcome =
@@ -77,6 +78,7 @@ export async function prepareRunKnowledge(params: PrepareRunKnowledgeParams): Pr
     : [];
   const returned = outcome.ok ? outcome.results.length : 0;
   const status = !outcome.ok ? 'skipped' : injected.length > 0 ? 'injected' : 'empty';
+  const toolApproval = resolveKnowledgeToolApproval(config, params.approvedUrl);
 
   mkdirSync(params.contextDir, { recursive: true });
   writeFileSync(join(params.contextDir, KNOWLEDGE_RECORD_FILE), `${JSON.stringify({
@@ -84,6 +86,7 @@ export async function prepareRunKnowledge(params: PrepareRunKnowledgeParams): Pr
     requested: { url_origin: new URL(config.url).origin, limit, min_score: minScore },
     returned,
     injected: injected.length,
+    auto_allowed_tools: { full: toolApproval?.tools ?? [], readonly: toolApproval?.readonlyTools ?? [] },
     ...(outcome.ok ? {} : { reason: outcome.reason, ...(outcome.detail === undefined ? {} : { detail: outcome.detail }) }),
     excerpts: injected,
   }, null, 2)}\n`, 'utf-8');
