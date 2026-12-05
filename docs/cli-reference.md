@@ -782,7 +782,7 @@ takt knowledge status
 | `--scope <scope>` | Default scope; written to the project `.takt/config.yaml` |
 | `--dry-run` | Show the files and keys that would be written, without writing |
 
-`status` sends a search only when the url is approved by the global config and the token env var is set. It never prints the token. It also prints `Auto-allowed agent tools`: the `git-knowledge` tools TAKT approves for agents (`search_knowledge`, `propose_knowledge`, `deprecate_knowledge`; only `search_knowledge` in readonly steps), or `none` when knowledge is disabled or the url is not approved. With `takt knowledge setup` done, no `.claude/settings.json` allow rule is needed (see [Configuration > Automatic tool approval](./configuration.md#automatic-tool-approval)).
+`status` sends a search only when the url is approved by the global config and the token env var is set. It never prints the token. It also prints `Auto-allowed agent tools`: the `git-knowledge` tools TAKT approves for agents (`search_knowledge`, `propose_knowledge`, `deprecate_knowledge`; only `search_knowledge` for strict-readonly agents and report/status phases), or `none` when knowledge is disabled or the url is not approved. With `takt knowledge setup` done, no `.claude/settings.json` allow rule is needed (see [Configuration > Automatic tool approval](./configuration.md#automatic-tool-approval)).
 
 ### takt resume
 

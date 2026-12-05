@@ -327,7 +327,7 @@ describe('prepareRunKnowledge', () => {
   });
 
   describe('auto-allowed tools in the run record', () => {
-    it('records the full and readonly tool sets for an approved, enabled configuration', async () => {
+    it('records the full and search-only (`readonly` key) tool sets for an approved, enabled configuration', async () => {
       await run(vi.fn<SearchFn>(async () => ({ ok: true, results: [] })));
 
       expect(readRecord().auto_allowed_tools).toEqual({

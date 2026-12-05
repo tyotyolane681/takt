@@ -6,7 +6,7 @@ import { isKnowledgeUrlApproved } from '../../infra/config/knowledgeConfig.js';
 export const KNOWLEDGE_MCP_SERVER_NAME = 'git-knowledge';
 
 const APPROVED_TOOLS = ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'] as const;
-/** Steps that must not change anything (readonly, report phases) may only search. */
+/** Strict-readonly internal agents and report/status phases (Phase 2/3) may only search. */
 const APPROVED_READONLY_TOOLS = ['search_knowledge'] as const;
 
 /**

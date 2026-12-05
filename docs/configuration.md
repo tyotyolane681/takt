@@ -2312,11 +2312,13 @@ The token value is never written or printed. A non-https url warns, except `loca
 When knowledge is enabled (`knowledge` configured, `disabled` not `true`, `url` and `token_env` set, and the url approved by the **global** config), TAKT also approves the following `git-knowledge` MCP tools for agents, so no per-tool permission prompt blocks them and no `.claude/settings.json` workaround (`"permissions": {"allow": ["mcp__git-knowledge"]}`) is needed:
 
 - `search_knowledge`, `propose_knowledge`, `deprecate_knowledge` — and nothing else. `review_knowledge`, other MCP servers, and other built-in tools are not approved.
-- In `readonly` / `strict-readonly` steps and in report phases, only `search_knowledge` is approved. `propose_knowledge` and `deprecate_knowledge` stay unapproved there.
+- In Phase 1 of normal steps, all three tools are approved, including steps with `edit: false` and steps resolved to `permission_mode: readonly`. `edit: false` and `permission_mode: readonly` protect repository files and shell writes; the knowledge tools write to the external knowledge base, so neither narrows them. The file-edit and shell-write restrictions are unchanged.
+- Whether `codex` and `opencode` actually let an `edit: false` step (resolved to `readonly`) save is not verified against live servers. Where a provider refuses MCP tools under `readonly`, that refusal still applies (see the Copilot row below).
+- In `strict-readonly` internal agents and in report/status phases (Phase 2 and 3), only `search_knowledge` is approved. `propose_knowledge` and `deprecate_knowledge` stay unapproved there.
 - The approval is added to what the step already allows. A step's `allowed_tools` is never narrowed, and a tool you deny (for example in `provider_options.claude.permissions.deny`) stays denied.
 - Nothing is approved without the conditions above (no `knowledge`, `disabled: true`, or an url the global config has not approved), and nothing is approved for steps that do not have the `git-knowledge` server.
 
-`takt knowledge status` lists the approved tools (`Auto-allowed agent tools`), and each run records them under `auto_allowed_tools` (`full` and `readonly`) in `knowledge-search.json`.
+`takt knowledge status` lists the approved tools (`Auto-allowed agent tools`), and each run records them under `auto_allowed_tools` (`full`: the three tools; `readonly`: the search-only set for `strict-readonly` agents and Phase 2/3) in `knowledge-search.json`.
 
 How the approval reaches each provider:
 
@@ -2327,8 +2329,8 @@ How the approval reaches each provider:
 | `claude-terminal` | added to `--allowed-tools` | |
 | `codex` | `tools.<tool>.approval_mode = approve` per tool in the MCP config | The server as a whole is not approved |
 | `opencode` | individually approved MCP tools `git-knowledge_<tool>`; `allowedTools` is not changed | Not verified against a live OpenCode server |
-| `copilot` | `--allow-tool=git-knowledge(<tool>)` | Only added when the permission mode does not already allow every tool. `edit` and `full` already do; Copilot refuses MCP servers under `readonly`, as before |
-| `cursor` | Not supported | The Cursor CLI can only approve an MCP server as a whole (`--approve-mcps`), which would also approve `review_knowledge` and the tools readonly steps must not use |
+| `copilot` | `--allow-tool=git-knowledge(<tool>)` | Only added when the permission mode does not already allow every tool. `edit` and `full` already do; Copilot refuses MCP servers under `readonly`, as before, so an `edit: false` step resolved to `readonly` cannot save with it |
+| `cursor` | Not supported | The Cursor CLI can only approve an MCP server as a whole (`--approve-mcps`), which would also approve `review_knowledge` and the tools strict-readonly agents and report phases must not use |
 | `mock` | `mcp__git-knowledge__<tool>` added to `allowedTools` | The mock provider has no permission prompts |
 | `kiro`, `devin`, `pi`, `deepseek-harness` | Not applicable | No MCP support. The run does not fail; only the automatic search injection applies |
 

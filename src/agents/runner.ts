@@ -556,7 +556,8 @@ export class AgentRunner {
 
   /**
    * git-knowledge tools to approve for this call: only when the run approved them, the step carries the
-   * git-knowledge server, and the provider has MCP. Steps that must not change anything get the readonly subset.
+   * git-knowledge server, and the provider has MCP. Strict-readonly internal agents and report/status phases
+   * (Phase 2/3) get the search-only subset.
    */
   private static resolveKnowledgeToolGrant(
     options: RunAgentOptions,
@@ -573,11 +574,12 @@ export class AgentRunner {
     if (options.allowedTools?.length === 0) {
       return undefined;
     }
-    const readonly = resolution.permissionMode === 'readonly'
-      || options.edit === false
+    // `edit: false` and `permissionMode: readonly` guard repo files and shell writes. The knowledge tools write to an
+    // external knowledge base, not the repo, so neither narrows them (an `edit: false` step is `readonly` by default).
+    const searchOnly = options.internalAgentIsolation === 'strict-readonly'
       || options.executionPhase === 2
       || options.executionPhase === 3;
-    return { serverName: approval.serverName, tools: readonly ? approval.readonlyTools : approval.tools };
+    return { serverName: approval.serverName, tools: searchOnly ? approval.readonlyTools : approval.tools };
   }
 
   /** Claude-family providers take the approval as `mcp__<server>__<tool>` entries added to `allowedTools`. */

@@ -74,14 +74,31 @@ describe('AgentRunner knowledge tool approval', () => {
       expect([...(calls[0]?.allowedTools ?? [])].sort()).toEqual([...ALL].sort());
     });
 
-    it('adds only search_knowledge in a readonly step', async () => {
+    it('adds all three tools in a Phase 1 step whose permissionMode is readonly', async () => {
       await run(provider, 'readonly');
 
-      expect(calls[0]?.allowedTools).toEqual(SEARCH_ONLY);
+      expect([...(calls[0]?.allowedTools ?? [])].sort()).toEqual([...ALL].sort());
     });
 
-    it('treats a Phase 1 step with edit: false under a non-readonly mode as readonly', async () => {
-      await run(provider, 'edit', { edit: false });
+    it('adds all three tools in a Phase 1 edit: false step, under readonly and non-readonly modes', async () => {
+      await run(provider, 'readonly', { edit: false, executionPhase: 1 });
+      await run(provider, 'edit', { edit: false, executionPhase: 1 });
+
+      for (const call of calls) {
+        expect([...(call.allowedTools ?? [])].sort()).toEqual([...ALL].sort());
+      }
+    });
+
+    it.each([2, 3] as const)('adds only search_knowledge in Phase %i even when edit is not false', async (phase) => {
+      await run(provider, 'edit', { executionPhase: phase });
+      await run(provider, 'readonly', { edit: false, executionPhase: phase });
+
+      expect(calls[0]?.allowedTools).toEqual(SEARCH_ONLY);
+      expect(calls[1]?.allowedTools).toEqual(SEARCH_ONLY);
+    });
+
+    it('adds only search_knowledge for a strict-readonly internal agent, even in Phase 1', async () => {
+      await run(provider, 'edit', { edit: false, executionPhase: 1, internalAgentIsolation: 'strict-readonly' });
 
       expect(calls[0]?.allowedTools).toEqual(SEARCH_ONLY);
     });
@@ -147,8 +164,8 @@ describe('AgentRunner knowledge tool approval', () => {
     expect(calls[0]?.allowedTools).toEqual(['Read']);
   });
 
-  it('appends only search_knowledge to a readonly step allowed_tools', async () => {
-    await run('claude-headless', 'readonly', { allowedTools: ['Read', 'Grep'] });
+  it('appends only search_knowledge to a Phase 2 step allowed_tools', async () => {
+    await run('claude-headless', 'readonly', { allowedTools: ['Read', 'Grep'], executionPhase: 2 });
 
     expect(calls[0]?.allowedTools).toEqual(['Read', 'Grep', ...SEARCH_ONLY]);
   });
@@ -186,8 +203,14 @@ describe('AgentRunner knowledge tool approval', () => {
       expect(JSON.stringify(calls[0]?.preparedMcp?.config)).not.toContain('default_tools_approval_mode');
     });
 
-    it('approves only search_knowledge in a readonly step', async () => {
-      await run('codex', 'readonly');
+    it('approves all three tools in an edit: false Phase 1 step', async () => {
+      await run('codex', 'readonly', { edit: false, executionPhase: 1 });
+
+      expect(Object.keys(approvalModes() ?? {}).sort()).toEqual(['deprecate_knowledge', 'propose_knowledge', 'search_knowledge']);
+    });
+
+    it('approves only search_knowledge in a strict-readonly step', async () => {
+      await run('codex', 'readonly', { internalAgentIsolation: 'strict-readonly' });
 
       expect(approvalModes()).toEqual({ search_knowledge: { approval_mode: 'approve' } });
     });
@@ -207,8 +230,14 @@ describe('AgentRunner knowledge tool approval', () => {
       expect(calls[0]?.preparedMcp?.conversationMcpPermissions).toEqual({ serverNames: [], tools: ALL });
     });
 
-    it('approves only search_knowledge in a readonly step', async () => {
-      await run('opencode', 'readonly');
+    it('approves all three tools in an edit: false Phase 1 step', async () => {
+      await run('opencode', 'readonly', { edit: false, executionPhase: 1 });
+
+      expect(calls[0]?.preparedMcp?.conversationMcpPermissions?.tools).toEqual(ALL);
+    });
+
+    it('approves only search_knowledge in Phase 3', async () => {
+      await run('opencode', 'readonly', { executionPhase: 3 });
 
       expect(calls[0]?.preparedMcp?.conversationMcpPermissions?.tools).toEqual(SEARCH_ONLY);
     });
@@ -257,6 +286,6 @@ describe('AgentRunner knowledge tool approval', () => {
       resolvedExecution: { provider: 'claude-headless', model: 'm', providerOptions: {}, permissionMode: 'readonly' },
     });
 
-    expect(calls[0]?.allowedTools).toEqual(SEARCH_ONLY);
+    expect([...(calls[0]?.allowedTools ?? [])].sort()).toEqual([...ALL].sort());
   });
 });
