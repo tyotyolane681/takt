@@ -33,6 +33,14 @@ export interface RunKnowledgeContext {
   save?: KnowledgeSaveGuidance;
 }
 
+/** git-knowledge MCP tools agents may use without a per-tool prompt in this run. Tool names carry no `mcp__` prefix. */
+export interface KnowledgeToolApproval {
+  serverName: string;
+  tools: readonly string[];
+  /** Subset for steps that must not change anything (readonly mode, report phases). */
+  readonlyTools: readonly string[];
+}
+
 function renderExcerpt(excerpt: KnowledgeExcerpt, index: number): string {
   const facts = [
     `kind: ${excerpt.kind}`,

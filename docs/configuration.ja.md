@@ -2266,9 +2266,34 @@ takt knowledge status
 
 1. `~/.takt/config.yaml`（または `$TAKT_CONFIG_DIR/config.yaml`）: `knowledge.url` と `knowledge.token_env`。トークンの送信先の承認になります。
 2. プロジェクトの `.takt/config.yaml`: `--scope` を指定したときだけ `knowledge.scope`。
-3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}` と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。
+3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}` と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。TAKT はこれらのツールを自動で許可します（[ツールの自動許可](#ツールの自動許可)を参照）。
 
 トークンの値は書かず、表示もしません。https でない URL は警告します（`localhost`、`127.0.0.1`、`[::1]` を除く）。`--dry-run` は書き込まずに内容を表示します。
+
+### ツールの自動許可
+
+knowledge が有効（`knowledge` が設定されている、`disabled` が `true` でない、`url` と `token_env` がある、url が**グローバル設定**で承認済み）のとき、TAKT は次の `git-knowledge` の MCP ツールも agent に許可します。ツールごとの許可確認で止まることはなく、暫定回避の `.claude/settings.json`（`"permissions": {"allow": ["mcp__git-knowledge"]}`）も不要です。
+
+- 許可するのは `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` の 3 つだけです。`review_knowledge`、他の MCP サーバー、他の組み込みツールは許可しません。
+- `readonly` / `strict-readonly` の step と report フェーズでは `search_knowledge` だけを許可します。`propose_knowledge` と `deprecate_knowledge` は許可しません。
+- 許可は step がすでに許可しているものに追加します。step の `allowed_tools` は狭めません。利用者が拒否しているツール（たとえば `provider_options.claude.permissions.deny`）は拒否のままです。
+- 上の条件を満たさない場合（`knowledge` がない、`disabled: true`、グローバル設定が承認していない url）は何も許可しません。`git-knowledge` サーバーを持たない step にも許可しません。
+
+`takt knowledge status` は許可するツールを `Auto-allowed agent tools` に表示します。各 run は `knowledge-search.json` の `auto_allowed_tools`（`full` と `readonly`）に同じ内容を記録します。
+
+provider ごとの許可の渡し方は次のとおりです。
+
+| Provider | 許可の方法 | 備考 |
+|----------|-----------|------|
+| `claude`、`claude-sdk` | `allowedTools` に `mcp__git-knowledge__<tool>` を追加 | |
+| `claude-headless` | `--allowed-tools` に追加 | |
+| `claude-terminal` | `--allowed-tools` に追加 | |
+| `codex` | MCP 設定のツールごとに `tools.<tool>.approval_mode = approve` | サーバー全体は許可しません |
+| `opencode` | 個別に許可する MCP ツール `git-knowledge_<tool>`。`allowedTools` は変更しません | 実際の OpenCode サーバーでは未確認 |
+| `copilot` | `--allow-tool=git-knowledge(<tool>)` | permission mode がすでにすべてのツールを許可する場合は追加しません。`edit` と `full` が該当します。Copilot は従来どおり `readonly` では MCP サーバーを拒否します |
+| `cursor` | 非対応 | Cursor CLI は MCP サーバーを丸ごとしか許可できません（`--approve-mcps`）。`review_knowledge` や readonly の step で使わせないツールまで許可してしまうため、実装しません |
+| `mock` | `allowedTools` に `mcp__git-knowledge__<tool>` を追加 | mock provider には許可確認がありません |
+| `kiro`、`devin`、`pi`、`deepseek-harness` | 対象外 | MCP 非対応です。run は失敗せず、自動検索の注入だけが働きます |
 
 ### 保存の方針
 

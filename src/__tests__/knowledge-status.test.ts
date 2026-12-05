@@ -145,4 +145,32 @@ describe('collectKnowledgeStatus', () => {
 
     expect(status.lastRun).toBeUndefined();
   });
+
+  describe('auto-allowed tools', () => {
+    const ALL = ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'];
+
+    it('lists the three tools when configured, approved and not disabled', async () => {
+      const status = await collect(okSearch());
+
+      expect(status.autoAllowedTools).toEqual(ALL);
+      expect(status.autoAllowedTools).not.toContain('review_knowledge');
+    });
+
+    it.each([
+      ['not configured', { config: undefined }],
+      ['disabled: true', { config: { ...config, disabled: true } }],
+      ['url not approved', { approvedUrl: undefined }],
+      ['approved url is another origin', { approvedUrl: 'https://other.example.com/mcp' }],
+    ])('lists none when %s', async (_label, overrides) => {
+      const status = await collect(okSearch(), overrides);
+
+      expect(status.autoAllowedTools).toEqual([]);
+    });
+
+    it('does not leak the token value through the tool list', async () => {
+      const status = await collect(okSearch());
+
+      expect(JSON.stringify(status.autoAllowedTools)).not.toContain(TOKEN_VALUE);
+    });
+  });
 });

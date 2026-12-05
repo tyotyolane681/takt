@@ -5,6 +5,7 @@ import { getProjectConfigDir } from '../../infra/config/paths.js';
 import { isKnowledgeUrlApproved } from '../../infra/config/knowledgeConfig.js';
 import type { KnowledgeSearchFailureReason, searchKnowledge } from '../../infra/knowledge/knowledgeSearchClient.js';
 import { KNOWLEDGE_RECORD_FILE } from './prepareRunKnowledge.js';
+import { resolveKnowledgeToolApproval } from './knowledgeToolApproval.js';
 
 const DEFAULT_TIMEOUT_MS = 5000;
 
@@ -28,6 +29,8 @@ export interface KnowledgeStatus {
   tokenEnvSet?: boolean;
   approved: boolean;
   connectivity: KnowledgeConnectivity;
+  /** git-knowledge tools agents may use without a per-tool prompt; empty when knowledge is not enabled and approved. */
+  autoAllowedTools: readonly string[];
   lastRun?: KnowledgeLastRun;
 }
 
@@ -62,8 +65,9 @@ function readLastRun(projectCwd: string): KnowledgeLastRun | undefined {
 export async function collectKnowledgeStatus(params: CollectKnowledgeStatusParams): Promise<KnowledgeStatus> {
   const { config } = params;
   const lastRun = readLastRun(params.projectCwd);
-  const withLastRun = <T extends object>(status: T): T & { lastRun?: KnowledgeLastRun } =>
-    lastRun === undefined ? status : { ...status, lastRun };
+  const autoAllowedTools = resolveKnowledgeToolApproval(config, params.approvedUrl)?.tools ?? [];
+  const withLastRun = <T extends object>(status: T): T & { autoAllowedTools: readonly string[]; lastRun?: KnowledgeLastRun } =>
+    ({ ...status, autoAllowedTools, ...(lastRun === undefined ? {} : { lastRun }) });
 
   if (config === undefined) {
     return withLastRun({ configured: false, approved: false, connectivity: { state: 'not_checked', reason: 'not_configured' } });
