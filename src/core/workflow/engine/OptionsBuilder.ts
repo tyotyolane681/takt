@@ -537,6 +537,7 @@ export class OptionsBuilder {
       childProcessEnv: this.engineOptions.childProcessEnv,
       ...(this.getFailureDir === undefined ? {} : { failureDir: this.getFailureDir() }),
       mcpAssignment: this.engineOptions.mcpAssignment,
+      knowledgeToolApproval: this.engineOptions.knowledgeToolApproval,
     };
     return baseOptions;
   }
@@ -580,6 +581,7 @@ export class OptionsBuilder {
       childProcessEnv: baseOptions.childProcessEnv,
       mcpServers,
       mcpAssignment: baseOptions.mcpAssignment,
+      knowledgeToolApproval: baseOptions.knowledgeToolApproval,
       mcpServerIdentity: this.resolveMcpServerIdentityForEffectiveServers(mcpServers),
     };
   }

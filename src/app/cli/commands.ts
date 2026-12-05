@@ -807,6 +807,7 @@ knowledge
     const { loadGlobalConfig } = await import('../../infra/config/index.js');
     const { searchKnowledge } = await import('../../infra/knowledge/knowledgeSearchClient.js');
     const { collectKnowledgeStatus } = await import('../../features/knowledge/knowledgeStatus.js');
+    const { KNOWLEDGE_MCP_SERVER_NAME } = await import('../../features/knowledge/knowledgeToolApproval.js');
     const { info } = await import('../../shared/ui/index.js');
     const cwd = getCliExecutionContext().cwd;
     const status = await collectKnowledgeStatus({
@@ -822,6 +823,9 @@ knowledge
     info(`Server: ${status.urlOrigin ?? '(url not set)'}`);
     info(`Token env: ${status.tokenEnv ?? '(not set)'} (${status.tokenEnvSet === true ? 'set' : 'not set'})`);
     info(`Approved by global config: ${status.approved ? 'yes' : 'no'}`);
+    info(status.autoAllowedTools.length === 0
+      ? 'Auto-allowed agent tools: none'
+      : `Auto-allowed agent tools: ${status.autoAllowedTools.map((tool) => `${KNOWLEDGE_MCP_SERVER_NAME}.${tool}`).join(', ')} (readonly steps: search_knowledge only)`);
     const { connectivity } = status;
     info(`Connectivity: ${connectivity.state === 'ok' ? 'ok' : `${connectivity.state} (${connectivity.reason})`}`);
     info(status.lastRun === undefined

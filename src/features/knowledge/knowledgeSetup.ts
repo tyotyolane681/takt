@@ -5,8 +5,9 @@ import { getProjectConfigDir, getProjectConfigPath } from '../../infra/config/pa
 import { RUNTIME_PROVIDER_FILENAME } from '../../infra/config/runtime-provider/constants.js';
 import { RuntimeProviderFileSchema } from '../../infra/config/runtime-provider/schema.js';
 import { validateMcpSectionReferences } from '../../infra/config/runtime-provider/mcp-schema.js';
+import { KNOWLEDGE_MCP_SERVER_NAME } from './knowledgeToolApproval.js';
 
-const SERVER_NAME = 'git-knowledge';
+const SERVER_NAME = KNOWLEDGE_MCP_SERVER_NAME;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 

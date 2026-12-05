@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
 import { loadGlobalConfig } from '../../../infra/config/index.js';
 import { prepareRunKnowledge } from '../../knowledge/prepareRunKnowledge.js';
+import { resolveKnowledgeToolApproval } from '../../knowledge/knowledgeToolApproval.js';
 import { searchKnowledge } from '../../../infra/knowledge/knowledgeSearchClient.js';
 import { resolveTaskRepositoryIdentityEnv } from '../../../infra/git/repository-env.js';
 import { getLabel } from '../../../shared/i18n/index.js';
@@ -470,9 +471,12 @@ async function executeWorkflowInternal(
         internalController: executionControl,
         getEngine: () => engine,
       });
+      const knowledgeConfig = resolveConfigValues(options.projectCwd, ['knowledge']).knowledge;
+      const knowledgeApprovedUrl = loadGlobalConfig().knowledge?.url;
+      const knowledgeToolApproval = resolveKnowledgeToolApproval(knowledgeConfig, knowledgeApprovedUrl);
       const knowledgeContext = await prepareRunKnowledge({
-        config: resolveConfigValues(options.projectCwd, ['knowledge']).knowledge,
-        approvedUrl: loadGlobalConfig().knowledge?.url,
+        config: knowledgeConfig,
+        approvedUrl: knowledgeApprovedUrl,
         task,
         projectCwd: options.projectCwd,
         runSlug: bootstrap.runSlug,
@@ -516,6 +520,7 @@ async function executeWorkflowInternal(
         projectCwd: options.projectCwd,
         goalSpecificationPaths,
         ...(knowledgeContext === undefined ? {} : { knowledgeContext }),
+        ...(knowledgeToolApproval === undefined ? {} : { knowledgeToolApproval }),
         ...(liveIntervention === undefined ? {} : {
           liveIntervention,
           onLiveInterventionWarning: (count: number) => {

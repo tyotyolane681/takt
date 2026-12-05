@@ -498,7 +498,7 @@ takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOW
 takt knowledge status
 ```
 
-トークンの値は設定に書かず、環境変数名だけを書きます。詳しくは[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。
+トークンの値は設定に書かず、環境変数名だけを書きます。agent は追加の許可設定なしで `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を使えます（`.claude/settings.json` の許可ルールは不要）。TAKT が許可するのはこの 3 つだけで、readonly の step では `search_knowledge` だけです。provider ごとの対応表は[ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照してください。詳しくは[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。
 
 ## カスタマイズ
 

@@ -21,6 +21,8 @@ import {
   type ProviderCallOptions,
 } from '../infra/providers/index.js';
 import {
+  providerSupportsClaudeAllowedTools,
+  providerSupportsMcpServers,
   providerSupportsPermissionControls,
   providerSupportsStrictMcpConfig,
 } from '../infra/providers/provider-capabilities.js';
@@ -99,6 +101,7 @@ function withCompactionUsage(response: AgentResponse, usages: readonly (Provider
   };
 }
 type RunnerHandoffOptions = RunAgentOptions;
+type KnowledgeToolGrant = { readonly serverName: string; readonly tools: readonly string[] };
 type AgentExecutionResolution = {
   readonly provider: ProviderType;
   readonly model: string | undefined;
@@ -551,12 +554,53 @@ export class AgentRunner {
     }
   }
 
+  /**
+   * git-knowledge tools to approve for this call: only when the run approved them, the step carries the
+   * git-knowledge server, and the provider has MCP. Steps that must not change anything get the readonly subset.
+   */
+  private static resolveKnowledgeToolGrant(
+    options: RunAgentOptions,
+    resolution: AgentExecutionResolution,
+  ): KnowledgeToolGrant | undefined {
+    const approval = options.knowledgeToolApproval;
+    if (approval === undefined || options.mcpServers?.[approval.serverName] === undefined) {
+      return undefined;
+    }
+    if (providerSupportsMcpServers(resolution.provider) !== true) {
+      return undefined;
+    }
+    // An explicit empty allowed_tools means "run without tools and expose no MCP" (#1580); do not lift it.
+    if (options.allowedTools?.length === 0) {
+      return undefined;
+    }
+    const readonly = resolution.permissionMode === 'readonly'
+      || options.edit === false
+      || options.executionPhase === 2
+      || options.executionPhase === 3;
+    return { serverName: approval.serverName, tools: readonly ? approval.readonlyTools : approval.tools };
+  }
+
+  /** Claude-family providers take the approval as `mcp__<server>__<tool>` entries added to `allowedTools`. */
+  private static withKnowledgeAllowedTools(
+    options: RunAgentOptions,
+    provider: ProviderType,
+    grant: KnowledgeToolGrant | undefined,
+  ): RunAgentOptions {
+    if (grant === undefined || providerSupportsClaudeAllowedTools(provider) !== true) {
+      return options;
+    }
+    const approved = grant.tools.map((tool) => `mcp__${grant.serverName}__${tool}`);
+    return { ...options, allowedTools: [...new Set([...(options.allowedTools ?? []), ...approved])] };
+  }
+
   private static buildMcpPrepareContext(
     options: RunAgentOptions,
     permissionMode: RunAgentOptions['permissionMode'],
+    grant?: KnowledgeToolGrant,
   ): ProviderMcpContext {
     return {
       cwd: options.cwd,
+      ...(grant === undefined ? {} : { toolApprovalAllowlist: { [grant.serverName]: grant.tools } }),
       ...(options.abortSignal !== undefined ? { abortSignal: options.abortSignal } : {}),
       ...(options.projectCwd !== undefined ? { sourcePath: options.projectCwd } : {}),
       ...(options.childProcessEnv !== undefined ? { childProcessEnv: options.childProcessEnv } : {}),
@@ -621,18 +665,20 @@ export class AgentRunner {
     task: string,
     options: RunAgentOptions,
   ): Promise<AgentResponse> {
-    const customOptions: RunnerHandoffOptions = {
+    const requestedOptions: RunnerHandoffOptions = {
       ...options,
       allowedTools: options.allowedTools ?? agentConfig.allowedTools,
     };
     const resolution = AgentRunner.resolveExecution(
       options.cwd,
       agentConfig.name,
-      customOptions,
+      requestedOptions,
     );
+    const knowledgeGrant = AgentRunner.resolveKnowledgeToolGrant(requestedOptions, resolution);
+    const customOptions = AgentRunner.withKnowledgeAllowedTools(requestedOptions, resolution.provider, knowledgeGrant);
     const provider = getProvider(resolution.provider);
     const resolvedSystemPrompt = loadAgentPrompt(agentConfig, options.cwd);
-    const preparedMcp = await AgentRunner.prepareMcpAdapter(resolution.provider, customOptions, resolution.permissionMode);
+    const preparedMcp = await AgentRunner.prepareMcpAdapter(resolution.provider, customOptions, resolution.permissionMode, knowledgeGrant);
     try {
       const callOptions = AgentRunner.buildCallOptions(resolution, customOptions, preparedMcp);
       const providerRuntimeInstructions = provider.getRuntimeInstructions(customOptions.allowedTools, callOptions.permissionMode, callOptions.providerOptions?.opencode?.networkAccess, callOptions);
@@ -661,24 +707,26 @@ export class AgentRunner {
   async run(
     personaSpec: string | undefined,
     task: string,
-    options: RunAgentOptions,
+    requestedOptions: RunAgentOptions,
   ): Promise<AgentResponse> {
     const personaName = personaSpec ? extractPersonaName(personaSpec) : 'default';
     log.debug('Running agent', {
       personaSpec: personaSpec ?? '(none)',
       personaName,
-      provider: options.provider,
-      model: options.model,
-      resolvedProvider: options.resolvedProvider,
-      resolvedModel: options.resolvedModel,
-      hasPersonaPath: !!options.personaPath,
-      hasSession: !!options.sessionId,
-      permissionMode: options.permissionMode,
+      provider: requestedOptions.provider,
+      model: requestedOptions.model,
+      resolvedProvider: requestedOptions.resolvedProvider,
+      resolvedModel: requestedOptions.resolvedModel,
+      hasPersonaPath: !!requestedOptions.personaPath,
+      hasSession: !!requestedOptions.sessionId,
+      permissionMode: requestedOptions.permissionMode,
     });
 
-    const resolution = AgentRunner.resolveExecution(options.cwd, personaName, options);
+    const resolution = AgentRunner.resolveExecution(requestedOptions.cwd, personaName, requestedOptions);
+    const knowledgeGrant = AgentRunner.resolveKnowledgeToolGrant(requestedOptions, resolution);
+    const options = AgentRunner.withKnowledgeAllowedTools(requestedOptions, resolution.provider, knowledgeGrant);
     const provider = getProvider(resolution.provider);
-    let preparedMcp = await AgentRunner.prepareMcpAdapter(resolution.provider, options, resolution.permissionMode);
+    let preparedMcp = await AgentRunner.prepareMcpAdapter(resolution.provider, options, resolution.permissionMode, knowledgeGrant);
     try {
       const callOptions = AgentRunner.buildCallOptions(resolution, options, preparedMcp);
       const setupAgent = (agentSetup: { name: string; systemPrompt?: string }) => {
@@ -789,6 +837,7 @@ export class AgentRunner {
     provider: ProviderType,
     options: RunAgentOptions,
     permissionMode: RunAgentOptions['permissionMode'],
+    grant?: KnowledgeToolGrant,
   ): Promise<PreparedProviderMcp | undefined> {
     const mcpServers = options.mcpServers;
     const isEmpty = mcpServers === undefined || Object.keys(mcpServers).length === 0;
@@ -835,8 +884,15 @@ export class AgentRunner {
     adapter.validate(resolved, { sourcePath: options.projectCwd });
     const prepared = await adapter.prepare(
       resolved,
-      AgentRunner.buildMcpPrepareContext(options, permissionMode),
+      AgentRunner.buildMcpPrepareContext(options, permissionMode, grant),
     );
+    if (grant !== undefined && provider === 'opencode') {
+      // OpenCode takes individually approved tools from the prepared MCP, not from the adapter context.
+      prepared.conversationMcpPermissions = {
+        serverNames: [],
+        tools: grant.tools.map((tool) => `mcp__${grant.serverName}__${tool}`),
+      };
+    }
     // Log the resolved MCP server configuration through the secret-redaction
     // helper so env/header secret values are never written to logs
     // (order.md:110, ARCH-NEW-6). Only server names and transports are

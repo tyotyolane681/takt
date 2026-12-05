@@ -771,7 +771,7 @@ takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOW
 # 書き込まずに、書く内容を表示する
 takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --dry-run
 
-# 設定、トークン環境変数の有無、承認状態、疎通、直近の run の記録を表示する
+# 設定、トークン環境変数の有無、承認状態、agent に自動許可するツール、疎通、直近の run の記録を表示する
 takt knowledge status
 ```
 
@@ -782,7 +782,7 @@ takt knowledge status
 | `--scope <scope>` | 既定の scope。プロジェクトの `.takt/config.yaml` に書く |
 | `--dry-run` | 書き込まずに、書くファイルとキーを表示する |
 
-`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されているときだけ検索を送ります。トークンは表示しません。
+`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されているときだけ検索を送ります。トークンは表示しません。あわせて `Auto-allowed agent tools` に、TAKT が agent に許可する `git-knowledge` のツール（`search_knowledge`、`propose_knowledge`、`deprecate_knowledge`。readonly の step では `search_knowledge` のみ）を表示します。knowledge が無効、または url が未承認なら `none` です。`takt knowledge setup` を済ませていれば、`.claude/settings.json` の許可ルールは不要です（[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照）。
 
 ### takt resume
 
