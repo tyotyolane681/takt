@@ -9,7 +9,7 @@ const APPROVED = 'https://kb.example.com/mcp';
 const config = { url: URL_FULL, tokenEnv: 'TAKT_TEST_APPROVAL_TOKEN' };
 
 describe('resolveKnowledgeToolApproval', () => {
-  it('approves exactly the three git-knowledge tools, and only search_knowledge for readonly steps', () => {
+  it('approves exactly the three git-knowledge tools, and the search-only subset for strict-readonly agents and report/status phases', () => {
     const approval = resolveKnowledgeToolApproval(config, APPROVED);
 
     expect(approval).toEqual({
