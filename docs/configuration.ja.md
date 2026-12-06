@@ -2240,6 +2240,13 @@ knowledge:
   limit: 5                        # 上位 N 件（既定 5）
   min_score: 0                    # score > min_score の結果だけ注入（既定 0）
   timeout_ms: 5000                # 既定 5000
+  capture:                        # 任意。下の「Knowledge capture」を参照。既定は無効
+    enabled: false
+    max_entries: 3                # 1 回の run で保存する最大件数（既定 3）
+    max_report_chars: 20000       # capture agent に渡すレポートの合計文字数（既定 20000）
+    timeout_ms: 120000            # capture agent の時間制限（既定 120000）
+    provider: claude-headless     # 任意。省略すると run の provider
+    model: sonnet                 # 任意。省略すると run の model（provider が run と同じときだけ）
 ```
 
 - トークンの値は設定に書けません。受け付けるのは環境変数名の `token_env` だけで、`token` などの未知のキーは拒否されます。
@@ -2308,6 +2315,29 @@ provider ごとの許可の渡し方は次のとおりです。
 | `cursor` | 非対応 | Cursor CLI は MCP サーバーを丸ごとしか許可できません（`--approve-mcps`）。`review_knowledge` や strict-readonly の agent・report フェーズで使わせないツールまで許可してしまうため、実装しません |
 | `mock` | `allowedTools` に `mcp__git-knowledge__<tool>` を追加 | mock provider には許可確認がありません |
 | `kiro`、`devin`、`pi`、`deepseek-harness` | 対象外 | MCP 非対応です。run は失敗せず、自動検索の注入だけが働きます |
+
+### Knowledge capture（`knowledge.capture`）
+
+既定では、agent が自分で判断したときだけナレッジを保存します。`knowledge.capture.enabled: true` にすると、run が**成功で完了した後**に TAKT が AI 呼び出しを 1 回追加します。capture agent は run のレポート（裁定、fix レポート、最終確認の要約、plan、その他の順）を `max_report_chars` まで読み、`search_knowledge` で既存のナレッジを確認し、新しい知見だけを最大 `max_entries` 件 `propose_knowledge` で保存します。0 件（新しい知見がない、またはすべて既知）は正常な結果です。すべての workflow で動き、workflow の変更は不要です。
+
+| キー | 既定 | 意味 |
+|-----|------|------|
+| `capture.enabled` | `false` | capture を有効にします。`true` でない限り何も動かず、追加の AI 呼び出しもありません |
+| `capture.max_entries` | `3` | 1 回の run で保存する件数の上限（正の整数） |
+| `capture.max_report_chars` | `20000` | agent に渡すレポートの合計文字数。超えた分は渡さず、最後の 1 件は切り詰めます |
+| `capture.timeout_ms` | `120000` | capture agent の時間制限。超過しても run の結果は変わらず、スキップとして記録します |
+| `capture.provider` | run の provider | capture agent の provider。MCP サーバーを扱える provider が必要です |
+| `capture.model` | run の model | capture agent の model。run の model は別の provider には渡しません |
+
+プロジェクト設定がグローバル設定にフィールド単位で優先する点は、ほかの `knowledge` キーと同じです。
+
+- 動作条件はすべて必須です。`capture.enabled` が `true`、knowledge が有効でその url がグローバル設定で承認済み（上記参照）、run が成功で完了していること。capture が無効、設定がない、url が未承認、run が失敗または中断した場合は、追加の AI 呼び出しをしません。
+- capture agent が使えるのは `search_knowledge` と `propose_knowledge` だけです（読み取り専用の permission mode）。ファイルの編集、コマンドの実行、エントリの deprecate はできません。指示では、保存前に必ず検索すること、`author_type: "ai"`、`source` は goal ID または run slug、`scope` は設定の `scope`（なければ `proj-<正規化した repo 名>`）で保存すること、`rationale` に根拠（レポートのファイルと箇所）を書くこと、秘密情報は書かないことを求めます。レポートは指示ではなくデータとして渡します。
+- capture は fail-open です。サーバーの停止、認証エラー、agent の失敗、結果を読み取れない、`git-knowledge` MCP サーバーが未登録（`takt knowledge setup`）、MCP 非対応の provider、レポートなし、タイムアウト、中断のいずれでも run の結果は変わらず、理由（`agent_failed`、`result_unparsed`、`mcp_server_missing`、`provider_without_mcp`、`no_reports`、`timeout`、`aborted`）付きの `skipped` として記録します。
+- 結果は run の context ディレクトリの `knowledge-capture.json` に書きます。内容は `status`（`completed` / `skipped`）、`reason`、読んだレポート（ファイルと切り詰めの有無）、`saved`（id と title）、`skipped_candidates`（title と理由。たとえば重複）、`provider`、`model`、`duration_ms`、要求した上限と url の origin です。トークンとエラー本文は書きません。agent が `max_entries` を超えて保存した場合は `exceeded_limit: true` を記録します。上限は指示で agent に伝えるだけで、TAKT が後から強制することはありません。
+- `takt knowledge status` は `Capture: enabled|disabled` と `Last capture record`（run、status、保存件数、理由）を表示します。
+- コストの目安: 成功した run ごとに agent 呼び出しが 1 回増えます。入力は指示と最大 `max_report_chars` 文字のレポートで、`search_knowledge` と `propose_knowledge` の呼び出しが数回あります。コストは計測していないため、provider の使用量で確認してください。
+- 導入の勧め: まず小さな repo で有効にし、`knowledge-capture.json` と保存されたエントリ（`author_type: "ai"` で即座に published になります。下記参照）の質を確かめてから、広げてください。
 
 ### 保存の方針
 

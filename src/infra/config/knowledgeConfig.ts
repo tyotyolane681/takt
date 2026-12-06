@@ -1,4 +1,4 @@
-import type { KnowledgeConfig } from '../../core/models/config-types.js';
+import type { KnowledgeCaptureConfig, KnowledgeConfig } from '../../core/models/config-types.js';
 
 type RawKnowledgeConfig = {
   url?: string;
@@ -8,7 +8,44 @@ type RawKnowledgeConfig = {
   limit?: number;
   min_score?: number;
   timeout_ms?: number;
+  capture?: RawKnowledgeCaptureConfig;
 };
+
+type RawKnowledgeCaptureConfig = {
+  enabled?: boolean;
+  max_entries?: number;
+  max_report_chars?: number;
+  timeout_ms?: number;
+  provider?: string;
+  model?: string;
+};
+
+function normalizeCapture(raw: RawKnowledgeCaptureConfig | undefined): KnowledgeCaptureConfig | undefined {
+  if (!raw) return undefined;
+  const capture: KnowledgeCaptureConfig = {
+    enabled: raw.enabled,
+    maxEntries: raw.max_entries,
+    maxReportChars: raw.max_report_chars,
+    timeoutMs: raw.timeout_ms,
+    provider: raw.provider,
+    model: raw.model,
+  };
+  return Object.values(capture).some((value) => value !== undefined)
+    ? Object.fromEntries(Object.entries(capture).filter(([, value]) => value !== undefined))
+    : undefined;
+}
+
+function denormalizeCapture(capture: KnowledgeCaptureConfig | undefined): Record<string, unknown> | undefined {
+  if (!capture) return undefined;
+  const raw: Record<string, unknown> = {};
+  if (capture.enabled !== undefined) raw.enabled = capture.enabled;
+  if (capture.maxEntries !== undefined) raw.max_entries = capture.maxEntries;
+  if (capture.maxReportChars !== undefined) raw.max_report_chars = capture.maxReportChars;
+  if (capture.timeoutMs !== undefined) raw.timeout_ms = capture.timeoutMs;
+  if (capture.provider !== undefined) raw.provider = capture.provider;
+  if (capture.model !== undefined) raw.model = capture.model;
+  return Object.keys(raw).length > 0 ? raw : undefined;
+}
 
 export function normalizeKnowledgeConfig(raw: RawKnowledgeConfig | undefined): KnowledgeConfig | undefined {
   if (!raw) return undefined;
@@ -20,6 +57,7 @@ export function normalizeKnowledgeConfig(raw: RawKnowledgeConfig | undefined): K
     limit: raw.limit,
     minScore: raw.min_score,
     timeoutMs: raw.timeout_ms,
+    capture: normalizeCapture(raw.capture),
   };
   return Object.values(config).some((value) => value !== undefined) ? config : undefined;
 }
@@ -34,6 +72,8 @@ export function denormalizeKnowledgeConfig(config: KnowledgeConfig | undefined):
   if (config.limit !== undefined) raw.limit = config.limit;
   if (config.minScore !== undefined) raw.min_score = config.minScore;
   if (config.timeoutMs !== undefined) raw.timeout_ms = config.timeoutMs;
+  const capture = denormalizeCapture(config.capture);
+  if (capture !== undefined) raw.capture = capture;
   return Object.keys(raw).length > 0 ? raw : undefined;
 }
 
@@ -50,6 +90,14 @@ export function resolveKnowledgeConfig(
     limit: project?.limit ?? global?.limit,
     min_score: project?.minScore ?? global?.minScore,
     timeout_ms: project?.timeoutMs ?? global?.timeoutMs,
+    capture: {
+      enabled: project?.capture?.enabled ?? global?.capture?.enabled,
+      max_entries: project?.capture?.maxEntries ?? global?.capture?.maxEntries,
+      max_report_chars: project?.capture?.maxReportChars ?? global?.capture?.maxReportChars,
+      timeout_ms: project?.capture?.timeoutMs ?? global?.capture?.timeoutMs,
+      provider: project?.capture?.provider ?? global?.capture?.provider,
+      model: project?.capture?.model ?? global?.capture?.model,
+    },
   });
 }
 

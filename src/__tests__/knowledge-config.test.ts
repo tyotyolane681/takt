@@ -227,3 +227,148 @@ describe('knowledge config load / save / resolveConfigValue', () => {
     expect(resolveConfigValue(projectDir, 'knowledge')).toBeUndefined();
   });
 });
+
+describe('knowledge capture config', () => {
+  const CAPTURE_RAW = {
+    enabled: true,
+    max_entries: 2,
+    max_report_chars: 12000,
+    timeout_ms: 90000,
+    provider: 'claude-headless',
+    model: 'sonnet',
+  };
+  const CAPTURE_CONFIG = {
+    enabled: true,
+    maxEntries: 2,
+    maxReportChars: 12000,
+    timeoutMs: 90000,
+    provider: 'claude-headless',
+    model: 'sonnet',
+  };
+
+  it.each([
+    ['project', ProjectConfigSchema],
+    ['global', GlobalConfigSchema],
+  ] as const)('%s config accepts every capture key', (_name, schema) => {
+    const parsed = schema.parse({ knowledge: { ...FULL_RAW, capture: CAPTURE_RAW } });
+    expect(parsed.knowledge?.capture).toEqual(CAPTURE_RAW);
+  });
+
+  it('accepts capture with only the enabled switch', () => {
+    expect(ProjectConfigSchema.parse({ knowledge: { capture: { enabled: true } } }).knowledge?.capture).toEqual({ enabled: true });
+  });
+
+  it.each([
+    ['unknown capture key', { token: 'secret' }],
+    ['enabled not boolean', { enabled: 'yes' }],
+    ['max_entries zero', { max_entries: 0 }],
+    ['max_entries negative', { max_entries: -1 }],
+    ['max_entries fractional', { max_entries: 1.5 }],
+    ['max_entries string', { max_entries: 'three' }],
+    ['max_report_chars zero', { max_report_chars: 0 }],
+    ['max_report_chars negative', { max_report_chars: -5 }],
+    ['timeout_ms zero', { timeout_ms: 0 }],
+    ['timeout_ms negative', { timeout_ms: -1 }],
+    ['provider empty', { provider: '' }],
+    ['model not a string', { model: 5 }],
+  ])('rejects invalid capture value: %s', (_label, capture) => {
+    expect(() => ProjectConfigSchema.parse({ knowledge: { capture } })).toThrow();
+    expect(() => GlobalConfigSchema.parse({ knowledge: { capture } })).toThrow();
+  });
+
+  it('maps snake_case capture keys to camelCase and back without loss', () => {
+    const normalized = normalizeKnowledgeConfig({ ...FULL_RAW, capture: CAPTURE_RAW });
+    expect(normalized).toEqual({ ...FULL_CONFIG, capture: CAPTURE_CONFIG });
+    expect(denormalizeKnowledgeConfig(normalized)).toEqual({ ...FULL_RAW, capture: CAPTURE_RAW });
+  });
+
+  it('keeps capture.enabled: false distinct from absent', () => {
+    expect(normalizeKnowledgeConfig({ capture: { enabled: false } })?.capture?.enabled).toBe(false);
+    expect(normalizeKnowledgeConfig({ url: 'https://k.example/mcp' })?.capture).toBeUndefined();
+  });
+
+  it('merges capture per field: project wins on its fields, global capture fields remain', () => {
+    const resolved = resolveKnowledgeConfig(
+      { capture: { maxEntries: 1, model: 'haiku' } },
+      { url: 'https://g.example/mcp', capture: { enabled: true, maxEntries: 5, timeoutMs: 30000, provider: 'codex' } },
+    );
+    expect(resolved?.capture).toEqual({
+      enabled: true,
+      maxEntries: 1,
+      timeoutMs: 30000,
+      provider: 'codex',
+      model: 'haiku',
+    });
+  });
+
+  it('project capture.enabled: false overrides global capture.enabled: true', () => {
+    const resolved = resolveKnowledgeConfig(
+      { capture: { enabled: false } },
+      { url: 'https://g.example/mcp', capture: { enabled: true } },
+    );
+    expect(resolved?.capture?.enabled).toBe(false);
+  });
+
+  it('does not invent capture defaults at resolve time (disabled by default means absent)', () => {
+    const resolved = resolveKnowledgeConfig({ scope: 'proj-a' }, { url: 'https://g.example/mcp' });
+    expect(resolved?.capture).toBeUndefined();
+  });
+
+  describe('through the config files', () => {
+    let projectDir: string;
+
+    beforeEach(() => {
+      projectDir = join(testDir, `capture-project-${randomUUID()}`);
+      mkdirSync(join(projectDir, '.takt'), { recursive: true });
+      invalidateGlobalConfigCache();
+      invalidateAllResolvedConfigCache();
+    });
+
+    afterEach(() => {
+      invalidateGlobalConfigCache();
+      invalidateAllResolvedConfigCache();
+      rmSync(testDir, { recursive: true, force: true });
+    });
+
+    it('project config round-trips capture through save and load', () => {
+      writeFileSync(join(projectDir, '.takt', 'config.yaml'), '', 'utf-8');
+      const loaded = loadProjectConfig(projectDir);
+      saveProjectConfig(projectDir, { ...loaded, knowledge: { ...FULL_CONFIG, capture: CAPTURE_CONFIG } });
+
+      const yaml = parseYaml(readFileSync(join(projectDir, '.takt', 'config.yaml'), 'utf-8')) as { knowledge: Record<string, unknown> };
+      expect(yaml.knowledge.capture).toEqual(CAPTURE_RAW);
+      expect(loadProjectConfig(projectDir).knowledge?.capture).toEqual(CAPTURE_CONFIG);
+    });
+
+    it('global config round-trips capture through save and load', () => {
+      writeFileSync(getGlobalConfigPath(), '', 'utf-8');
+      const loaded = loadGlobalConfig();
+      saveGlobalConfig({ ...loaded, knowledge: { ...FULL_CONFIG, capture: CAPTURE_CONFIG } });
+      invalidateGlobalConfigCache();
+
+      const yaml = parseYaml(readFileSync(getGlobalConfigPath(), 'utf-8')) as { knowledge: Record<string, unknown> };
+      expect(yaml.knowledge.capture).toEqual(CAPTURE_RAW);
+      expect(loadGlobalConfig().knowledge?.capture).toEqual(CAPTURE_CONFIG);
+    });
+
+    it('resolveConfigValue merges project capture over global capture per field', () => {
+      writeFileSync(getGlobalConfigPath(), [
+        'knowledge:',
+        '  url: https://g.example/mcp',
+        '  token_env: G_TOKEN',
+        '  capture:',
+        '    enabled: true',
+        '    max_entries: 5',
+        '',
+      ].join('\n'), 'utf-8');
+      writeFileSync(join(projectDir, '.takt', 'config.yaml'), [
+        'knowledge:',
+        '  capture:',
+        '    max_entries: 1',
+        '',
+      ].join('\n'), 'utf-8');
+
+      expect(resolveConfigValue(projectDir, 'knowledge')?.capture).toEqual({ enabled: true, maxEntries: 1 });
+    });
+  });
+});

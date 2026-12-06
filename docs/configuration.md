@@ -2277,6 +2277,13 @@ knowledge:
   limit: 5                        # top N results (default 5)
   min_score: 0                    # only results with score > min_score are injected (default 0)
   timeout_ms: 5000                # default 5000
+  capture:                        # optional; see "Knowledge capture" below. Off by default
+    enabled: false
+    max_entries: 3                # entries saved per run at most (default 3)
+    max_report_chars: 20000       # total report characters given to the capture agent (default 20000)
+    timeout_ms: 120000            # time limit of the capture agent (default 120000)
+    provider: claude-headless     # optional; default is the run's provider
+    model: sonnet                 # optional; default is the run's model (only when the provider is the run's)
 ```
 
 - The token value is never stored in config. Only `token_env` (an environment variable name) is accepted; unknown keys such as `token` are rejected.
@@ -2345,6 +2352,29 @@ How the approval reaches each provider:
 | `cursor` | Not supported | The Cursor CLI can only approve an MCP server as a whole (`--approve-mcps`), which would also approve `review_knowledge` and the tools strict-readonly agents and report phases must not use |
 | `mock` | `mcp__git-knowledge__<tool>` added to `allowedTools` | The mock provider has no permission prompts |
 | `kiro`, `devin`, `pi`, `deepseek-harness` | Not applicable | No MCP support. The run does not fail; only the automatic search injection applies |
+
+### Knowledge capture (`knowledge.capture`)
+
+By default an agent saves knowledge only when it decides to. With `knowledge.capture.enabled: true`, TAKT runs one extra AI call after a run **completes successfully**: the capture agent reads the run's reports (adjudication, fix reports, final summaries, plan, then the rest) up to `max_report_chars`, checks the knowledge base with `search_knowledge`, and saves at most `max_entries` new entries with `propose_knowledge`. Zero entries is a normal result (nothing new, or everything already known). It works with every workflow; no workflow changes are needed.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `capture.enabled` | `false` | Turns capture on. Nothing runs and no extra AI call is made unless it is `true` |
+| `capture.max_entries` | `3` | Upper bound of entries saved per run (positive integer) |
+| `capture.max_report_chars` | `20000` | Total characters of reports given to the agent; later reports are dropped and the last one is truncated |
+| `capture.timeout_ms` | `120000` | Time limit of the capture agent; on expiry the run result is unchanged and the skip is recorded |
+| `capture.provider` | the run's provider | Provider of the capture agent. It must support MCP servers |
+| `capture.model` | the run's model | Model of the capture agent. The run's model is not passed to a different provider |
+
+Project config wins over global config per field, as for the other `knowledge` keys.
+
+- Conditions, all required: `capture.enabled` is `true`; knowledge is enabled and its url is approved by the global config (see above); the run completed. For a disabled capture, no configuration, an unapproved url, or a failed or aborted run, no extra AI call is made.
+- The capture agent may use only `search_knowledge` and `propose_knowledge` (read-only permission mode); it cannot edit files, run commands or deprecate entries. The instruction tells it to search before saving, to save `author_type: "ai"` with `source` = goal ID or run slug and `scope` = the configured `scope` or `proj-<normalized repo name>`, to put the evidence (report file and part) in `rationale`, and never to write secrets. The reports are passed as data, not instructions.
+- Capture is fail-open. An unreachable server, authentication failure, agent failure, unreadable result, missing `git-knowledge` MCP server (`takt knowledge setup`), a provider without MCP support, no reports, a timeout, or an abort never changes the run result; it is recorded as `skipped` with a reason (`agent_failed`, `result_unparsed`, `mcp_server_missing`, `provider_without_mcp`, `no_reports`, `timeout`, `aborted`).
+- The outcome is written to `knowledge-capture.json` in the run context directory: `status` (`completed` / `skipped`), `reason`, the reports read (file and whether truncated), `saved` (id and title), `skipped_candidates` (title and reason, for example a duplicate), `provider`, `model`, `duration_ms`, and the request limits with the url origin. The token and error bodies are never written. If the agent saves more than `max_entries`, `exceeded_limit: true` is recorded; the limit is given to the agent in the instruction and is not enforced by TAKT afterwards.
+- `takt knowledge status` shows `Capture: enabled|disabled` and `Last capture record` (run, status, saved count, reason).
+- Cost: each successful run adds one agent call whose input is the instruction plus up to `max_report_chars` characters of reports, and which makes a few `search_knowledge` and `propose_knowledge` calls. Cost is not measured here; check the usage of your provider.
+- Recommended rollout: enable it first on one small repository, read `knowledge-capture.json` and the saved entries (they are published immediately with `author_type: "ai"`, see below), and widen it only when the quality is good.
 
 ### Saving policy
 
