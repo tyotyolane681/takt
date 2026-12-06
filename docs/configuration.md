@@ -2271,7 +2271,7 @@ When `knowledge` is configured, TAKT calls the `search_knowledge` MCP tool of an
 # .takt/config.yaml or ~/.takt/config.yaml
 knowledge:
   url: https://knowledge.example.com/mcp
-  token_env: AI_KNOWLEDGE_TOKEN   # name of the environment variable that holds the token
+  token_env: AI_KNOWLEDGE_TOKEN   # name of the environment variable that holds the token; may be omitted only for a loopback url
   scope: proj-myrepo              # optional; default scope used when saving
   disabled: false                 # true turns the search off even when url is set
   limit: 5                        # top N results (default 5)
@@ -2282,7 +2282,8 @@ knowledge:
 - The token value is never stored in config. Only `token_env` (an environment variable name) is accepted; unknown keys such as `token` are rejected.
 - Project config wins over global config per field.
 - The token is sent only to an origin that the **global** config approves. The effective `url` must have the same origin as `knowledge.url` in `~/.takt/config.yaml`; otherwise the search is skipped with reason `url_not_approved` and the environment variable is not read. A shared `.takt/config.yaml` can therefore tune `scope`, `limit` and the like, but cannot choose where the token goes. A project config alone (without a global `knowledge.url`) is skipped.
-- Without `knowledge`, with `disabled: true`, or without `url` / `token_env`, nothing runs and instructions are unchanged.
+- `token_env` may be omitted only when `url` is loopback: the parsed hostname is exactly `localhost`, `127.0.0.1` or `::1`. `http://localhost@evil.example/` and `http://localhost.evil.example/` are not loopback. Without `token_env`, no `Authorization` header is sent. The destination approval above still applies.
+- Without `knowledge`, with `disabled: true`, without `url`, or without `token_env` on a non-loopback url, nothing runs and instructions are unchanged.
 - The query is built from the task and the repository name. Each injected excerpt shows its title, kind, scope, author_type, source and score.
 - The search fails open: a destination not approved by the global config, an unset token env, authentication failure, timeout, unreachable server, tool error or invalid response is recorded and the run continues.
 - Each run records the outcome (status, result count, skip reason, injected excerpts) in `knowledge-search.json` in the run context directory. The URL is recorded as its origin only, and the token is never written.
@@ -2291,7 +2292,18 @@ knowledge:
 
 ### Setup
 
-Start the AI_Knowledge shared server (set `KNOWLEDGE_TOKEN`, optionally `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST`, then run `node dist/main.js`), export the same token on the machine that runs TAKT, and run:
+**Standalone local server (no token).** Start `git-knowledge serve` (no authentication, loopback only) and run:
+
+```bash
+takt knowledge setup --url http://127.0.0.1:18790/mcp
+takt knowledge status
+```
+
+This writes only `knowledge.url` (and removes any previous `knowledge.token_env` from the global config) and registers `git-knowledge` in `runtime.yaml` without an `Authorization` header. A non-loopback url without `--token-env` is rejected with a reason and nothing is written.
+
+**Moving to a shared server (token per user).** Start the server with `serve --shared` and issue each user a token with `token issue`; the server derives the saver name from the token's name and ignores a self-reported one. Each user puts their own token in their own environment variable and runs `takt knowledge setup --url <url> --token-env <ENV>` again. Runs started by a daemon or a manager do not inherit your shell: when `takt knowledge status` shows a last run with `reason=token_env_unset`, start the daemon from a shell where the variable is exported. Never paste a token into a conversation or a log.
+
+**Shared server.** Start the AI_Knowledge shared server (set `KNOWLEDGE_TOKEN`, optionally `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST`, then run `node dist/main.js`), export the same token on the machine that runs TAKT, and run:
 
 ```bash
 export AI_KNOWLEDGE_TOKEN='<token>'
@@ -2301,22 +2313,22 @@ takt knowledge status
 
 `takt knowledge setup` writes, keeping existing keys and comments and without duplicating on re-run:
 
-1. `~/.takt/config.yaml` (or `$TAKT_CONFIG_DIR/config.yaml`): `knowledge.url` and `knowledge.token_env`. This approves the token destination.
+1. `~/.takt/config.yaml` (or `$TAKT_CONFIG_DIR/config.yaml`): `knowledge.url` and, when `--token-env` is given, `knowledge.token_env`. This approves the destination.
 2. `.takt/config.yaml` of the project, only when `--scope` is given: `knowledge.scope`.
-3. `.takt/runtime.yaml` of the project: an `http` server `git-knowledge` under `mcp.servers` with `headers.Authorization: Bearer ${<token_env>}` and a `guidance` text, and `git-knowledge` in `mcp.defaults.servers`. Agents can then call `search_knowledge`, `propose_knowledge` and `deprecate_knowledge` directly; TAKT approves these tools automatically (see [Automatic tool approval](#automatic-tool-approval)).
+3. `.takt/runtime.yaml` of the project: an `http` server `git-knowledge` under `mcp.servers` with `headers.Authorization: Bearer ${<token_env>}` (omitted without `--token-env`) and a `guidance` text, and `git-knowledge` in `mcp.defaults.servers`. Agents can then call `search_knowledge`, `propose_knowledge` and `deprecate_knowledge` directly; TAKT approves these tools automatically (see [Automatic tool approval](#automatic-tool-approval)).
 
-The token value is never written or printed. A non-https url warns, except `localhost`, `127.0.0.1` and `[::1]`. `--dry-run` shows what would be written without writing.
+The token value is never written or printed. A non-https url warns, except loopback urls. `--dry-run` shows what would be written without writing.
 
 ### Automatic tool approval
 
-When knowledge is enabled (`knowledge` configured, `disabled` not `true`, `url` and `token_env` set, and the url approved by the **global** config), TAKT also approves the following `git-knowledge` MCP tools for agents, so no per-tool permission prompt blocks them and no `.claude/settings.json` workaround (`"permissions": {"allow": ["mcp__git-knowledge"]}`) is needed:
+When knowledge is enabled (`knowledge` configured, `disabled` not `true`, `url` set, `token_env` set or the url loopback, and the url approved by the **global** config), TAKT also approves the following `git-knowledge` MCP tools for agents, so no per-tool permission prompt blocks them and no `.claude/settings.json` workaround (`"permissions": {"allow": ["mcp__git-knowledge"]}`) is needed:
 
 - `search_knowledge`, `propose_knowledge`, `deprecate_knowledge` — and nothing else. `review_knowledge`, other MCP servers, and other built-in tools are not approved.
 - In Phase 1 of normal steps, all three tools are approved, including steps with `edit: false` and steps resolved to `permission_mode: readonly`. `edit: false` and `permission_mode: readonly` protect repository files and shell writes; the knowledge tools write to the external knowledge base, so neither narrows them. The file-edit and shell-write restrictions are unchanged.
 - Whether `codex` and `opencode` actually let an `edit: false` step (resolved to `readonly`) save is not verified against live servers. Where a provider refuses MCP tools under `readonly`, that refusal still applies (see the Copilot row below).
 - In `strict-readonly` internal agents and in report/status phases (Phase 2 and 3), only `search_knowledge` is approved. `propose_knowledge` and `deprecate_knowledge` stay unapproved there.
 - The approval is added to what the step already allows. A step's `allowed_tools` is never narrowed, and a tool you deny (for example in `provider_options.claude.permissions.deny`) stays denied.
-- Nothing is approved without the conditions above (no `knowledge`, `disabled: true`, or an url the global config has not approved), and nothing is approved for steps that do not have the `git-knowledge` server.
+- Nothing is approved without the conditions above (no `knowledge`, `disabled: true`, no `token_env` on a non-loopback url, or an url the global config has not approved), and nothing is approved for steps that do not have the `git-knowledge` server.
 
 `takt knowledge status` lists the approved tools (`Auto-allowed agent tools`), and each run records them under `auto_allowed_tools` (`full`: the three tools; `readonly`: the search-only set for `strict-readonly` agents and Phase 2/3) in `knowledge-search.json`.
 

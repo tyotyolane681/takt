@@ -824,7 +824,7 @@ export const ObservabilityConfigSchema = z.object({
   usage_events_phase: z.boolean().optional(),
 }).strict();
 
-/** Knowledge (AI_Knowledge MCP) auto-search config. The token itself is never stored: only the env var name. */
+/** Knowledge (AI_Knowledge MCP) auto-search config. The token itself is never stored: only the env var name (omittable only for a loopback url). */
 export const KnowledgeConfigSchema = z.object({
   url: z.string().url().optional(),
   token_env: z.string().min(1).optional(),

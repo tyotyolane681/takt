@@ -10,6 +10,7 @@ type SearchResult = Extract<Awaited<ReturnType<SearchFn>>, { ok: true }>['result
 
 const TOKEN_ENV = 'TAKT_TEST_PREPARE_KNOWLEDGE_TOKEN';
 const TOKEN_VALUE = 'tok-prepare-secret-5d1e';
+const LOOPBACK = 'http://127.0.0.1:18790/mcp';
 
 function hit(overrides: Partial<SearchResult> & { id: string; score: number }): SearchResult {
   return {
@@ -72,7 +73,10 @@ describe('prepareRunKnowledge', () => {
       ['no knowledge config', undefined],
       ['disabled: true with url and token_env', { ...baseConfig, disabled: true }],
       ['config without url', { tokenEnv: TOKEN_ENV, scope: 'common' }],
-      ['config without token_env', { url: 'https://knowledge.example.com/mcp' }],
+      ['config without token_env on a non-loopback url', { url: 'https://knowledge.example.com/mcp' }],
+      ['userinfo that names localhost without token_env', { url: 'http://localhost@evil.example/mcp' }],
+      ['a localhost-prefixed domain without token_env', { url: 'http://localhost.evil.example/mcp' }],
+      ['loopback without token_env but disabled: true', { url: LOOPBACK, disabled: true }],
     ])('does nothing for %s', async (_label, config) => {
       const search = vi.fn<SearchFn>();
 
@@ -128,6 +132,76 @@ describe('prepareRunKnowledge', () => {
       const context = await run(vi.fn<SearchFn>(), { config: { url: attacker, tokenEnv: TOKEN_ENV, scope: 'proj-a' } });
 
       expect(context?.save).toMatchObject({ scope: 'proj-a', authorType: 'ai', source: 'run-20261204-abc' });
+    });
+  });
+
+  describe('loopback url without token_env (standalone local server)', () => {
+    const standalone = { url: LOOPBACK };
+
+    it('searches without a token env name and injects the results', async () => {
+      const search = vi.fn<SearchFn>().mockResolvedValue({ ok: true, results: [hit({ id: 'a', score: 3 })] });
+
+      const context = await run(search, { config: standalone, approvedUrl: LOOPBACK });
+
+      expect(search).toHaveBeenCalledTimes(1);
+      expect(search.mock.calls[0]?.[0].url).toBe(LOOPBACK);
+      expect(search.mock.calls[0]?.[0].tokenEnv).toBeUndefined();
+      expect(context?.results.map((result) => result.id)).toEqual(['a']);
+      expect(readRecord()).toMatchObject({ status: 'injected', injected: 1 });
+    });
+
+    it('does not depend on any environment variable being set', async () => {
+      delete process.env[TOKEN_ENV];
+      const search = vi.fn<SearchFn>().mockResolvedValue({ ok: true, results: [] });
+
+      await run(search, { config: standalone, approvedUrl: LOOPBACK });
+
+      expect(search).toHaveBeenCalledTimes(1);
+      expect(readRecord().status).toBe('empty');
+    });
+
+    it('records the auto-allowed tools like the shared mode does', async () => {
+      await run(vi.fn<SearchFn>().mockResolvedValue({ ok: true, results: [] }), { config: standalone, approvedUrl: LOOPBACK });
+
+      expect(readRecord().auto_allowed_tools).toEqual({
+        full: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
+        readonly: ['search_knowledge'],
+      });
+    });
+
+    it.each([
+      ['no approved global url', undefined],
+      ['an approved origin with another port', 'http://127.0.0.1:18791/mcp'],
+      ['an approved origin on another host', 'https://knowledge.example.com/mcp'],
+    ])('skips with url_not_approved and does not search when there is %s', async (_label, approvedUrl) => {
+      const search = vi.fn<SearchFn>();
+
+      await run(search, { config: standalone, approvedUrl });
+
+      expect(search).not.toHaveBeenCalled();
+      expect(readRecord()).toMatchObject({ status: 'skipped', reason: 'url_not_approved' });
+      expect(readRecord().auto_allowed_tools).toEqual({ full: [], readonly: [] });
+    });
+
+    it('stays fail-open when the standalone server is unreachable', async () => {
+      const search = vi.fn<SearchFn>().mockResolvedValue({ ok: false, reason: 'unreachable' });
+
+      const context = await run(search, { config: standalone, approvedUrl: LOOPBACK });
+
+      expect(context?.results).toEqual([]);
+      expect(readRecord()).toMatchObject({ status: 'skipped', reason: 'unreachable' });
+    });
+  });
+
+  describe('shared mode on a non-loopback url keeps passing token_env', () => {
+    it('forwards the token env name and records token_env_unset as a skip', async () => {
+      const search = vi.fn<SearchFn>().mockResolvedValue({ ok: false, reason: 'token_env_unset', detail: `environment variable ${TOKEN_ENV} is not set` });
+
+      const context = await run(search);
+
+      expect(search.mock.calls[0]?.[0].tokenEnv).toBe(TOKEN_ENV);
+      expect(context?.results).toEqual([]);
+      expect(readRecord()).toMatchObject({ status: 'skipped', reason: 'token_env_unset' });
     });
   });
 

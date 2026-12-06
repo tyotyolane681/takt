@@ -763,14 +763,14 @@ const knowledge = program
 
 knowledge
   .command('setup')
-  .description('Register a shared knowledge server: approve its url, and add the MCP server to .takt/runtime.yaml')
+  .description('Register a knowledge server: approve its url, and add the MCP server to .takt/runtime.yaml')
   .option('--url <url>', 'Knowledge server MCP url, e.g. https://kb.example.com/mcp (required)')
-  .option('--token-env <name>', 'Name of the environment variable holding the token; the value is never written (required)')
+  .option('--token-env <name>', 'Name of the environment variable holding the token; the value is never written. Required unless --url is loopback (localhost, 127.0.0.1, ::1), where it may be omitted for a standalone server without authentication')
   .option('--scope <scope>', 'Default scope for saved knowledge (written to the project .takt/config.yaml)')
   .option('--dry-run', 'Show what would be written without writing')
   .action(async (opts: { url?: string; tokenEnv?: string; scope?: string; dryRun?: boolean }) => {
-    if (opts.url === undefined || opts.tokenEnv === undefined) {
-      throw new Error('knowledge setup requires --url and --token-env');
+    if (opts.url === undefined) {
+      throw new Error('knowledge setup requires --url');
     }
     const { getCliExecutionContext } = await import('./initialization.js');
     const { getGlobalConfigPath } = await import('../../infra/config/paths.js');
@@ -795,7 +795,9 @@ knowledge
     }
     success(dryRun
       ? 'Dry run: no file was changed.'
-      : `Knowledge is set up. Export ${opts.tokenEnv} before running takt, then check with "takt knowledge status".`);
+      : opts.tokenEnv === undefined
+        ? 'Knowledge is set up for a standalone local server (no token). Check with "takt knowledge status".'
+        : `Knowledge is set up. Export ${opts.tokenEnv} before running takt, then check with "takt knowledge status".`);
   });
 
 knowledge
@@ -806,8 +808,7 @@ knowledge
     const { resolveConfigValues } = await import('../../infra/config/resolveConfigValue.js');
     const { loadGlobalConfig } = await import('../../infra/config/index.js');
     const { searchKnowledge } = await import('../../infra/knowledge/knowledgeSearchClient.js');
-    const { collectKnowledgeStatus } = await import('../../features/knowledge/knowledgeStatus.js');
-    const { KNOWLEDGE_MCP_SERVER_NAME } = await import('../../features/knowledge/knowledgeToolApproval.js');
+    const { collectKnowledgeStatus, formatKnowledgeStatusLines } = await import('../../features/knowledge/knowledgeStatus.js');
     const { info } = await import('../../shared/ui/index.js');
     const cwd = getCliExecutionContext().cwd;
     const status = await collectKnowledgeStatus({
@@ -817,20 +818,10 @@ knowledge
       search: searchKnowledge,
     });
     if (!status.configured) {
-      info('Knowledge: not configured (run "takt knowledge setup --url <url> --token-env <ENV>")');
+      info('Knowledge: not configured (run "takt knowledge setup --url <url> [--token-env <ENV>]"; --token-env may be omitted only for a loopback url)');
       return;
     }
-    info(`Server: ${status.urlOrigin ?? '(url not set)'}`);
-    info(`Token env: ${status.tokenEnv ?? '(not set)'} (${status.tokenEnvSet === true ? 'set' : 'not set'})`);
-    info(`Approved by global config: ${status.approved ? 'yes' : 'no'}`);
-    info(status.autoAllowedTools.length === 0
-      ? 'Auto-allowed agent tools: none'
-      : `Auto-allowed agent tools: ${status.autoAllowedTools.map((tool) => `${KNOWLEDGE_MCP_SERVER_NAME}.${tool}`).join(', ')} (strict-readonly agents and report/status phases: search_knowledge only)`);
-    const { connectivity } = status;
-    info(`Connectivity: ${connectivity.state === 'ok' ? 'ok' : `${connectivity.state} (${connectivity.reason})`}`);
-    info(status.lastRun === undefined
-      ? 'Last run record: none'
-      : `Last run record: ${status.lastRun.runSlug} status=${status.lastRun.status} returned=${status.lastRun.returned} injected=${status.lastRun.injected}${status.lastRun.reason === undefined ? '' : ` reason=${status.lastRun.reason}`}`);
+    for (const line of formatKnowledgeStatusLines(status)) info(line);
   });
 
 function formatRoutingTelemetryStatus(status: RoutingTelemetryStatus): string {
