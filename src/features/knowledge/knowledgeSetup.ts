@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isMap, isSeq, parse, parseDocument, type Document } from 'yaml';
+import { isLoopbackUrl } from '../../infra/config/knowledgeConfig.js';
 import { getProjectConfigDir, getProjectConfigPath } from '../../infra/config/paths.js';
 import { RUNTIME_PROVIDER_FILENAME } from '../../infra/config/runtime-provider/constants.js';
 import { RuntimeProviderFileSchema } from '../../infra/config/runtime-provider/schema.js';
@@ -9,7 +10,6 @@ import { KNOWLEDGE_MCP_SERVER_NAME } from './knowledgeToolApproval.js';
 
 const SERVER_NAME = KNOWLEDGE_MCP_SERVER_NAME;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /** Usage guidance injected into agents that have the git-knowledge server. It contains no secret values. */
 export const KNOWLEDGE_MCP_GUIDANCE = [
@@ -24,7 +24,8 @@ export const KNOWLEDGE_MCP_GUIDANCE = [
 
 export interface KnowledgeSetupParams {
   url: string;
-  tokenEnv: string;
+  /** Required unless the url is loopback (a standalone local server needs no token). */
+  tokenEnv?: string;
   scope?: string;
   dryRun: boolean;
   projectDir: string;
@@ -59,7 +60,11 @@ function validateInput(params: KnowledgeSetupParams): URL {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('--url must be an http or https URL');
   }
-  if (!ENV_NAME_PATTERN.test(params.tokenEnv)) {
+  if (params.tokenEnv === undefined) {
+    if (!isLoopbackUrl(params.url)) {
+      throw new Error('--token-env is required unless --url is a loopback address (localhost, 127.0.0.1 or ::1): without a token, only a local standalone server can be used');
+    }
+  } else if (!ENV_NAME_PATTERN.test(params.tokenEnv)) {
     throw new Error('--token-env must be an environment variable name (letters, digits and underscores)');
   }
   if (params.scope !== undefined && params.scope.trim() === '') {
@@ -95,13 +100,14 @@ function assertRuntimeValid(file: string, text: string): void {
 }
 
 function isNonSecureRemote(url: URL): boolean {
-  return url.protocol !== 'https:' && !LOOPBACK_HOSTS.has(url.hostname);
+  return url.protocol !== 'https:' && !isLoopbackUrl(url.href);
 }
 
 /**
  * Registers the knowledge server: approves the url in the global config (the token destination),
  * optionally sets the project scope, and registers the http MCP server in the project runtime.yaml.
- * Only the name of the token environment variable is written, never its value.
+ * Only the name of the token environment variable is written, never its value. Without --token-env
+ * (loopback url only) no token_env is kept and the MCP server gets no Authorization header.
  * Everything is validated and planned before any file is written.
  */
 export function setupKnowledge(params: KnowledgeSetupParams): KnowledgeSetupResult {
@@ -110,9 +116,10 @@ export function setupKnowledge(params: KnowledgeSetupParams): KnowledgeSetupResu
   const runtimePath = join(getProjectConfigDir(params.projectDir), RUNTIME_PROVIDER_FILENAME);
 
   const planned: PlannedFile[] = [
-    planFile(params.globalConfigPath, ['knowledge.url', 'knowledge.token_env'], (doc) => {
+    planFile(params.globalConfigPath, params.tokenEnv === undefined ? ['knowledge.url'] : ['knowledge.url', 'knowledge.token_env'], (doc) => {
       doc.setIn(['knowledge', 'url'], params.url);
-      doc.setIn(['knowledge', 'token_env'], params.tokenEnv);
+      if (params.tokenEnv === undefined) doc.deleteIn(['knowledge', 'token_env']);
+      else doc.setIn(['knowledge', 'token_env'], params.tokenEnv);
     }),
   ];
   if (params.scope !== undefined) {
@@ -126,7 +133,7 @@ export function setupKnowledge(params: KnowledgeSetupParams): KnowledgeSetupResu
     doc.setIn(['mcp', 'servers', SERVER_NAME], {
       type: 'http',
       url: params.url,
-      headers: { Authorization: `Bearer \${${params.tokenEnv}}` },
+      ...(params.tokenEnv === undefined ? {} : { headers: { Authorization: `Bearer \${${params.tokenEnv}}` } }),
       guidance: KNOWLEDGE_MCP_GUIDANCE,
     });
     const defaults = doc.getIn(['mcp', 'defaults', 'servers']);

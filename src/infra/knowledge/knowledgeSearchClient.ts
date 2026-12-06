@@ -35,7 +35,8 @@ export type KnowledgeSearchOutcome =
 
 export interface KnowledgeSearchRequest {
   url: string;
-  tokenEnv: string;
+  /** Environment variable holding the Bearer token. Omitted for a standalone loopback server: no Authorization header is sent. */
+  tokenEnv?: string;
   query: string;
   limit: number;
   timeoutMs: number;
@@ -66,17 +67,19 @@ function parseSearchResponse(content: unknown): KnowledgeSearchResult[] {
  * The failure detail never contains the token value or the server's own error text.
  */
 export async function searchKnowledge(request: KnowledgeSearchRequest): Promise<KnowledgeSearchOutcome> {
-  const token = process.env[request.tokenEnv];
-  if (token === undefined || token === '') {
-    return { ok: false, reason: 'token_env_unset', detail: `environment variable ${request.tokenEnv} is not set` };
+  let requestInit: RequestInit | undefined;
+  if (request.tokenEnv !== undefined) {
+    const token = process.env[request.tokenEnv];
+    if (token === undefined || token === '') {
+      return { ok: false, reason: 'token_env_unset', detail: `environment variable ${request.tokenEnv} is not set` };
+    }
+    requestInit = { headers: { Authorization: `Bearer ${token}` } };
   }
 
   const timeoutSignal = AbortSignal.timeout(request.timeoutMs);
   const signal = request.signal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, request.signal]);
   const client = new Client({ name: 'takt-knowledge-search', version: '1.0.0' });
-  const transport = new StreamableHTTPClientTransport(new URL(request.url), {
-    requestInit: { headers: { Authorization: `Bearer ${token}` } },
-  });
+  const transport = new StreamableHTTPClientTransport(new URL(request.url), { requestInit });
 
   try {
     await client.connect(transport, { signal });

@@ -14,6 +14,8 @@ const {
   normalizeKnowledgeConfig,
   denormalizeKnowledgeConfig,
   resolveKnowledgeConfig,
+  isLoopbackUrl,
+  isKnowledgeUrlApproved,
 } = await import('../infra/config/knowledgeConfig.js');
 const { loadProjectConfig, saveProjectConfig } = await import('../infra/config/project/projectConfig.js');
 const { loadGlobalConfig, saveGlobalConfig, invalidateGlobalConfigCache } = await import('../infra/config/global/globalConfig.js');
@@ -112,8 +114,52 @@ describe('knowledge config resolution priority', () => {
     expect(resolved?.url).toBe('https://g.example/mcp');
   });
 
+  it('leaves token_env undefined when neither layer sets it (loopback standalone config)', () => {
+    const resolved = resolveKnowledgeConfig({ scope: 'proj-a' }, { url: 'http://127.0.0.1:18790/mcp' });
+    expect(resolved).toEqual({ url: 'http://127.0.0.1:18790/mcp', scope: 'proj-a' });
+    expect(resolved?.tokenEnv).toBeUndefined();
+  });
+
   it('is undefined when neither layer defines knowledge', () => {
     expect(resolveKnowledgeConfig(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe('isLoopbackUrl', () => {
+  it.each([
+    'http://localhost/mcp',
+    'http://localhost:18790/mcp',
+    'http://127.0.0.1:18790/mcp',
+    'https://127.0.0.1/mcp',
+    'http://[::1]:18790/mcp',
+    'http://[0:0:0:0:0:0:0:1]:18790/mcp',
+    'http://LOCALHOST:8765/mcp',
+  ])('accepts the loopback url %s', (url) => {
+    expect(isLoopbackUrl(url)).toBe(true);
+  });
+
+  it.each([
+    ['userinfo that names localhost', 'http://localhost@evil.example/mcp'],
+    ['userinfo with a password that names localhost', 'http://localhost:pw@evil.example/mcp'],
+    ['a domain that starts with localhost', 'http://localhost.evil.example/mcp'],
+    ['a domain that starts with 127.0.0.1', 'http://127.0.0.1.evil.example/mcp'],
+    ['a domain that ends with localhost', 'http://notlocalhost/mcp'],
+    ['another 127.x address', 'http://127.0.0.2/mcp'],
+    ['the unspecified address', 'http://0.0.0.0/mcp'],
+    ['a private network address', 'http://192.168.0.10/mcp'],
+    ['a public https host', 'https://kb.example.com/mcp'],
+    ['a loopback name only in the path', 'https://kb.example.com/localhost'],
+    ['a loopback name only in the query', 'https://kb.example.com/mcp?host=127.0.0.1'],
+    ['a string that is not a url', 'localhost'],
+    ['an empty string', ''],
+  ])('rejects %s', (_label, url) => {
+    expect(isLoopbackUrl(url)).toBe(false);
+  });
+
+  it('judges by host name only: a different port on loopback is still loopback, but is not an approved destination', () => {
+    expect(isLoopbackUrl('http://127.0.0.1:18791/mcp')).toBe(true);
+    expect(isKnowledgeUrlApproved('http://127.0.0.1:18791/mcp', 'http://127.0.0.1:18790/mcp')).toBe(false);
+    expect(isKnowledgeUrlApproved('http://127.0.0.1:18790/other', 'http://127.0.0.1:18790/mcp')).toBe(true);
   });
 });
 

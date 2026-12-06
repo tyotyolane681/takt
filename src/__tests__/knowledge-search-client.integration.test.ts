@@ -59,9 +59,9 @@ function buildMcpServer(behavior: ToolBehavior, seen: Seen): McpServer {
   return server;
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse, behavior: ToolBehavior, seen: Seen): Promise<void> {
+async function handle(req: IncomingMessage, res: ServerResponse, behavior: ToolBehavior, seen: Seen, requireAuth: boolean): Promise<void> {
   seen.authorization = req.headers.authorization;
-  if (req.headers.authorization !== `Bearer ${TOKEN_VALUE}`) {
+  if (requireAuth && req.headers.authorization !== `Bearer ${TOKEN_VALUE}`) {
     res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'unauthorized' }));
     return;
   }
@@ -85,12 +85,14 @@ describe('searchKnowledge against a real stateless HTTP MCP server', () => {
   let url: string;
   let behavior: ToolBehavior;
   let seen: Seen;
+  let requireAuth: boolean;
 
   beforeEach(async () => {
     behavior = 'ok';
+    requireAuth = true;
     seen = { authorization: undefined, toolArgs: [] };
     process.env[TOKEN_ENV] = TOKEN_VALUE;
-    http = createServer((req, res) => { void handle(req, res, behavior, seen); });
+    http = createServer((req, res) => { void handle(req, res, behavior, seen, requireAuth); });
     await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
   });
@@ -107,6 +109,40 @@ describe('searchKnowledge against a real stateless HTTP MCP server', () => {
     expect(outcome).toEqual({ ok: true, results });
     expect(seen.authorization).toBe(`Bearer ${TOKEN_VALUE}`);
     expect(seen.toolArgs).toEqual([expect.objectContaining({ query: 'fix login repo-x', limit: 7 })]);
+  });
+
+  describe('without tokenEnv (standalone loopback server that needs no authentication)', () => {
+    beforeEach(() => { requireAuth = false; });
+
+    it('searches without sending an Authorization header and parses results', async () => {
+      const outcome = await searchKnowledge({ url, query: 'fix login', limit: 3, timeoutMs: 5000 });
+
+      expect(outcome).toEqual({ ok: true, results });
+      expect(seen.authorization).toBeUndefined();
+      expect(seen.toolArgs).toEqual([expect.objectContaining({ query: 'fix login', limit: 3 })]);
+    });
+
+    it('does not read any environment variable: a set token env var is not sent either', async () => {
+      const outcome = await searchKnowledge({ url, query: 'q', limit: 5, timeoutMs: 5000 });
+
+      expect(outcome.ok).toBe(true);
+      expect(seen.authorization).toBeUndefined();
+    });
+
+    it('still classifies a server that demands authentication as auth_failed (not token_env_unset)', async () => {
+      requireAuth = true;
+      const outcome = await searchKnowledge({ url, query: 'q', limit: 5, timeoutMs: 5000 });
+
+      expect(outcome).toMatchObject({ ok: false, reason: 'auth_failed' });
+    });
+  });
+
+  it('shared mode keeps sending the Bearer header even when the server would accept anonymous calls', async () => {
+    requireAuth = false;
+    const outcome = await searchKnowledge({ url, tokenEnv: TOKEN_ENV, query: 'q', limit: 5, timeoutMs: 5000 });
+
+    expect(outcome.ok).toBe(true);
+    expect(seen.authorization).toBe(`Bearer ${TOKEN_VALUE}`);
   });
 
   it('does not connect when the token env var is unset', async () => {

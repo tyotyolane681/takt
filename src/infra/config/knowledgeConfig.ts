@@ -66,3 +66,28 @@ export function isKnowledgeUrlApproved(url: string, approvedUrl: string | undefi
     return false;
   }
 }
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * True only when the parsed hostname is exactly localhost, 127.0.0.1 or ::1. `new URL` drops userinfo
+ * from `hostname` and normalizes IPv6 spellings, so `http://localhost@evil.example/` and
+ * `http://localhost.evil.example/` are not loopback.
+ */
+export function isLoopbackUrl(url: string): boolean {
+  try {
+    return LOOPBACK_HOSTNAMES.has(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether knowledge auto-search may run for this config. A token_env is required, except for a loopback
+ * url (a standalone local server needs no token). A non-loopback url without token_env is simply not enabled:
+ * global and project configs merge per field, so a single layer cannot be rejected at load time.
+ */
+export function isKnowledgeEnabled(config: KnowledgeConfig | undefined): config is KnowledgeConfig & { url: string } {
+  if (config === undefined || config.disabled === true || config.url === undefined) return false;
+  return config.tokenEnv !== undefined || isLoopbackUrl(config.url);
+}

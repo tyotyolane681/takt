@@ -238,7 +238,7 @@ export type ResolvedObservabilityConfig = Required<ObservabilityConfig>;
 export interface KnowledgeConfig {
   /** Streamable HTTP MCP endpoint of the knowledge server */
   url?: string;
-  /** Name of the environment variable holding the Bearer token */
+  /** Name of the environment variable holding the Bearer token. May be omitted only for a loopback url (standalone server). */
   tokenEnv?: string;
   /** Default scope used when saving knowledge */
   scope?: string;
