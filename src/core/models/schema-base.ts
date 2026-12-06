@@ -833,6 +833,14 @@ export const KnowledgeConfigSchema = z.object({
   limit: z.number().int().min(1).max(50).optional(),
   min_score: z.number().optional(),
   timeout_ms: z.number().int().positive().optional(),
+  capture: z.object({
+    enabled: z.boolean().optional(),
+    max_entries: z.number().int().positive().optional(),
+    max_report_chars: z.number().int().positive().optional(),
+    timeout_ms: z.number().int().positive().optional(),
+    provider: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+  }).strict().optional(),
 }).strict();
 
 /** Analytics config schema */

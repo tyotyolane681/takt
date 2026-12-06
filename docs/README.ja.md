@@ -508,6 +508,8 @@ takt knowledge setup --url http://127.0.0.1:18790/mcp
 
 トークンの値は設定に書かず、環境変数名だけを書きます。agent は追加の許可設定なしで `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を使えます（`.claude/settings.json` の許可ルールは不要）。TAKT が許可するのはこの 3 つだけで、`edit: false` の step も含みます。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` だけです。provider ごとの対応表は[ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照してください。詳しくは[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。
 
+**任意の capture（既定は無効）。** `knowledge.capture.enabled: true` にすると、run が成功で完了した後に TAKT が run のレポートを読み、新しい知見を最大 3 件（`knowledge.capture.max_entries`）`propose_knowledge` で保存します。成功した run ごとに AI 呼び出しが 1 回増え、失敗しても run の結果は変わらず、実行内容は `knowledge-capture.json` に記録されます（`takt knowledge status` にも要約が出ます）。まず小さな repo で試し、保存されたエントリを確かめてから広げてください。詳細は[設定 > Knowledge capture](configuration.ja.md#knowledge-captureknowledgecapture)を参照してください。
+
 ## カスタマイズ
 
 ### カスタム workflow

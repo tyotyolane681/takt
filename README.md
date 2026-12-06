@@ -546,6 +546,8 @@ takt knowledge setup --url http://127.0.0.1:18790/mcp
 
 The token value is never written to config; only the environment variable name is. Agents can then use `search_knowledge`, `propose_knowledge` and `deprecate_knowledge` without any extra permission setup (no `.claude/settings.json` allow rule needed): TAKT approves exactly these three tools, including in `edit: false` steps, and only `search_knowledge` for strict-readonly agents and report/status phases. See [Automatic tool approval](docs/configuration.md#automatic-tool-approval) for the per-provider support table. See [Configuration > Knowledge auto-search](docs/configuration.md#knowledge-auto-search-knowledge).
 
+**Optional capture (off by default).** Set `knowledge.capture.enabled: true` to have TAKT, after a successful run, read the run's reports and save up to 3 new entries (`knowledge.capture.max_entries`) with `propose_knowledge`. It costs one extra AI call per successful run, never changes the run result when it fails, and records what it did in `knowledge-capture.json` (also summarized by `takt knowledge status`). Try it on a small repository first and check the saved entries before enabling it widely. See [Configuration > Knowledge capture](docs/configuration.md#knowledge-capture-knowledgecapture).
+
 ## Customization
 
 ### Custom workflows
