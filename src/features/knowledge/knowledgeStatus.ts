@@ -5,6 +5,7 @@ import { getProjectConfigDir } from '../../infra/config/paths.js';
 import { isKnowledgeUrlApproved, isLoopbackUrl } from '../../infra/config/knowledgeConfig.js';
 import type { KnowledgeSearchFailureReason, searchKnowledge } from '../../infra/knowledge/knowledgeSearchClient.js';
 import { KNOWLEDGE_RECORD_FILE } from './prepareRunKnowledge.js';
+import { KNOWLEDGE_CAPTURE_RECORD_FILE } from './captureRunKnowledge.js';
 import { KNOWLEDGE_MCP_SERVER_NAME, resolveKnowledgeToolApproval } from './knowledgeToolApproval.js';
 
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -22,6 +23,13 @@ export interface KnowledgeLastRun {
   reason?: string;
 }
 
+export interface KnowledgeLastCapture {
+  runSlug: string;
+  status: string;
+  saved: number;
+  reason?: string;
+}
+
 export interface KnowledgeStatus {
   configured: boolean;
   urlOrigin?: string;
@@ -34,6 +42,9 @@ export interface KnowledgeStatus {
   /** git-knowledge tools agents may use without a per-tool prompt; empty when knowledge is not enabled and approved. */
   autoAllowedTools: readonly string[];
   lastRun?: KnowledgeLastRun;
+  /** `knowledge.capture.enabled` of the resolved config. */
+  captureEnabled: boolean;
+  lastCapture?: KnowledgeLastCapture;
 }
 
 export interface CollectKnowledgeStatusParams {
@@ -44,16 +55,35 @@ export interface CollectKnowledgeStatusParams {
   search: typeof searchKnowledge;
 }
 
-function readLastRun(projectCwd: string): KnowledgeLastRun | undefined {
+/** Newest `context/<recordFile>` across the project's runs, parsed. */
+function readLatestRecord(projectCwd: string, recordFile: string): { runSlug: string; record: Record<string, unknown> } | undefined {
   const runsDir = join(getProjectConfigDir(projectCwd), 'runs');
   if (!existsSync(runsDir)) return undefined;
   const latest = readdirSync(runsDir)
-    .map((runSlug) => ({ runSlug, file: join(runsDir, runSlug, 'context', KNOWLEDGE_RECORD_FILE) }))
+    .map((runSlug) => ({ runSlug, file: join(runsDir, runSlug, 'context', recordFile) }))
     .filter((entry) => existsSync(entry.file))
     .map((entry) => ({ ...entry, mtimeMs: statSync(entry.file).mtimeMs }))
     .sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
   if (latest === undefined) return undefined;
-  const record = JSON.parse(readFileSync(latest.file, 'utf-8')) as Record<string, unknown>;
+  return { runSlug: latest.runSlug, record: JSON.parse(readFileSync(latest.file, 'utf-8')) as Record<string, unknown> };
+}
+
+function readLastCapture(projectCwd: string): KnowledgeLastCapture | undefined {
+  const latest = readLatestRecord(projectCwd, KNOWLEDGE_CAPTURE_RECORD_FILE);
+  if (latest === undefined) return undefined;
+  const { record } = latest;
+  return {
+    runSlug: latest.runSlug,
+    status: String(record.status),
+    saved: Array.isArray(record.saved) ? record.saved.length : 0,
+    ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
+  };
+}
+
+function readLastRun(projectCwd: string): KnowledgeLastRun | undefined {
+  const latest = readLatestRecord(projectCwd, KNOWLEDGE_RECORD_FILE);
+  if (latest === undefined) return undefined;
+  const { record } = latest;
   return {
     runSlug: latest.runSlug,
     status: String(record.status),
@@ -67,9 +97,16 @@ function readLastRun(projectCwd: string): KnowledgeLastRun | undefined {
 export async function collectKnowledgeStatus(params: CollectKnowledgeStatusParams): Promise<KnowledgeStatus> {
   const { config } = params;
   const lastRun = readLastRun(params.projectCwd);
+  const lastCapture = readLastCapture(params.projectCwd);
+  const captureEnabled = config?.capture?.enabled === true;
   const autoAllowedTools = resolveKnowledgeToolApproval(config, params.approvedUrl)?.tools ?? [];
-  const withLastRun = <T extends object>(status: T): T & { autoAllowedTools: readonly string[]; lastRun?: KnowledgeLastRun } =>
-    ({ ...status, autoAllowedTools, ...(lastRun === undefined ? {} : { lastRun }) });
+  const withLastRun = <T extends object>(status: T) => ({
+    ...status,
+    autoAllowedTools,
+    captureEnabled,
+    ...(lastRun === undefined ? {} : { lastRun }),
+    ...(lastCapture === undefined ? {} : { lastCapture }),
+  });
 
   if (config === undefined) {
     return withLastRun({ configured: false, loopback: false, approved: false, connectivity: { state: 'not_checked', reason: 'not_configured' } });
@@ -126,6 +163,10 @@ export function formatKnowledgeStatusLines(status: KnowledgeStatus): string[] {
   lines.push(status.lastRun === undefined
     ? 'Last run record: none'
     : `Last run record: ${status.lastRun.runSlug} status=${status.lastRun.status} returned=${status.lastRun.returned} injected=${status.lastRun.injected}${status.lastRun.reason === undefined ? '' : ` reason=${status.lastRun.reason}`}`);
+  lines.push(`Capture: ${status.captureEnabled ? 'enabled' : 'disabled'}`);
+  lines.push(status.lastCapture === undefined
+    ? 'Last capture record: none'
+    : `Last capture record: ${status.lastCapture.runSlug} status=${status.lastCapture.status} saved=${status.lastCapture.saved}${status.lastCapture.reason === undefined ? '' : ` reason=${status.lastCapture.reason}`}`);
   if (status.lastRun?.reason === 'token_env_unset') {
     lines.push('Hint: runs started by a daemon or manager need the token environment variable in the daemon\'s own environment. Start the daemon from a shell where it is exported.');
   }

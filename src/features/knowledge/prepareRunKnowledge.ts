@@ -38,7 +38,11 @@ function normalizeRepoName(name: string): string | undefined {
   return normalized === '' ? undefined : normalized;
 }
 
-function buildSaveGuidance(params: PrepareRunKnowledgeParams, repoName: string): KnowledgeSaveGuidance {
+/** Values an agent must pass to `propose_knowledge` in this run. */
+export function buildSaveGuidance(
+  params: Pick<PrepareRunKnowledgeParams, 'config' | 'goalId' | 'runSlug'>,
+  repoName: string,
+): KnowledgeSaveGuidance {
   const normalized = normalizeRepoName(repoName);
   return {
     scope: params.config?.scope ?? (normalized === undefined ? undefined : `proj-${normalized}`),

@@ -255,6 +255,7 @@ describe('formatKnowledgeStatusLines', () => {
     approved: true,
     connectivity: { state: 'ok' },
     autoAllowedTools: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
+    captureEnabled: false,
   };
   const lines = (overrides: Partial<KnowledgeStatus> = {}) => formatKnowledgeStatusLines({ ...base, ...overrides });
   const tokenLine = (overrides: Partial<KnowledgeStatus> = {}) => lines(overrides).find((line) => line.startsWith('Token env:'));
@@ -306,6 +307,8 @@ describe('formatKnowledgeStatusLines', () => {
       'Auto-allowed agent tools: git-knowledge.search_knowledge, git-knowledge.propose_knowledge, git-knowledge.deprecate_knowledge (strict-readonly agents and report/status phases: search_knowledge only)',
       'Connectivity: failed (unreachable)',
       'Last run record: run-1 status=skipped returned=0 injected=0 reason=unreachable',
+      'Capture: disabled',
+      'Last capture record: none',
     ]);
     expect(lines({ autoAllowedTools: [], approved: false })).toContain('Auto-allowed agent tools: none');
   });
@@ -324,5 +327,108 @@ describe('formatKnowledgeStatusLines', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('knowledge capture status', () => {
+  let root: string;
+  const config = { url: URL_FULL, tokenEnv: TOKEN_ENV };
+  const okSearch = () => vi.fn<SearchFn>(async () => ({ ok: true, results: [] }));
+  const collect = (overrides: Partial<Parameters<typeof collectKnowledgeStatus>[0]> = {}) =>
+    collectKnowledgeStatus({ config, approvedUrl: APPROVED, projectCwd: root, search: okSearch(), ...overrides });
+
+  function writeCapture(runSlug: string, record: Record<string, unknown>, mtimeSec: number): void {
+    const dir = join(root, '.takt', 'runs', runSlug, 'context');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'knowledge-capture.json');
+    writeFileSync(file, JSON.stringify(record), 'utf-8');
+    utimesSync(file, mtimeSec, mtimeSec);
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'takt-knowledge-capture-status-'));
+    process.env[TOKEN_ENV] = TOKEN_VALUE;
+  });
+
+  afterEach(() => {
+    delete process.env[TOKEN_ENV];
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('reports capture disabled when the config has no capture block', async () => {
+    expect((await collect()).captureEnabled).toBe(false);
+  });
+
+  it('reports capture disabled for capture.enabled: false and enabled for true', async () => {
+    expect((await collect({ config: { ...config, capture: { enabled: false } } })).captureEnabled).toBe(false);
+    expect((await collect({ config: { ...config, capture: { enabled: true } } })).captureEnabled).toBe(true);
+  });
+
+  it('reports capture disabled when knowledge is not configured', async () => {
+    expect((await collect({ config: undefined, approvedUrl: undefined })).captureEnabled).toBe(false);
+  });
+
+  it('summarizes the most recent capture record: saved count and skip reason', async () => {
+    writeCapture('run-old', { status: 'completed', saved: [{ id: 'a', title: 'A' }] }, 1_000);
+    writeCapture('run-new', { status: 'skipped', reason: 'timeout', saved: [] }, 2_000);
+
+    const status = await collect();
+
+    expect(status.lastCapture).toEqual({ runSlug: 'run-new', status: 'skipped', saved: 0, reason: 'timeout' });
+  });
+
+  it('counts saved entries for a completed capture', async () => {
+    writeCapture('run-a', { status: 'completed', saved: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] }, 1_000);
+
+    expect((await collect()).lastCapture).toEqual({ runSlug: 'run-a', status: 'completed', saved: 2 });
+  });
+
+  it('has no last capture when no capture record exists, and does not mix up the search record', async () => {
+    const dir = join(root, '.takt', 'runs', 'run-x', 'context');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'knowledge-search.json'), JSON.stringify({ status: 'empty', returned: 0, injected: 0 }), 'utf-8');
+
+    const status = await collect();
+
+    expect(status.lastCapture).toBeUndefined();
+    expect(status.lastRun).toMatchObject({ runSlug: 'run-x' });
+  });
+
+  it('does not expose titles, reports or any token value through the status object', async () => {
+    writeCapture('run-a', { status: 'completed', saved: [{ id: 'a', title: 'SECRET-TITLE' }], note: TOKEN_VALUE }, 1_000);
+
+    expect(JSON.stringify((await collect()).lastCapture ?? null)).not.toContain('SECRET-TITLE');
+    expect(JSON.stringify(await collect())).not.toContain(TOKEN_VALUE);
+  });
+
+  describe('formatKnowledgeStatusLines', () => {
+    const base: KnowledgeStatus = {
+      configured: true,
+      urlOrigin: 'https://kb.example.com',
+      tokenEnv: TOKEN_ENV,
+      tokenEnvSet: true,
+      loopback: false,
+      approved: true,
+      connectivity: { state: 'ok' },
+      autoAllowedTools: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
+      captureEnabled: false,
+    };
+    const lines = (overrides: Partial<KnowledgeStatus> = {}) => formatKnowledgeStatusLines({ ...base, ...overrides });
+
+    it('prints Capture: disabled / enabled', () => {
+      expect(lines()).toContain('Capture: disabled');
+      expect(lines({ captureEnabled: true })).toContain('Capture: enabled');
+    });
+
+    it('prints "Last capture record: none" without a record', () => {
+      expect(lines()).toContain('Last capture record: none');
+    });
+
+    it('prints the run, status and saved count, and the reason when skipped', () => {
+      expect(lines({ lastCapture: { runSlug: 'run-1', status: 'completed', saved: 2 } }))
+        .toContain('Last capture record: run-1 status=completed saved=2');
+      expect(lines({ lastCapture: { runSlug: 'run-2', status: 'skipped', saved: 0, reason: 'agent_failed' } }))
+        .toContain('Last capture record: run-2 status=skipped saved=0 reason=agent_failed');
+    });
   });
 });

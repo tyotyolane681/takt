@@ -11,7 +11,10 @@ import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
 import { loadGlobalConfig } from '../../../infra/config/index.js';
 import { prepareRunKnowledge } from '../../knowledge/prepareRunKnowledge.js';
-import { resolveKnowledgeToolApproval } from '../../knowledge/knowledgeToolApproval.js';
+import { captureRunKnowledge } from '../../knowledge/captureRunKnowledge.js';
+import { executeAgent } from '../../../agents/agent-usecases.js';
+import { interpolateMcpEnv } from '../../../infra/config/runtime-provider/mcp-schema.js';
+import { KNOWLEDGE_MCP_SERVER_NAME, resolveKnowledgeToolApproval } from '../../knowledge/knowledgeToolApproval.js';
 import { searchKnowledge } from '../../../infra/knowledge/knowledgeSearchClient.js';
 import { resolveTaskRepositoryIdentityEnv } from '../../../infra/git/repository-env.js';
 import { getLabel } from '../../../shared/i18n/index.js';
@@ -705,6 +708,31 @@ async function executeWorkflowInternal(
         exceeded: eventBridge.state.exceededInfo != null,
         ...(eventBridge.state.exceededInfo ? { exceededInfo: eventBridge.state.exceededInfo } : {}),
       };
+      try {
+        const knowledgeServer = bootstrap.mcpAssignment?.servers?.[KNOWLEDGE_MCP_SERVER_NAME];
+        await captureRunKnowledge({
+          config: knowledgeConfig,
+          approvedUrl: knowledgeApprovedUrl,
+          runStatus: finalState.status,
+          projectCwd: options.projectCwd,
+          runSlug: bootstrap.runSlug,
+          goalId: options.goalId,
+          reportsDir: bootstrap.runPaths.reportsAbs,
+          contextDir: activeRun.runPaths.contextAbs,
+          provider: bootstrap.currentProvider!,
+          model: bootstrap.configuredModel,
+          mcpServers: knowledgeServer === undefined
+            ? undefined
+            : { [KNOWLEDGE_MCP_SERVER_NAME]: interpolateMcpEnv(knowledgeServer) },
+          execute: executeAgent,
+          out: (line) => bootstrap.out.info(line),
+          signal: executionControl.signal,
+          language: options.language,
+        });
+      } catch (captureError) {
+        // Capture is a best-effort post-process: it must never change the run result.
+        bootstrap.out.info(`Knowledge capture skipped (${captureError instanceof Error ? captureError.name : 'unknown_error'}); run result unchanged`);
+      }
       if (finalState.status === 'aborted') {
         const stagedAbort = eventBridge.getStagedAbort();
         if (stagedAbort === undefined) {
