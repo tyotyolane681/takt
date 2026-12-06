@@ -2234,7 +2234,7 @@ pipeline:
 # .takt/config.yaml または ~/.takt/config.yaml
 knowledge:
   url: https://knowledge.example.com/mcp
-  token_env: AI_KNOWLEDGE_TOKEN   # トークンを持つ環境変数の名前
+  token_env: AI_KNOWLEDGE_TOKEN   # トークンを持つ環境変数の名前。ループバックの url に限り省略できる
   scope: proj-myrepo              # 任意。保存時の既定 scope
   disabled: false                 # true なら url があっても検索しない
   limit: 5                        # 上位 N 件（既定 5）
@@ -2245,7 +2245,8 @@ knowledge:
 - トークンの値は設定に書けません。受け付けるのは環境変数名の `token_env` だけで、`token` などの未知のキーは拒否されます。
 - プロジェクト設定がグローバル設定にフィールド単位で優先します。
 - トークンを送るのは、**グローバル設定**が承認した origin だけです。有効な `url` の origin が `~/.takt/config.yaml` の `knowledge.url` の origin と一致しない場合は、環境変数を読まず、理由 `url_not_approved` で検索をスキップします。共有される `.takt/config.yaml` で `scope` や `limit` などは調整できますが、トークンの送信先は決められません。グローバルの `knowledge.url` がなく、プロジェクト設定だけの場合もスキップされます。
-- `knowledge` がない、`disabled: true`、または `url` / `token_env` が欠けている場合は何も実行せず、指示も変わりません。
+- `token_env` を省略できるのは、`url` がループバック（パースした hostname が `localhost`、`127.0.0.1`、`::1` のいずれかと完全に一致）のときだけです。`http://localhost@evil.example/` や `http://localhost.evil.example/` はループバックではありません。省略時は `Authorization` ヘッダーを送りません。上の送信先の承認は省略時も必要です。
+- `knowledge` がない、`disabled: true`、`url` がない、または非ループバックの url で `token_env` がない場合は何も実行せず、指示も変わりません。
 - クエリはタスクと repo 名から作ります。注入する抜粋には title、kind、scope、author_type、source、score が付きます。
 - 検索は失敗しても run を止めません。グローバル設定が承認していない送信先、環境変数の未設定、認証エラー、タイムアウト、接続不能、ツールエラー、不正な応答は記録して続行します。
 - 結果（status、件数、スキップ理由、注入した抜粋）は run の context ディレクトリの `knowledge-search.json` に記録します。URL は origin のみで、トークンは書きません。
@@ -2254,7 +2255,18 @@ knowledge:
 
 ### 導入手順
 
-AI_Knowledge の共有サーバーを起動します（`KNOWLEDGE_TOKEN` を設定し、必要なら `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST` も設定して `node dist/main.js`）。TAKT を実行するマシンに同じトークンを環境変数として設定し、次を実行します。
+**ローカル単独サーバー（トークンなし）。** `git-knowledge serve`（認証なし、ループバックのみ）を起動し、次を実行します。
+
+```bash
+takt knowledge setup --url http://127.0.0.1:18790/mcp
+takt knowledge status
+```
+
+グローバル設定には `knowledge.url` だけを書き（以前の `knowledge.token_env` があれば削除します）、`runtime.yaml` の `git-knowledge` には `Authorization` ヘッダーを付けません。非ループバックの url で `--token-env` を省略すると、理由を示してエラーにし、何も書きません。
+
+**共有サーバー（利用者ごとのトークン）への移り方。** サーバーを `serve --shared` で起動し、`token issue` で利用者ごとにトークンを発行します。保存者名はトークンの名前からサーバーが決め、自己申告は無視されます。各利用者は自分のトークンを自分の環境変数に入れ、`takt knowledge setup --url <url> --token-env <ENV>` を再実行します。デーモンや manager が手配した run は、あなたのシェルの環境を引き継ぎません。`takt knowledge status` の直近の run が `reason=token_env_unset` のときは、変数を export したシェルからデーモンを起動してください。トークンを会話やログに貼らないでください。
+
+**共有サーバー。** AI_Knowledge の共有サーバーを起動します（`KNOWLEDGE_TOKEN` を設定し、必要なら `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST` も設定して `node dist/main.js`）。TAKT を実行するマシンに同じトークンを環境変数として設定し、次を実行します。
 
 ```bash
 export AI_KNOWLEDGE_TOKEN='<トークン>'
@@ -2264,22 +2276,22 @@ takt knowledge status
 
 `takt knowledge setup` は次を書きます。既存のキーとコメントは残し、再実行しても重複しません。
 
-1. `~/.takt/config.yaml`（または `$TAKT_CONFIG_DIR/config.yaml`）: `knowledge.url` と `knowledge.token_env`。トークンの送信先の承認になります。
+1. `~/.takt/config.yaml`（または `$TAKT_CONFIG_DIR/config.yaml`）: `knowledge.url`、`--token-env` を指定したときは `knowledge.token_env` も。送信先の承認になります。
 2. プロジェクトの `.takt/config.yaml`: `--scope` を指定したときだけ `knowledge.scope`。
-3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}` と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。TAKT はこれらのツールを自動で許可します（[ツールの自動許可](#ツールの自動許可)を参照）。
+3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}`（`--token-env` を省略したときは付けません）と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。TAKT はこれらのツールを自動で許可します（[ツールの自動許可](#ツールの自動許可)を参照）。
 
-トークンの値は書かず、表示もしません。https でない URL は警告します（`localhost`、`127.0.0.1`、`[::1]` を除く）。`--dry-run` は書き込まずに内容を表示します。
+トークンの値は書かず、表示もしません。https でない URL は警告します（ループバックの URL を除く）。`--dry-run` は書き込まずに内容を表示します。
 
 ### ツールの自動許可
 
-knowledge が有効（`knowledge` が設定されている、`disabled` が `true` でない、`url` と `token_env` がある、url が**グローバル設定**で承認済み）のとき、TAKT は次の `git-knowledge` の MCP ツールも agent に許可します。ツールごとの許可確認で止まることはなく、暫定回避の `.claude/settings.json`（`"permissions": {"allow": ["mcp__git-knowledge"]}`）も不要です。
+knowledge が有効（`knowledge` が設定されている、`disabled` が `true` でない、`url` がある、`token_env` があるか url がループバック、url が**グローバル設定**で承認済み）のとき、TAKT は次の `git-knowledge` の MCP ツールも agent に許可します。ツールごとの許可確認で止まることはなく、暫定回避の `.claude/settings.json`（`"permissions": {"allow": ["mcp__git-knowledge"]}`）も不要です。
 
 - 許可するのは `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` の 3 つだけです。`review_knowledge`、他の MCP サーバー、他の組み込みツールは許可しません。
 - 通常 step の Phase 1 では、`edit: false` の step や `permission_mode: readonly` に解決された step も含め、3 つのツールを許可します。`edit: false` と `permission_mode: readonly` はリポジトリのファイル編集とシェル書き込みを防ぐ設定です。knowledge のツールの保存先は外部のナレッジ DB なので、どちらもツールの許可を狭めません。ファイル編集とシェル書き込みの制限は変わりません。
 - `codex` と `opencode` で、`readonly` に解決された `edit: false` の step が実際に保存できるかは、実際のサーバーでは未確認です。provider が `readonly` で MCP ツールを拒否する場合は、その拒否が従来どおり適用されます（下の Copilot の行を参照）。
 - `strict-readonly` の内部 agent と report / status フェーズ（Phase 2 と 3）では `search_knowledge` だけを許可します。`propose_knowledge` と `deprecate_knowledge` は許可しません。
 - 許可は step がすでに許可しているものに追加します。step の `allowed_tools` は狭めません。利用者が拒否しているツール（たとえば `provider_options.claude.permissions.deny`）は拒否のままです。
-- 上の条件を満たさない場合（`knowledge` がない、`disabled: true`、グローバル設定が承認していない url）は何も許可しません。`git-knowledge` サーバーを持たない step にも許可しません。
+- 上の条件を満たさない場合（`knowledge` がない、`disabled: true`、非ループバックの url で `token_env` がない、グローバル設定が承認していない url）は何も許可しません。`git-knowledge` サーバーを持たない step にも許可しません。
 
 `takt knowledge status` は許可するツールを `Auto-allowed agent tools` に表示します。各 run は `knowledge-search.json` の `auto_allowed_tools`（`full` は 3 つのツール、`readonly` は `strict-readonly` の agent と Phase 2/3 用の検索のみのツール）に同じ内容を記録します。
 

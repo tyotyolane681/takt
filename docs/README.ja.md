@@ -498,6 +498,14 @@ takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOW
 takt knowledge status
 ```
 
+認証なしのローカル単独サーバー（`git-knowledge serve`）では、`--token-env` を省略できます（ループバックの URL のみ）。
+
+```bash
+takt knowledge setup --url http://127.0.0.1:18790/mcp
+```
+
+`--token-env` を省略できるのは URL が `localhost`、`127.0.0.1`、`::1` のときだけです。それ以外の URL で省略するとエラーになり、何も書きません。共有サーバー（`serve --shared`、`token issue` で利用者ごとに発行したトークン）へ移るときは、自分のトークンを自分の環境変数に入れ、`--token-env` を付けて `takt knowledge setup` を再実行します。デーモンや manager が手配した run には、デーモンの環境にその変数が必要です。変数を export したシェルからデーモンを起動してください。トークンを会話やログに貼らないでください。
+
 トークンの値は設定に書かず、環境変数名だけを書きます。agent は追加の許可設定なしで `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を使えます（`.claude/settings.json` の許可ルールは不要）。TAKT が許可するのはこの 3 つだけで、`edit: false` の step も含みます。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` だけです。provider ごとの対応表は[ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照してください。詳しくは[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。
 
 ## カスタマイズ

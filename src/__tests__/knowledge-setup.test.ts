@@ -8,6 +8,7 @@ import { setupKnowledge } from '../features/knowledge/knowledgeSetup.js';
 const TOKEN_ENV = 'TAKT_TEST_SETUP_KB_TOKEN';
 const TOKEN_VALUE = 'sekret-setup-8c41';
 const URL_HTTPS = 'https://kb.example.com/mcp';
+const URL_LOOPBACK = 'http://127.0.0.1:18790/mcp';
 
 type Yaml = ReturnType<typeof parse>;
 
@@ -168,6 +169,129 @@ describe('setupKnowledge', () => {
     expect(readYaml(globalConfigPath).knowledge.token_env).toBe('OTHER_KB_TOKEN');
     expect(readYaml(runtimePath()).mcp.servers['git-knowledge'].headers).toEqual({
       Authorization: 'Bearer ${OTHER_KB_TOKEN}',
+    });
+  });
+
+  describe('--token-env omitted (standalone loopback server)', () => {
+    const runStandalone = (overrides: Partial<Parameters<typeof setupKnowledge>[0]> = {}) =>
+      run({ url: URL_LOOPBACK, tokenEnv: undefined, ...overrides });
+
+    it.each([
+      'http://127.0.0.1:18790/mcp',
+      'http://localhost:18790/mcp',
+      'http://[::1]:18790/mcp',
+    ])('writes only the url to the global config for %s', (url) => {
+      runStandalone({ url });
+
+      const knowledge = readYaml(globalConfigPath).knowledge;
+      expect(knowledge).toEqual({ url });
+      expect(knowledge).not.toHaveProperty('token_env');
+    });
+
+    it('reports only knowledge.url as written for the global config', () => {
+      const result = runStandalone();
+
+      expect(result.changes.find((change) => change.file === globalConfigPath)?.keys).toEqual(['knowledge.url']);
+    });
+
+    it('registers git-knowledge in runtime.yaml without an Authorization header', () => {
+      runStandalone();
+
+      const mcp = readYaml(runtimePath()).mcp;
+      const server = mcp.servers['git-knowledge'];
+      expect(server.type).toBe('http');
+      expect(server.url).toBe(URL_LOOPBACK);
+      expect(Object.keys(server).sort()).toEqual(['guidance', 'type', 'url']);
+      expect(mcp.defaults.servers).toEqual(['git-knowledge']);
+      expect(readFileSync(runtimePath(), 'utf-8')).not.toContain('Authorization');
+      expect(readFileSync(runtimePath(), 'utf-8')).not.toContain('Bearer');
+    });
+
+    it('does not warn about clear-text tokens because no token is sent', () => {
+      expect(runStandalone().warnings).toEqual([]);
+    });
+
+    it('is idempotent: a second run changes nothing and reports no changes', () => {
+      runStandalone({ scope: 'proj-demo' });
+      const first = {
+        global: readFileSync(globalConfigPath, 'utf-8'),
+        runtime: readFileSync(runtimePath(), 'utf-8'),
+        project: readFileSync(projectConfigPath(), 'utf-8'),
+      };
+
+      const second = runStandalone({ scope: 'proj-demo' });
+
+      expect(second.changes).toEqual([]);
+      expect(readFileSync(globalConfigPath, 'utf-8')).toBe(first.global);
+      expect(readFileSync(runtimePath(), 'utf-8')).toBe(first.runtime);
+      expect(readFileSync(projectConfigPath(), 'utf-8')).toBe(first.project);
+    });
+
+    it('keeps existing config keys and comments', () => {
+      writeFileSync(globalConfigPath, '# global header\nlanguage: ja # keep lang\nknowledge:\n  limit: 3 # keep limit\n', 'utf-8');
+
+      runStandalone();
+
+      const global = readFileSync(globalConfigPath, 'utf-8');
+      expect(global).toContain('# global header');
+      expect(global).toContain('# keep lang');
+      expect(global).toContain('# keep limit');
+      expect(readYaml(globalConfigPath)).toMatchObject({ language: 'ja', knowledge: { url: URL_LOOPBACK, limit: 3 } });
+    });
+
+    it('drops a previous token_env from the global config and the Authorization header from runtime.yaml', () => {
+      run({ url: URL_LOOPBACK, tokenEnv: 'OLD_TOKEN' });
+      expect(readYaml(globalConfigPath).knowledge.token_env).toBe('OLD_TOKEN');
+
+      runStandalone();
+
+      expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_LOOPBACK });
+      expect(readYaml(runtimePath()).mcp.servers['git-knowledge']).not.toHaveProperty('headers');
+    });
+
+    it('moves from standalone to shared: re-running with --token-env adds token_env and the header', () => {
+      runStandalone();
+      run({ url: URL_LOOPBACK, tokenEnv: TOKEN_ENV });
+
+      expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_LOOPBACK, token_env: TOKEN_ENV });
+      expect(readYaml(runtimePath()).mcp.servers['git-knowledge'].headers).toEqual({
+        Authorization: `Bearer \${${TOKEN_ENV}}`,
+      });
+    });
+
+    it('--dry-run reports the changes and writes no file', () => {
+      const result = runStandalone({ dryRun: true });
+
+      expect(result.changes.map((change) => change.file)).toEqual(expect.arrayContaining([globalConfigPath, runtimePath()]));
+      expect(existsSync(globalConfigPath)).toBe(false);
+      expect(existsSync(runtimePath())).toBe(false);
+    });
+  });
+
+  describe('--token-env omitted on a non-loopback url is rejected and writes nothing', () => {
+    it.each([
+      ['https remote host', 'https://kb.example.com/mcp'],
+      ['http remote host', 'http://kb.example.com/mcp'],
+      ['userinfo that names localhost', 'http://localhost@evil.example/mcp'],
+      ['a domain that starts with localhost', 'http://localhost.evil.example/mcp'],
+      ['a domain that starts with 127.0.0.1', 'http://127.0.0.1.evil.example/mcp'],
+      ['a private network address', 'http://192.168.0.10:18790/mcp'],
+    ])('%s', (_label, url) => {
+      expect(() => run({ url, tokenEnv: undefined, scope: 'proj-demo' })).toThrow(/loopback|token/i);
+
+      expect(existsSync(globalConfigPath)).toBe(false);
+      expect(existsSync(projectConfigPath())).toBe(false);
+      expect(existsSync(runtimePath())).toBe(false);
+    });
+
+    it('leaves existing files byte-for-byte unchanged', () => {
+      writeFileSync(globalConfigPath, '# keep\nlanguage: en\n', 'utf-8');
+      writeFileSync(runtimePath(), '# keep runtime\nversion: 1\n', 'utf-8');
+
+      expect(() => run({ tokenEnv: undefined })).toThrow();
+
+      expect(readFileSync(globalConfigPath, 'utf-8')).toBe('# keep\nlanguage: en\n');
+      expect(readFileSync(runtimePath(), 'utf-8')).toBe('# keep runtime\nversion: 1\n');
     });
   });
 

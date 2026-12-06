@@ -6,6 +6,7 @@ import {
 
 const URL_FULL = 'https://kb.example.com/mcp?key=q#frag';
 const APPROVED = 'https://kb.example.com/mcp';
+const LOOPBACK = 'http://127.0.0.1:18790/mcp';
 const config = { url: URL_FULL, tokenEnv: 'TAKT_TEST_APPROVAL_TOKEN' };
 
 describe('resolveKnowledgeToolApproval', () => {
@@ -34,7 +35,12 @@ describe('resolveKnowledgeToolApproval', () => {
     ['url not approved (global url unset)', config, undefined],
     ['url not approved (global url is another origin)', config, 'https://other.example.com/mcp'],
     ['config without url', { tokenEnv: config.tokenEnv }, APPROVED],
-    ['config without token_env', { url: URL_FULL }, APPROVED],
+    ['config without token_env on a non-loopback url', { url: URL_FULL }, APPROVED],
+    ['userinfo that names localhost without token_env', { url: 'http://localhost@evil.example/mcp' }, 'http://localhost@evil.example/mcp'],
+    ['a localhost-prefixed domain without token_env', { url: 'http://localhost.evil.example/mcp' }, 'http://localhost.evil.example/mcp'],
+    ['loopback without token_env but no global approval', { url: LOOPBACK }, undefined],
+    ['loopback without token_env but approved origin has another port', { url: LOOPBACK }, 'http://127.0.0.1:18791/mcp'],
+    ['loopback without token_env and disabled: true', { url: LOOPBACK, disabled: true }, LOOPBACK],
   ])('grants nothing for %s', (_label, cfg, approvedUrl) => {
     expect(resolveKnowledgeToolApproval(cfg, approvedUrl)).toBeUndefined();
   });
@@ -44,5 +50,24 @@ describe('resolveKnowledgeToolApproval', () => {
 
     expect(serialized).not.toContain('kb.example.com');
     expect(serialized).not.toContain('TAKT_TEST_APPROVAL_TOKEN');
+  });
+
+  describe('loopback url without token_env (standalone local server)', () => {
+    it.each([
+      'http://127.0.0.1:18790/mcp',
+      'http://localhost:18790/mcp',
+      'http://[::1]:18790/mcp',
+    ])('approves the same three tools and the search-only subset for %s', (url) => {
+      expect(resolveKnowledgeToolApproval({ url }, url)).toEqual({
+        serverName: 'git-knowledge',
+        tools: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
+        readonlyTools: ['search_knowledge'],
+      });
+    });
+  });
+
+  it('keeps approving a non-loopback url that has token_env (shared mode)', () => {
+    expect(resolveKnowledgeToolApproval({ url: 'https://kb.example.com/mcp', tokenEnv: 'X_TOKEN' }, APPROVED)?.tools)
+      .toHaveLength(3);
   });
 });

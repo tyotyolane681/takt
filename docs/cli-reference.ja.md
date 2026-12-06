@@ -768,6 +768,9 @@ takt telemetry disable
 # サーバーを承認し、既定 scope を設定し、.takt/runtime.yaml に MCP サーバーを登録する
 takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
 
+# ローカル単独サーバー（ループバックの URL のみ）: --token-env を省略できる
+takt knowledge setup --url http://127.0.0.1:18790/mcp
+
 # 書き込まずに、書く内容を表示する
 takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --dry-run
 
@@ -777,12 +780,12 @@ takt knowledge status
 
 | オプション（`setup`） | 説明 |
 |----------------------|------|
-| `--url <url>` | ナレッジサーバーの MCP URL（必須）。https でない URL は警告（localhost を除く） |
-| `--token-env <name>` | トークンを持つ環境変数の名前（必須）。値は書かず、表示もしない |
+| `--url <url>` | ナレッジサーバーの MCP URL（必須）。https でない URL は警告（ループバックの URL を除く） |
+| `--token-env <name>` | トークンを持つ環境変数の名前（`--url` がループバック（`localhost`、`127.0.0.1`、`::1`）のとき以外は必須）。省略すると `token_env` も `Authorization` ヘッダーも書かない。非ループバックで省略するとエラーで、何も書かない。値は書かず、表示もしない |
 | `--scope <scope>` | 既定の scope。プロジェクトの `.takt/config.yaml` に書く |
 | `--dry-run` | 書き込まずに、書くファイルとキーを表示する |
 
-`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されているときだけ検索を送ります。トークンは表示しません。あわせて `Auto-allowed agent tools` に、TAKT が agent に許可する `git-knowledge` のツール（`search_knowledge`、`propose_knowledge`、`deprecate_knowledge`。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` のみ）を表示します。knowledge が無効、または url が未承認なら `none` です。`takt knowledge setup` を済ませていれば、`.claude/settings.json` の許可ルールは不要です（[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照）。
+`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されている（または URL がループバックで `token_env` がなく、`Token env: (none, loopback)` と表示される）ときだけ検索を送ります。トークンは表示しません。直近の run の記録が `reason=token_env_unset` のときは、デーモンや manager が手配した run にはデーモンの環境にトークンの環境変数が必要なので、変数を export したシェルからデーモンを起動するよう案内を表示します。あわせて `Auto-allowed agent tools` に、TAKT が agent に許可する `git-knowledge` のツール（`search_knowledge`、`propose_knowledge`、`deprecate_knowledge`。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` のみ）を表示します。knowledge が無効、または url が未承認なら `none` です。`takt knowledge setup` を済ませていれば、`.claude/settings.json` の許可ルールは不要です（[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照）。
 
 ### takt resume
 

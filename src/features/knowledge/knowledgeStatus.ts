@@ -2,10 +2,10 @@ import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { KnowledgeConfig } from '../../core/models/config-types.js';
 import { getProjectConfigDir } from '../../infra/config/paths.js';
-import { isKnowledgeUrlApproved } from '../../infra/config/knowledgeConfig.js';
+import { isKnowledgeUrlApproved, isLoopbackUrl } from '../../infra/config/knowledgeConfig.js';
 import type { KnowledgeSearchFailureReason, searchKnowledge } from '../../infra/knowledge/knowledgeSearchClient.js';
 import { KNOWLEDGE_RECORD_FILE } from './prepareRunKnowledge.js';
-import { resolveKnowledgeToolApproval } from './knowledgeToolApproval.js';
+import { KNOWLEDGE_MCP_SERVER_NAME, resolveKnowledgeToolApproval } from './knowledgeToolApproval.js';
 
 const DEFAULT_TIMEOUT_MS = 5000;
 
@@ -27,6 +27,8 @@ export interface KnowledgeStatus {
   urlOrigin?: string;
   tokenEnv?: string;
   tokenEnvSet?: boolean;
+  /** True when the url is loopback (a standalone server may run without token_env). */
+  loopback: boolean;
   approved: boolean;
   connectivity: KnowledgeConnectivity;
   /** git-knowledge tools agents may use without a per-tool prompt; empty when knowledge is not enabled and approved. */
@@ -70,7 +72,7 @@ export async function collectKnowledgeStatus(params: CollectKnowledgeStatusParam
     ({ ...status, autoAllowedTools, ...(lastRun === undefined ? {} : { lastRun }) });
 
   if (config === undefined) {
-    return withLastRun({ configured: false, approved: false, connectivity: { state: 'not_checked', reason: 'not_configured' } });
+    return withLastRun({ configured: false, loopback: false, approved: false, connectivity: { state: 'not_checked', reason: 'not_configured' } });
   }
   const approved = config.url !== undefined && isKnowledgeUrlApproved(config.url, params.approvedUrl);
   const tokenEnvSet = config.tokenEnv === undefined ? undefined : (process.env[config.tokenEnv] ?? '') !== '';
@@ -79,16 +81,17 @@ export async function collectKnowledgeStatus(params: CollectKnowledgeStatusParam
     ...(config.url === undefined ? {} : { urlOrigin: new URL(config.url).origin }),
     ...(config.tokenEnv === undefined ? {} : { tokenEnv: config.tokenEnv }),
     ...(tokenEnvSet === undefined ? {} : { tokenEnvSet }),
+    loopback: config.url !== undefined && isLoopbackUrl(config.url),
     approved,
   };
 
-  if (config.url === undefined || config.tokenEnv === undefined) {
+  if (config.url === undefined || (config.tokenEnv === undefined && !base.loopback)) {
     return withLastRun({ ...base, connectivity: { state: 'not_checked', reason: 'not_configured' } });
   }
   if (!approved) {
     return withLastRun({ ...base, connectivity: { state: 'not_checked', reason: 'url_not_approved' } });
   }
-  if (!tokenEnvSet) {
+  if (tokenEnvSet === false) {
     return withLastRun({ ...base, connectivity: { state: 'not_checked', reason: 'token_env_unset' } });
   }
   const outcome = await params.search({
@@ -102,4 +105,29 @@ export async function collectKnowledgeStatus(params: CollectKnowledgeStatusParam
     ...base,
     connectivity: outcome.ok ? { state: 'ok' } : { state: 'failed', reason: outcome.reason },
   });
+}
+
+/** Lines `takt knowledge status` prints for a configured knowledge setup (from the server line to the daemon hint). */
+export function formatKnowledgeStatusLines(status: KnowledgeStatus): string[] {
+  const lines = [`Server: ${status.urlOrigin ?? '(url not set)'}`];
+  if (status.tokenEnv !== undefined) {
+    lines.push(`Token env: ${status.tokenEnv} (${status.tokenEnvSet === true ? 'set' : 'not set'})`);
+  } else if (status.loopback) {
+    lines.push('Token env: (none, loopback)');
+  } else {
+    lines.push('Token env: (not set) - a token_env is required unless the url is loopback, so knowledge is not enabled');
+  }
+  lines.push(`Approved by global config: ${status.approved ? 'yes' : 'no'}`);
+  lines.push(status.autoAllowedTools.length === 0
+    ? 'Auto-allowed agent tools: none'
+    : `Auto-allowed agent tools: ${status.autoAllowedTools.map((tool) => `${KNOWLEDGE_MCP_SERVER_NAME}.${tool}`).join(', ')} (strict-readonly agents and report/status phases: search_knowledge only)`);
+  const { connectivity } = status;
+  lines.push(`Connectivity: ${connectivity.state === 'ok' ? 'ok' : `${connectivity.state} (${connectivity.reason})`}`);
+  lines.push(status.lastRun === undefined
+    ? 'Last run record: none'
+    : `Last run record: ${status.lastRun.runSlug} status=${status.lastRun.status} returned=${status.lastRun.returned} injected=${status.lastRun.injected}${status.lastRun.reason === undefined ? '' : ` reason=${status.lastRun.reason}`}`);
+  if (status.lastRun?.reason === 'token_env_unset') {
+    lines.push('Hint: runs started by a daemon or manager need the token environment variable in the daemon\'s own environment. Start the daemon from a shell where it is exported.');
+  }
+  return lines;
 }

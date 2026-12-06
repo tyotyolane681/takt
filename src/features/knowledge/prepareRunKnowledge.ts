@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { KnowledgeConfig } from '../../core/models/config-types.js';
 import type { RunKnowledgeContext, KnowledgeSaveGuidance } from '../../core/workflow/instruction/knowledge-context.js';
-import { isKnowledgeUrlApproved } from '../../infra/config/knowledgeConfig.js';
+import { isKnowledgeEnabled, isKnowledgeUrlApproved } from '../../infra/config/knowledgeConfig.js';
 import { resolveKnowledgeToolApproval } from './knowledgeToolApproval.js';
 import type { searchKnowledge } from '../../infra/knowledge/knowledgeSearchClient.js';
 
@@ -54,7 +54,7 @@ function buildSaveGuidance(params: PrepareRunKnowledgeParams, repoName: string):
  */
 export async function prepareRunKnowledge(params: PrepareRunKnowledgeParams): Promise<RunKnowledgeContext | undefined> {
   const { config } = params;
-  if (config === undefined || config.disabled === true || config.url === undefined || config.tokenEnv === undefined) {
+  if (!isKnowledgeEnabled(config)) {
     return undefined;
   }
 
