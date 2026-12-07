@@ -776,6 +776,9 @@ takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOW
 
 # 設定、トークン環境変数の有無、承認状態、agent に自動許可するツール、疎通、直近の run の記録を表示する
 takt knowledge status
+
+# 直近 10 回の代わりに直近 5 回の run を集計する
+takt knowledge status --runs 5
 ```
 
 | オプション（`setup`） | 説明 |
@@ -785,7 +788,11 @@ takt knowledge status
 | `--scope <scope>` | 既定の scope。プロジェクトの `.takt/config.yaml` に書く |
 | `--dry-run` | 書き込まずに、書くファイルとキーを表示する |
 
-`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されている（または URL がループバックで `token_env` がなく、`Token env: (none, loopback)` と表示される）ときだけ検索を送ります。トークンは表示しません。直近の run の記録が `reason=token_env_unset` のときは、デーモンや manager が手配した run にはデーモンの環境にトークンの環境変数が必要なので、変数を export したシェルからデーモンを起動するよう案内を表示します。あわせて `Capture: enabled|disabled`（`knowledge.capture.enabled`）と、直近の `knowledge-capture.json` による `Last capture record: <run> status=<completed|skipped> saved=<N> [reason=<理由>]`（なければ `none`）も表示します（[設定 > Knowledge capture](./configuration.ja.md#knowledge-captureknowledgecapture)）。また `Auto-allowed agent tools` に、TAKT が agent に許可する `git-knowledge` のツール（`search_knowledge`、`propose_knowledge`、`deprecate_knowledge`。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` のみ）を表示します。knowledge が無効、または url が未承認なら `none` です。`takt knowledge setup` を済ませていれば、`.claude/settings.json` の許可ルールは不要です（[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照）。
+| オプション（`status`） | 説明 |
+|----------------------|------|
+| `--runs <N>` | 集計する直近の run の数（run ディレクトリ名の降順。名前は時刻で始まります）。正の整数で、既定は 10 |
+
+`status` は、URL がグローバル設定で承認済みで、トークンの環境変数が設定されている（または URL がループバックで `token_env` がなく、`Token env: (none, loopback)` と表示される）ときだけ検索を送ります。トークンは表示しません。直近の run の記録が `reason=token_env_unset` のときは、デーモンや manager が手配した run にはデーモンの環境にトークンの環境変数が必要なので、変数を export したシェルからデーモンを起動するよう案内を表示します。続いて、直近 `--runs` 回の run の集計を表示します。集計の元は各 run の `context/knowledge-search.json` と `knowledge-capture.json` だけです。`Search summary`（`ran`: 検索の記録がある run の数、`injected`: status が `injected` の run の数、`injected_total` と、記録のある run あたりの `injected_avg`、`no_record`: 読める記録のない run の数）、`Search skip reasons`、`Capture summary`（`ran`、`saved_total`、`skipped_candidates`: agent が保存を見送った候補の数、`no_record`）、`Capture skip reasons` を出します。記録がない、または JSON が壊れている run は `no_record` に数え、エラーにはしません。表示するのは件数と理由コードだけで、トークン、エラー本文、抜粋、タイトル、候補の本文は表示しません。検索の記録がある run の過半数が `token_env_unset` でスキップされているときは、同じ案内を集計と一緒に表示します。あわせて `Capture: enabled|disabled`（`knowledge.capture.enabled`）と、直近の `knowledge-capture.json` による `Last capture record: <run> status=<completed|skipped> saved=<N> [reason=<理由>]`（なければ `none`）も表示します（[設定 > Knowledge capture](./configuration.ja.md#knowledge-captureknowledgecapture)）。また `Auto-allowed agent tools` に、TAKT が agent に許可する `git-knowledge` のツール（`search_knowledge`、`propose_knowledge`、`deprecate_knowledge`。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` のみ）を表示します。knowledge が無効、または url が未承認なら `none` です。`takt knowledge setup` を済ませていれば、`.claude/settings.json` の許可ルールは不要です（[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照）。
 
 ### takt resume
 

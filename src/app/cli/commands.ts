@@ -52,6 +52,13 @@ export function parseMergeConcurrency(value: string): number {
   return concurrency;
 }
 
+export function parseRunsCount(value: string): number {
+  if (!/^\d+$/u.test(value)) throw new InvalidArgumentError('Runs must be a positive integer');
+  const runs = Number(value);
+  if (!Number.isSafeInteger(runs) || runs < 1) throw new InvalidArgumentError('Runs must be a positive integer');
+  return runs;
+}
+
 function parseMergeArgument(value: string): number | string {
   if (/^\d+$/u.test(value)) return parsePullRequestNumber(value);
   if (value.trim().length === 0) throw new InvalidArgumentError('PR selection text must not be empty');
@@ -802,8 +809,9 @@ knowledge
 
 knowledge
   .command('status')
-  .description('Show knowledge settings, token environment variable, approval, connectivity, and the latest run record')
-  .action(async () => {
+  .description('Show knowledge settings, token environment variable, approval, connectivity, the latest run record, and a summary of recent runs')
+  .option('--runs <N>', 'Number of newest runs the summary covers (default: 10)', parseRunsCount)
+  .action(async (opts: { runs?: number }) => {
     const { getCliExecutionContext } = await import('./initialization.js');
     const { resolveConfigValues } = await import('../../infra/config/resolveConfigValue.js');
     const { loadGlobalConfig } = await import('../../infra/config/index.js');
@@ -816,6 +824,7 @@ knowledge
       approvedUrl: loadGlobalConfig().knowledge?.url,
       projectCwd: cwd,
       search: searchKnowledge,
+      runs: opts.runs,
     });
     if (!status.configured) {
       info('Knowledge: not configured (run "takt knowledge setup --url <url> [--token-env <ENV>]"; --token-env may be omitted only for a loopback url)');
