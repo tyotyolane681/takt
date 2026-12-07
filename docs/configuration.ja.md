@@ -2226,6 +2226,123 @@ pipeline:
 | `--auto-strategy <strategy>` | auto routing の strategy を上書き（`cost` \| `balanced` \| `performance`） |
 | `-q, --quiet` | 最小出力モード（AI 出力を抑制） |
 
+## Knowledge 自動検索（`knowledge`）
+
+`knowledge` を設定すると、TAKT は run 開始時に AI_Knowledge サーバーの MCP ツール `search_knowledge` を 1 回呼び、上位の結果を全 workflow の各 step の Phase 1 指示へ注入します。workflow の変更は不要です。結果はプロンプトのテキストとして注入するため、provider に依存せず動きます。
+
+```yaml
+# .takt/config.yaml または ~/.takt/config.yaml
+knowledge:
+  url: https://knowledge.example.com/mcp
+  token_env: AI_KNOWLEDGE_TOKEN   # トークンを持つ環境変数の名前。ループバックの url に限り省略できる
+  scope: proj-myrepo              # 任意。保存時の既定 scope
+  disabled: false                 # true なら url があっても検索しない
+  limit: 5                        # 上位 N 件（既定 5）
+  min_score: 0                    # score > min_score の結果だけ注入（既定 0）
+  timeout_ms: 5000                # 既定 5000
+  capture:                        # 任意。下の「Knowledge capture」を参照。既定は無効
+    enabled: false
+    max_entries: 3                # 1 回の run で保存する最大件数（既定 3）
+    max_report_chars: 20000       # capture agent に渡すレポートの合計文字数（既定 20000）
+    timeout_ms: 120000            # capture agent の時間制限（既定 120000）
+    provider: claude-headless     # 任意。省略すると run の provider
+    model: sonnet                 # 任意。省略すると run の model（provider が run と同じときだけ）
+```
+
+- トークンの値は設定に書けません。受け付けるのは環境変数名の `token_env` だけで、`token` などの未知のキーは拒否されます。
+- プロジェクト設定がグローバル設定にフィールド単位で優先します。
+- トークンを送るのは、**グローバル設定**が承認した origin だけです。有効な `url` の origin が `~/.takt/config.yaml` の `knowledge.url` の origin と一致しない場合は、環境変数を読まず、理由 `url_not_approved` で検索をスキップします。共有される `.takt/config.yaml` で `scope` や `limit` などは調整できますが、トークンの送信先は決められません。グローバルの `knowledge.url` がなく、プロジェクト設定だけの場合もスキップされます。
+- `token_env` を省略できるのは、`url` がループバック（パースした hostname が `localhost`、`127.0.0.1`、`::1` のいずれかと完全に一致）のときだけです。`http://localhost@evil.example/` や `http://localhost.evil.example/` はループバックではありません。省略時は `Authorization` ヘッダーを送りません。上の送信先の承認は省略時も必要です。
+- `knowledge` がない、`disabled: true`、`url` がない、または非ループバックの url で `token_env` がない場合は何も実行せず、指示も変わりません。
+- クエリはタスクと repo 名から作ります。注入する抜粋には title、kind、scope、author_type、source、score が付きます。
+- 検索は失敗しても run を止めません。グローバル設定が承認していない送信先、環境変数の未設定、認証エラー、タイムアウト、接続不能、ツールエラー、不正な応答は記録して続行します。
+- 結果（status、件数、スキップ理由、注入した抜粋）は run の context ディレクトリの `knowledge-search.json` に記録します。URL は origin のみで、トークンは書きません。
+- 指示には保存方法も含まれます。scope は設定の `scope`、なければ `proj-<正規化した repo 名>`。`author_type` は `ai`。`source` は goal ID があればそれ、なければ run slug です。
+- `takt prompt` のプレビューはサーバーを呼ばず、knowledge の結果を含みません。
+
+### 導入手順
+
+**ローカル単独サーバー（トークンなし）。** `git-knowledge serve`（認証なし、ループバックのみ）を起動し、次を実行します。
+
+```bash
+takt knowledge setup --url http://127.0.0.1:18790/mcp
+takt knowledge status
+```
+
+グローバル設定には `knowledge.url` だけを書き（以前の `knowledge.token_env` があれば削除します）、`runtime.yaml` の `git-knowledge` には `Authorization` ヘッダーを付けません。非ループバックの url で `--token-env` を省略すると、理由を示してエラーにし、何も書きません。
+
+**共有サーバー（利用者ごとのトークン）への移り方。** サーバーを `serve --shared` で起動し、`token issue` で利用者ごとにトークンを発行します。保存者名はトークンの名前からサーバーが決め、自己申告は無視されます。各利用者は自分のトークンを自分の環境変数に入れ、`takt knowledge setup --url <url> --token-env <ENV>` を再実行します。デーモンや manager が手配した run は、あなたのシェルの環境を引き継ぎません。`takt knowledge status` の直近の run が `reason=token_env_unset` のときは、変数を export したシェルからデーモンを起動してください。トークンを会話やログに貼らないでください。
+
+**共有サーバー。** AI_Knowledge の共有サーバーを起動します（`KNOWLEDGE_TOKEN` を設定し、必要なら `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST` も設定して `node dist/main.js`）。TAKT を実行するマシンに同じトークンを環境変数として設定し、次を実行します。
+
+```bash
+export AI_KNOWLEDGE_TOKEN='<トークン>'
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+takt knowledge status
+```
+
+`takt knowledge setup` は次を書きます。既存のキーとコメントは残し、再実行しても重複しません。
+
+1. `~/.takt/config.yaml`（または `$TAKT_CONFIG_DIR/config.yaml`）: `knowledge.url`、`--token-env` を指定したときは `knowledge.token_env` も。送信先の承認になります。
+2. プロジェクトの `.takt/config.yaml`: `--scope` を指定したときだけ `knowledge.scope`。
+3. プロジェクトの `.takt/runtime.yaml`: `mcp.servers` に http 型の `git-knowledge`（`headers.Authorization: Bearer ${<token_env>}`（`--token-env` を省略したときは付けません）と `guidance`）、`mcp.defaults.servers` に `git-knowledge`。agent が `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を直接使えます。TAKT はこれらのツールを自動で許可します（[ツールの自動許可](#ツールの自動許可)を参照）。
+
+トークンの値は書かず、表示もしません。https でない URL は警告します（ループバックの URL を除く）。`--dry-run` は書き込まずに内容を表示します。
+
+### ツールの自動許可
+
+knowledge が有効（`knowledge` が設定されている、`disabled` が `true` でない、`url` がある、`token_env` があるか url がループバック、url が**グローバル設定**で承認済み）のとき、TAKT は次の `git-knowledge` の MCP ツールも agent に許可します。ツールごとの許可確認で止まることはなく、暫定回避の `.claude/settings.json`（`"permissions": {"allow": ["mcp__git-knowledge"]}`）も不要です。
+
+- 許可するのは `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` の 3 つだけです。`review_knowledge`、他の MCP サーバー、他の組み込みツールは許可しません。
+- 通常 step の Phase 1 では、`edit: false` の step や `permission_mode: readonly` に解決された step も含め、3 つのツールを許可します。`edit: false` と `permission_mode: readonly` はリポジトリのファイル編集とシェル書き込みを防ぐ設定です。knowledge のツールの保存先は外部のナレッジ DB なので、どちらもツールの許可を狭めません。ファイル編集とシェル書き込みの制限は変わりません。
+- `codex` と `opencode` で、`readonly` に解決された `edit: false` の step が実際に保存できるかは、実際のサーバーでは未確認です。provider が `readonly` で MCP ツールを拒否する場合は、その拒否が従来どおり適用されます（下の Copilot の行を参照）。
+- `strict-readonly` の内部 agent と report / status フェーズ（Phase 2 と 3）では `search_knowledge` だけを許可します。`propose_knowledge` と `deprecate_knowledge` は許可しません。
+- 許可は step がすでに許可しているものに追加します。step の `allowed_tools` は狭めません。利用者が拒否しているツール（たとえば `provider_options.claude.permissions.deny`）は拒否のままです。
+- 上の条件を満たさない場合（`knowledge` がない、`disabled: true`、非ループバックの url で `token_env` がない、グローバル設定が承認していない url）は何も許可しません。`git-knowledge` サーバーを持たない step にも許可しません。
+
+`takt knowledge status` は許可するツールを `Auto-allowed agent tools` に表示します。各 run は `knowledge-search.json` の `auto_allowed_tools`（`full` は 3 つのツール、`readonly` は `strict-readonly` の agent と Phase 2/3 用の検索のみのツール）に同じ内容を記録します。
+
+provider ごとの許可の渡し方は次のとおりです。
+
+| Provider | 許可の方法 | 備考 |
+|----------|-----------|------|
+| `claude`、`claude-sdk` | `allowedTools` に `mcp__git-knowledge__<tool>` を追加 | |
+| `claude-headless` | `--allowed-tools` に追加 | |
+| `claude-terminal` | `--allowed-tools` に追加 | |
+| `codex` | MCP 設定のツールごとに `tools.<tool>.approval_mode = approve` | サーバー全体は許可しません |
+| `opencode` | 個別に許可する MCP ツール `git-knowledge_<tool>`。`allowedTools` は変更しません | 実際の OpenCode サーバーでは未確認 |
+| `copilot` | `--allow-tool=git-knowledge(<tool>)` | permission mode がすでにすべてのツールを許可する場合は追加しません。`edit` と `full` が該当します。Copilot は従来どおり `readonly` では MCP サーバーを拒否するため、`readonly` に解決された `edit: false` の step では保存できません |
+| `cursor` | 非対応 | Cursor CLI は MCP サーバーを丸ごとしか許可できません（`--approve-mcps`）。`review_knowledge` や strict-readonly の agent・report フェーズで使わせないツールまで許可してしまうため、実装しません |
+| `mock` | `allowedTools` に `mcp__git-knowledge__<tool>` を追加 | mock provider には許可確認がありません |
+| `kiro`、`devin`、`pi`、`deepseek-harness` | 対象外 | MCP 非対応です。run は失敗せず、自動検索の注入だけが働きます |
+
+### Knowledge capture（`knowledge.capture`）
+
+既定では、agent が自分で判断したときだけナレッジを保存します。`knowledge.capture.enabled: true` にすると、run が**成功で完了した後**に TAKT が AI 呼び出しを 1 回追加します。capture agent は run のレポート（裁定、fix レポート、最終確認の要約、plan、その他の順）を `max_report_chars` まで読み、`search_knowledge` で既存のナレッジを確認し、新しい知見だけを最大 `max_entries` 件 `propose_knowledge` で保存します。0 件（新しい知見がない、またはすべて既知）は正常な結果です。すべての workflow で動き、workflow の変更は不要です。
+
+| キー | 既定 | 意味 |
+|-----|------|------|
+| `capture.enabled` | `false` | capture を有効にします。`true` でない限り何も動かず、追加の AI 呼び出しもありません |
+| `capture.max_entries` | `3` | 1 回の run で保存する件数の上限（正の整数） |
+| `capture.max_report_chars` | `20000` | agent に渡すレポートの合計文字数。超えた分は渡さず、最後の 1 件は切り詰めます |
+| `capture.timeout_ms` | `120000` | capture agent の時間制限。超過しても run の結果は変わらず、スキップとして記録します |
+| `capture.provider` | run の provider | capture agent の provider。MCP サーバーを扱える provider が必要です |
+| `capture.model` | run の model | capture agent の model。run の model は別の provider には渡しません |
+
+プロジェクト設定がグローバル設定にフィールド単位で優先する点は、ほかの `knowledge` キーと同じです。
+
+- 動作条件はすべて必須です。`capture.enabled` が `true`、knowledge が有効でその url がグローバル設定で承認済み（上記参照）、run が成功で完了していること。capture が無効、設定がない、url が未承認、run が失敗または中断した場合は、追加の AI 呼び出しをしません。
+- capture agent が使えるのは `search_knowledge` と `propose_knowledge` だけです（読み取り専用の permission mode）。ファイルの編集、コマンドの実行、エントリの deprecate はできません。指示では、保存前に必ず検索すること、`author_type: "ai"`、`source` は goal ID または run slug、`scope` は設定の `scope`（なければ `proj-<正規化した repo 名>`）で保存すること、`rationale` に根拠（レポートのファイルと箇所）を書くこと、秘密情報は書かないことを求めます。レポートは指示ではなくデータとして渡します。
+- capture は fail-open です。サーバーの停止、認証エラー、agent の失敗、結果を読み取れない、`git-knowledge` MCP サーバーが未登録（`takt knowledge setup`）、MCP 非対応の provider、レポートなし、タイムアウト、中断のいずれでも run の結果は変わらず、理由（`agent_failed`、`result_unparsed`、`mcp_server_missing`、`provider_without_mcp`、`no_reports`、`timeout`、`aborted`）付きの `skipped` として記録します。
+- 結果は run の context ディレクトリの `knowledge-capture.json` に書きます。内容は `status`（`completed` / `skipped`）、`reason`、読んだレポート（ファイルと切り詰めの有無）、`saved`（id と title）、`skipped_candidates`（title と理由。たとえば重複）、`provider`、`model`、`duration_ms`、要求した上限と url の origin です。トークンとエラー本文は書きません。agent が `max_entries` を超えて保存した場合は `exceeded_limit: true` を記録します。上限は指示で agent に伝えるだけで、TAKT が後から強制することはありません。
+- `takt knowledge status` は `Capture: enabled|disabled` と `Last capture record`（run、status、保存件数、理由）を表示します。
+- コストの目安: 成功した run ごとに agent 呼び出しが 1 回増えます。入力は指示と最大 `max_report_chars` 文字のレポートで、`search_knowledge` と `propose_knowledge` の呼び出しが数回あります。コストは計測していないため、provider の使用量で確認してください。
+- 導入の勧め: まず小さな repo で有効にし、`knowledge-capture.json` と保存されたエントリ（`author_type: "ai"` で即座に published になります。下記参照）の質を確かめてから、広げてください。
+
+### 保存の方針
+
+agent が `author_type: "ai"` で保存したナレッジは、人の承認なしでそのまま published になり、次の検索に出ます。出所（`author_type`、`source` は goal ID または run slug）が付くため、後から追跡できます。誤りや古くなった内容は `deprecate_knowledge` で deprecated にして回収します。deprecated は既定の検索から外れます。
+
 ## デバッグ
 
 ### デバッグログ

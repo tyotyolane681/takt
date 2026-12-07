@@ -24,6 +24,7 @@ import { renderPullRequestContext } from '../pr-context.js';
 import { isNormalOrTeamLeaderWorkflowStep } from '../../models/workflow-types.js';
 import { getCompanionInstructionCopy } from '../companion/evidence.js';
 import { renderWorkflowWideRules } from './workflow-wide-rules.js';
+import { renderKnowledgeContext } from './knowledge-context.js';
 import { formatCommandGateCwd, sanitizeCommandGatePromptText } from '../quality-gates/commandGateMessage.js';
 
 const CONTEXT_MAX_CHARS = 2000;
@@ -279,6 +280,9 @@ export class InstructionBuilder {
       ? mcpGuidance.map(({ name, text }) => `### ${name}\n\n${text}`).join('\n\n')
       : '';
 
+    // Shared knowledge excerpts and save guidance resolved once at run start
+    const knowledgeContextContent = renderKnowledgeContext(this.context.knowledgeContext, language);
+
     // Quality gates injection (AI directives for step completion)
     const aiQualityGates = this.step.qualityGates?.filter((gate): gate is string => typeof gate === 'string') ?? [];
     const hasQualityGates = aiQualityGates.length > 0;
@@ -317,6 +321,8 @@ export class InstructionBuilder {
       knowledgeContent,
       hasMcpGuidance,
       mcpGuidanceContent,
+      hasKnowledgeContext: knowledgeContextContent.length > 0,
+      knowledgeContextContent,
       hasQualityGates,
       qualityGatesContent,
       beforeReportGates: renderBeforeReportGates(this.step, this.context.cwd),

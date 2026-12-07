@@ -158,6 +158,7 @@ export type {
   LoggingConfig,
   TelemetryConfig,
   ObservabilityConfig,
+  KnowledgeConfig,
   ResolvedObservabilityConfig,
   Language,
   PipelineConfig,

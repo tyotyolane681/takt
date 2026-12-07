@@ -760,6 +760,33 @@ takt telemetry enable
 takt telemetry disable
 ```
 
+### takt knowledge
+
+Set up and check automatic knowledge search (see [Configuration > Knowledge auto-search](./configuration.md#knowledge-auto-search-knowledge)).
+
+```bash
+# Approve the server, set the default scope, and register the MCP server in .takt/runtime.yaml
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --scope proj-myrepo
+
+# Standalone local server (loopback url only): --token-env may be omitted
+takt knowledge setup --url http://127.0.0.1:18790/mcp
+
+# Show what would be written without writing
+takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --dry-run
+
+# Show settings, token env var presence, approval, auto-allowed agent tools, connectivity, and the latest run record
+takt knowledge status
+```
+
+| Option (`setup`) | Description |
+|------------------|-------------|
+| `--url <url>` | Knowledge server MCP url (required). A non-https url warns, except loopback urls |
+| `--token-env <name>` | Name of the environment variable that holds the token (required unless `--url` is loopback: `localhost`, `127.0.0.1`, `::1`). Omitted, no `token_env` or `Authorization` header is written; on a non-loopback url it is an error and nothing is written. The value is never written or printed |
+| `--scope <scope>` | Default scope; written to the project `.takt/config.yaml` |
+| `--dry-run` | Show the files and keys that would be written, without writing |
+
+`status` sends a search only when the url is approved by the global config and either the token env var is set or the url is loopback without `token_env` (shown as `Token env: (none, loopback)`). It never prints the token. When the latest run record has `reason=token_env_unset`, it prints a hint: runs started by a daemon or manager need the token environment variable in the daemon's own environment, so start the daemon from a shell where it is exported. It also prints `Capture: enabled|disabled` (`knowledge.capture.enabled`) and `Last capture record: <run> status=<completed|skipped> saved=<N> [reason=<reason>]` from the latest `knowledge-capture.json`, or `none` (see [Configuration > Knowledge capture](./configuration.md#knowledge-capture-knowledgecapture)). It also prints `Auto-allowed agent tools`: the `git-knowledge` tools TAKT approves for agents (`search_knowledge`, `propose_knowledge`, `deprecate_knowledge`; only `search_knowledge` for strict-readonly agents and report/status phases), or `none` when knowledge is disabled or the url is not approved. With `takt knowledge setup` done, no `.claude/settings.json` allow rule is needed (see [Configuration > Automatic tool approval](./configuration.md#automatic-tool-approval)).
+
 ### takt resume
 
 Show an interactive menu (Requeue / Retry / Instruct / View reports / Cancel) for the most recent aborted or failed direct (one-shot) run in the current project directory; worktree/clone runs are not eligible, and a resumed execution writes its reports to a new run directory.

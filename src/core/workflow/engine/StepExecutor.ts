@@ -47,6 +47,7 @@ import {
 } from '../../../agents/structured-caller/transport.js';
 import { InstructionBuilder } from '../instruction/InstructionBuilder.js';
 import { extractReportReferences } from '../instruction/report-reference.js';
+import type { RunKnowledgeContext } from '../instruction/knowledge-context.js';
 import { getReportFiles } from '../output-contract-files.js';
 import { classifyReportRelativePath } from '../../models/reserved-report-names.js';
 import type { DeclaredReportInputs, InjectedReport, Phase1ReportInputs, PreparedStepInstruction, ReportReferenceObserver } from '../instruction/prepared-instruction.js';
@@ -199,6 +200,7 @@ function buildCompanionExecutionUnitKey(input: {
 
 export interface StepExecutorDeps {
   readonly goalSpecificationPaths?: readonly string[];
+  readonly knowledgeContext?: RunKnowledgeContext;
   readonly reportReferenceObserver?: ReportReferenceObserver;
   readonly optionsBuilder: OptionsBuilder;
   readonly getCwd: () => string;
@@ -1619,6 +1621,7 @@ export class StepExecutor {
     const instruction = new InstructionBuilder(step, {
       task,
       goalSpecificationPaths: this.deps.goalSpecificationPaths,
+      knowledgeContext: this.deps.knowledgeContext,
       iteration: state.iteration,
       maxSteps,
       stepIteration,

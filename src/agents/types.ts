@@ -18,6 +18,7 @@ import type {
   ProviderType,
 } from '../shared/types/provider.js';
 import type { McpAssignmentSection } from '../infra/config/runtime-provider/mcp-assignment.js';
+import type { KnowledgeToolApproval } from '../core/workflow/instruction/knowledge-context.js';
 
 export type { StreamCallback };
 
@@ -68,6 +69,8 @@ export interface RunAgentOptions {
   /** Runner-local capture of each provider attempt, including suppressed compaction results, and the recovery input rebuilt from it. */
   progressNotesRecorder?: import('../infra/progress-notes/session.js').ProgressNotesRecorder;
   allowedTools?: string[];
+  /** git-knowledge tools approved for this run; the runner applies them per provider and permission mode. */
+  knowledgeToolApproval?: KnowledgeToolApproval;
   mcpServers?: Record<string, McpServerConfig>;
   /**
    * Runtime MCP assignment section (runtime-v1). When set, runtime MCP mode

@@ -61,6 +61,7 @@ import {
   denormalizeObservabilityConfig,
   normalizeObservabilityConfig,
 } from '../observabilityConfig.js';
+import { denormalizeKnowledgeConfig, normalizeKnowledgeConfig } from '../knowledgeConfig.js';
 import { loadProjectConfigTrace, type ConfigTrace } from '../traced/tracedConfigLoader.js';
 import { PROVIDER_OPTIONS_FILE_PREFERRED_ENV_PATHS } from '../providerOptionsContract.js';
 import { getCachedProjectConfigTrace, setCachedProjectConfigTrace } from '../resolutionCache.js';
@@ -133,6 +134,7 @@ export function loadProjectConfig(projectDir: string): ProjectConfig {
     ignore_exceed,
     sync_conflict_resolver,
     observability,
+    knowledge,
   } = parsedConfigResult;
   const projectProviderOptionsPolicy = {
     baseUrlTrust: 'local-loopback-only' as const,
@@ -222,6 +224,7 @@ export function loadProjectConfig(projectDir: string): ProjectConfig {
     } : undefined,
     telemetry: normalizeTelemetryConfig(telemetry),
     observability: normalizeObservabilityConfig(observability),
+    knowledge: normalizeKnowledgeConfig(knowledge),
     provider: normalizedProvider.provider,
     model: normalizedProvider.model,
     providerOptions: normalizedProvider.providerOptions,
@@ -297,6 +300,13 @@ export function saveProjectConfig(projectDir: string, config: ProjectConfig): vo
     savePayload.observability = rawObservability;
   } else {
     delete savePayload.observability;
+  }
+
+  const rawKnowledge = denormalizeKnowledgeConfig(config.knowledge);
+  if (rawKnowledge) {
+    savePayload.knowledge = rawKnowledge;
+  } else {
+    delete savePayload.knowledge;
   }
 
   const rawProfiles = denormalizeProviderProfiles(config.providerProfiles);

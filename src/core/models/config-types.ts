@@ -234,6 +234,41 @@ export interface ObservabilityConfig {
 
 export type ResolvedObservabilityConfig = Required<ObservabilityConfig>;
 
+/** Knowledge (AI_Knowledge MCP) auto-search configuration. Holds the env var name, never the token. */
+export interface KnowledgeConfig {
+  /** Streamable HTTP MCP endpoint of the knowledge server */
+  url?: string;
+  /** Name of the environment variable holding the Bearer token. May be omitted only for a loopback url (standalone server). */
+  tokenEnv?: string;
+  /** Default scope used when saving knowledge */
+  scope?: string;
+  /** Turns the feature off even when url and tokenEnv are set */
+  disabled?: boolean;
+  /** Maximum number of excerpts to inject (default 5) */
+  limit?: number;
+  /** Only results with score strictly above this are injected (default 0) */
+  minScore?: number;
+  /** Search timeout in milliseconds (default 5000) */
+  timeoutMs?: number;
+  /** Post-run capture of knowledge from run reports. Off unless `capture.enabled` is true. */
+  capture?: KnowledgeCaptureConfig;
+}
+
+/** Post-run knowledge capture settings (opt-in; costs one extra AI call per successful run). */
+export interface KnowledgeCaptureConfig {
+  enabled?: boolean;
+  /** Maximum number of entries to save per run (default 3) */
+  maxEntries?: number;
+  /** Total characters of reports given to the capture agent (default 20000) */
+  maxReportChars?: number;
+  /** Capture agent time limit in milliseconds (default 120000) */
+  timeoutMs?: number;
+  /** Provider for the capture agent; defaults to the run's provider */
+  provider?: string;
+  /** Model for the capture agent; defaults to the run's model */
+  model?: string;
+}
+
 /** Analytics configuration for local metrics collection */
 export interface AnalyticsConfig {
   /** Whether analytics collection is enabled */
@@ -427,6 +462,8 @@ export interface ProjectConfig {
   telemetry?: TelemetryConfig;
   /** Project-level observability opt-in overrides */
   observability?: ObservabilityConfig;
+  /** Knowledge auto-search configuration */
+  knowledge?: KnowledgeConfig;
   /** Provider-specific options (overrides global, overridden by workflow/step) */
   providerOptions?: StepProviderOptions;
   /** Automatic provider/model routing configuration. */

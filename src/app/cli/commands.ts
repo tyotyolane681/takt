@@ -757,6 +757,73 @@ repertoire
     await repertoireListCommand();
   });
 
+const knowledge = program
+  .command('knowledge')
+  .description('Set up and check shared knowledge auto-search (AI_Knowledge server)');
+
+knowledge
+  .command('setup')
+  .description('Register a knowledge server: approve its url, and add the MCP server to .takt/runtime.yaml')
+  .option('--url <url>', 'Knowledge server MCP url, e.g. https://kb.example.com/mcp (required)')
+  .option('--token-env <name>', 'Name of the environment variable holding the token; the value is never written. Required unless --url is loopback (localhost, 127.0.0.1, ::1), where it may be omitted for a standalone server without authentication')
+  .option('--scope <scope>', 'Default scope for saved knowledge (written to the project .takt/config.yaml)')
+  .option('--dry-run', 'Show what would be written without writing')
+  .action(async (opts: { url?: string; tokenEnv?: string; scope?: string; dryRun?: boolean }) => {
+    if (opts.url === undefined) {
+      throw new Error('knowledge setup requires --url');
+    }
+    const { getCliExecutionContext } = await import('./initialization.js');
+    const { getGlobalConfigPath } = await import('../../infra/config/paths.js');
+    const { setupKnowledge } = await import('../../features/knowledge/knowledgeSetup.js');
+    const { info, success, warn } = await import('../../shared/ui/index.js');
+    const dryRun = opts.dryRun === true;
+    const result = setupKnowledge({
+      url: opts.url,
+      tokenEnv: opts.tokenEnv,
+      scope: opts.scope,
+      dryRun,
+      projectDir: getCliExecutionContext().cwd,
+      globalConfigPath: getGlobalConfigPath(),
+    });
+    for (const warning of result.warnings) warn(warning);
+    if (result.changes.length === 0) {
+      info('Already up to date. Nothing to write.');
+      return;
+    }
+    for (const change of result.changes) {
+      info(`${dryRun ? 'Would write' : 'Wrote'} ${change.file}: ${change.keys.join(', ')}`);
+    }
+    success(dryRun
+      ? 'Dry run: no file was changed.'
+      : opts.tokenEnv === undefined
+        ? 'Knowledge is set up for a standalone local server (no token). Check with "takt knowledge status".'
+        : `Knowledge is set up. Export ${opts.tokenEnv} before running takt, then check with "takt knowledge status".`);
+  });
+
+knowledge
+  .command('status')
+  .description('Show knowledge settings, token environment variable, approval, connectivity, and the latest run record')
+  .action(async () => {
+    const { getCliExecutionContext } = await import('./initialization.js');
+    const { resolveConfigValues } = await import('../../infra/config/resolveConfigValue.js');
+    const { loadGlobalConfig } = await import('../../infra/config/index.js');
+    const { searchKnowledge } = await import('../../infra/knowledge/knowledgeSearchClient.js');
+    const { collectKnowledgeStatus, formatKnowledgeStatusLines } = await import('../../features/knowledge/knowledgeStatus.js');
+    const { info } = await import('../../shared/ui/index.js');
+    const cwd = getCliExecutionContext().cwd;
+    const status = await collectKnowledgeStatus({
+      config: resolveConfigValues(cwd, ['knowledge']).knowledge,
+      approvedUrl: loadGlobalConfig().knowledge?.url,
+      projectCwd: cwd,
+      search: searchKnowledge,
+    });
+    if (!status.configured) {
+      info('Knowledge: not configured (run "takt knowledge setup --url <url> [--token-env <ENV>]"; --token-env may be omitted only for a loopback url)');
+      return;
+    }
+    for (const line of formatKnowledgeStatusLines(status)) info(line);
+  });
+
 function formatRoutingTelemetryStatus(status: RoutingTelemetryStatus): string {
   const state = status.localRecordingEnabled ? 'enabled' : 'disabled';
   return `Routing decision recording is local only and writes to .takt/events. Local recording: ${state}.`;

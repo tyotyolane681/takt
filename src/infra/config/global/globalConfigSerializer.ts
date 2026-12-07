@@ -13,6 +13,7 @@ import {
   denormalizeMergeConfig,
 } from '../configNormalizers.js';
 import { denormalizeObservabilityConfig } from '../observabilityConfig.js';
+import { denormalizeKnowledgeConfig } from '../knowledgeConfig.js';
 
 export function serializeGlobalConfig(config: GlobalConfig): Record<string, unknown> {
   const raw: Record<string, unknown> = {
@@ -65,6 +66,10 @@ export function serializeGlobalConfig(config: GlobalConfig): Record<string, unkn
   const rawObservability = denormalizeObservabilityConfig(config.observability);
   if (rawObservability) {
     raw.observability = rawObservability;
+  }
+  const rawKnowledge = denormalizeKnowledgeConfig(config.knowledge);
+  if (rawKnowledge) {
+    raw.knowledge = rawKnowledge;
   }
   if (config.worktreeDir) {
     raw.worktree_dir = config.worktreeDir;
