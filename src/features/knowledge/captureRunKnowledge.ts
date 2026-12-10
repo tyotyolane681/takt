@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, sep } from 'node:path';
 import type { KnowledgeConfig } from '../../core/models/config-types.js';
@@ -94,16 +95,32 @@ function listMarkdownFiles(dir: string): string[] {
   });
 }
 
+/** Fewer path segments first (top level before nested copies), then alphabetical: the representative of a duplicate group. */
+function compareRepresentative(a: string, b: string): number {
+  return a.split('/').length - b.split('/').length || a.localeCompare(b);
+}
+
+/**
+ * Reads the run's reports within `maxChars`. Files with the same name and the same content (for example the copy under
+ * the internal versions directory and the top-level file) are one report, represented by the shallowest path; files with
+ * the same name but different content are different versions and are all read.
+ */
 function collectReports(reportsDir: string, maxChars: number): { captured: CapturedReport[]; body: string } {
-  const files = listMarkdownFiles(reportsDir)
-    .map((path) => ({ path, file: relative(reportsDir, path).split(sep).join('/') }))
+  const representatives = new Map<string, { file: string; content: string }>();
+  for (const path of listMarkdownFiles(reportsDir)) {
+    const file = relative(reportsDir, path).split(sep).join('/');
+    const content = readFileSync(path, 'utf-8');
+    const key = `${basename(file)}\0${createHash('sha256').update(content).digest('hex')}`;
+    const current = representatives.get(key);
+    if (current === undefined || compareRepresentative(file, current.file) < 0) representatives.set(key, { file, content });
+  }
+  const reports = [...representatives.values()]
     .sort((a, b) => reportRank(a.file) - reportRank(b.file) || a.file.localeCompare(b.file));
   const captured: CapturedReport[] = [];
   const sections: string[] = [];
   let remaining = maxChars;
-  for (const { path, file } of files) {
+  for (const { file, content } of reports) {
     if (remaining <= 0) break;
-    const content = readFileSync(path, 'utf-8');
     const text = content.slice(0, remaining);
     remaining -= text.length;
     captured.push({ file, chars: text.length, ...(text.length < content.length ? { truncated: true as const } : {}) });

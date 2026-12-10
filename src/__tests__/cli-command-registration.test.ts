@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { program } from '../app/cli/program.js';
-import { parsePullRequestNumber, parseUiAction, parseUiPort } from '../app/cli/commands.js';
+import { parsePullRequestNumber, parseRunsCount, parseUiAction, parseUiPort } from '../app/cli/commands.js';
 import { resolveRemovedRootCommand } from '../app/cli/helpers.js';
 
 describe('CLI command registration', () => {
@@ -84,6 +84,24 @@ describe('CLI command registration', () => {
 
   it.each(['0', '-1', '+1', '1e2', '1.5', ''])('rejects invalid Caccia PR number %s', (value) => {
     expect(() => parsePullRequestNumber(value)).toThrow(/Pull request number must be/);
+  });
+
+  it.each([
+    ['1', 1],
+    ['10', 10],
+    ['250', 250],
+  ])('accepts positive decimal knowledge status --runs %s', (value, expected) => {
+    expect(parseRunsCount(value)).toBe(expected);
+  });
+
+  it.each(['0', '-1', '+1', '1e2', '1.5', '', 'abc'])('rejects invalid knowledge status --runs %s', (value) => {
+    expect(() => parseRunsCount(value)).toThrow(/Runs must be a positive integer/);
+  });
+
+  it('registers --runs on "knowledge status"', () => {
+    const knowledge = program.commands.find((item) => item.name() === 'knowledge');
+    const status = knowledge?.commands.find((item) => item.name() === 'status');
+    expect(status?.options.map((option) => option.long)).toContain('--runs');
   });
 
   it.each([

@@ -256,6 +256,11 @@ describe('formatKnowledgeStatusLines', () => {
     connectivity: { state: 'ok' },
     autoAllowedTools: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
     captureEnabled: false,
+    runsSummary: {
+      runs: 0,
+      search: { ran: 0, injectedRuns: 0, injectedTotal: 0, noRecord: 0, skipReasons: {} },
+      capture: { ran: 0, savedTotal: 0, skippedCandidates: 0, noRecord: 0, skipReasons: {} },
+    },
   };
   const lines = (overrides: Partial<KnowledgeStatus> = {}) => formatKnowledgeStatusLines({ ...base, ...overrides });
   const tokenLine = (overrides: Partial<KnowledgeStatus> = {}) => lines(overrides).find((line) => line.startsWith('Token env:'));
@@ -309,6 +314,8 @@ describe('formatKnowledgeStatusLines', () => {
       'Last run record: run-1 status=skipped returned=0 injected=0 reason=unreachable',
       'Capture: disabled',
       'Last capture record: none',
+      'Search summary (newest 0 runs): ran=0 injected=0 injected_total=0 no_record=0',
+      'Capture summary (newest 0 runs): ran=0 saved_total=0 skipped_candidates=0 no_record=0',
     ]);
     expect(lines({ autoAllowedTools: [], approved: false })).toContain('Auto-allowed agent tools: none');
   });
@@ -412,6 +419,11 @@ describe('knowledge capture status', () => {
       connectivity: { state: 'ok' },
       autoAllowedTools: ['search_knowledge', 'propose_knowledge', 'deprecate_knowledge'],
       captureEnabled: false,
+      runsSummary: {
+        runs: 0,
+        search: { ran: 0, injectedRuns: 0, injectedTotal: 0, noRecord: 0, skipReasons: {} },
+        capture: { ran: 0, savedTotal: 0, skippedCandidates: 0, noRecord: 0, skipReasons: {} },
+      },
     };
     const lines = (overrides: Partial<KnowledgeStatus> = {}) => formatKnowledgeStatusLines({ ...base, ...overrides });
 
@@ -429,6 +441,253 @@ describe('knowledge capture status', () => {
         .toContain('Last capture record: run-1 status=completed saved=2');
       expect(lines({ lastCapture: { runSlug: 'run-2', status: 'skipped', saved: 0, reason: 'agent_failed' } }))
         .toContain('Last capture record: run-2 status=skipped saved=0 reason=agent_failed');
+    });
+  });
+});
+
+describe('recent runs summary', () => {
+  let root: string;
+
+  const config = { url: URL_FULL, tokenEnv: TOKEN_ENV };
+  const okSearch = () => vi.fn<SearchFn>(async () => ({ ok: true, results: [] }));
+  const collect = (overrides: Partial<Parameters<typeof collectKnowledgeStatus>[0]> = {}) =>
+    collectKnowledgeStatus({ config, approvedUrl: APPROVED, projectCwd: root, search: okSearch(), ...overrides });
+  const linesOf = async (overrides: Partial<Parameters<typeof collectKnowledgeStatus>[0]> = {}) =>
+    formatKnowledgeStatusLines(await collect(overrides));
+  const line = (lines: string[], prefix: string) => lines.find((entry) => entry.startsWith(prefix));
+
+  /** Run slugs sort by their timestamp prefix, so a larger number is a newer run. */
+  const slug = (n: number) => `20261201-0000${String(n).padStart(2, '0')}-run-${n}`;
+
+  function writeRun(n: number, files: { search?: Record<string, unknown> | string; capture?: Record<string, unknown> | string }): void {
+    const dir = join(root, '.takt', 'runs', slug(n), 'context');
+    mkdirSync(dir, { recursive: true });
+    const write = (name: string, value: Record<string, unknown> | string | undefined) => {
+      if (value === undefined) return;
+      writeFileSync(join(dir, name), typeof value === 'string' ? value : JSON.stringify(value), 'utf-8');
+    };
+    write('knowledge-search.json', files.search);
+    write('knowledge-capture.json', files.capture);
+  }
+
+  const injected = (count: number, extra: Record<string, unknown> = {}) => ({
+    status: 'injected', returned: count, injected: count, excerpts: [{ excerpt: 'SECRET-EXCERPT-BODY' }], ...extra,
+  });
+  const searchSkipped = (reason: string, extra: Record<string, unknown> = {}) => ({ status: 'skipped', returned: 0, injected: 0, reason, ...extra });
+  const captured = (saved: number, skippedCandidates = 0) => ({
+    status: 'completed',
+    reports: [],
+    saved: Array.from({ length: saved }, (_unused, i) => ({ id: `id-${i}`, title: 'SECRET-SAVED-TITLE' })),
+    skipped_candidates: Array.from({ length: skippedCandidates }, () => ({ title: 'SECRET-CANDIDATE-TITLE', reason: 'SECRET-CANDIDATE-REASON' })),
+  });
+  const captureSkipped = (reason: string) => ({ status: 'skipped', reason, reports: [], saved: [], skipped_candidates: [] });
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'takt-knowledge-status-runs-'));
+    process.env[TOKEN_ENV] = TOKEN_VALUE;
+  });
+
+  afterEach(() => {
+    delete process.env[TOKEN_ENV];
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('summarizes search runs: runs executed, injected runs, injected total and average, skip reasons', async () => {
+    writeRun(1, { search: injected(2) });
+    writeRun(2, { search: { status: 'empty', returned: 0, injected: 0 } });
+    writeRun(3, { search: searchSkipped('unreachable') });
+    writeRun(4, { search: injected(1) });
+    writeRun(5, { search: searchSkipped('unreachable') });
+    writeRun(6, { search: searchSkipped('auth_failed') });
+
+    const lines = await linesOf();
+
+    const summary = line(lines, 'Search summary');
+    expect(summary).toMatch(/ran=6\b/);
+    expect(summary).toMatch(/injected=2\b/);
+    expect(summary).toMatch(/injected_total=3\b/);
+    expect(summary).toMatch(/injected_avg=0\.5/);
+    expect(line(lines, 'Search skip reasons')).toMatch(/unreachable=2\b.*auth_failed=1\b/);
+  });
+
+  it('summarizes capture runs: runs executed, saved total, skipped candidates, skip reasons', async () => {
+    writeRun(1, { capture: captured(2, 1) });
+    writeRun(2, { capture: captured(0, 3) });
+    writeRun(3, { capture: captureSkipped('agent_failed') });
+    writeRun(4, { capture: captureSkipped('timeout') });
+    writeRun(5, { capture: captureSkipped('agent_failed') });
+
+    const lines = await linesOf();
+
+    const summary = line(lines, 'Capture summary');
+    expect(summary).toMatch(/ran=5\b/);
+    expect(summary).toMatch(/saved_total=2\b/);
+    expect(summary).toMatch(/skipped_candidates=4\b/);
+    expect(line(lines, 'Capture skip reasons')).toMatch(/agent_failed=2\b.*timeout=1\b/);
+  });
+
+  it('uses the 10 newest runs by default', async () => {
+    for (let n = 1; n <= 12; n += 1) writeRun(n, { search: injected(1) });
+
+    const summary = line(await linesOf(), 'Search summary');
+
+    expect(summary).toMatch(/ran=10\b/);
+    expect(summary).toMatch(/injected_total=10\b/);
+  });
+
+  it('limits the summary to the newest N runs when runs is given', async () => {
+    writeRun(1, { search: injected(5) });
+    writeRun(2, { search: injected(5) });
+    writeRun(3, { search: injected(1) });
+    writeRun(4, { search: searchSkipped('unreachable') });
+    writeRun(5, { search: injected(2) });
+
+    const summary = line(await linesOf({ runs: 3 }), 'Search summary');
+
+    expect(summary).toMatch(/ran=3\b/);
+    expect(summary).toMatch(/injected=2\b/);
+    expect(summary).toMatch(/injected_total=3\b/);
+  });
+
+  it('ignores non-run directories such as debug-* when picking the newest N runs', async () => {
+    for (let n = 1; n <= 5; n += 1) writeRun(n, { search: injected(1), capture: captured(1) });
+    mkdirSync(join(root, '.takt', 'runs', 'debug-20261207T063433', 'logs'), { recursive: true });
+
+    const lines = await linesOf({ runs: 3 });
+
+    expect(line(lines, 'Search summary')).toMatch(/ran=3\b.*injected_total=3\b.*no_record=0\b/);
+    expect(line(lines, 'Capture summary')).toMatch(/ran=3\b.*no_record=0\b/);
+  });
+
+  it('keeps the default 10 newest runs when debug-* directories exist', async () => {
+    for (let n = 1; n <= 12; n += 1) writeRun(n, { search: injected(1) });
+    mkdirSync(join(root, '.takt', 'runs', 'debug-20261207T063433', 'logs'), { recursive: true });
+
+    const summary = line(await linesOf(), 'Search summary');
+
+    expect(summary).toMatch(/ran=10\b.*no_record=0\b/);
+  });
+
+  it('counts runs without a record as no record instead of failing, and excludes them from the totals', async () => {
+    writeRun(1, { search: injected(2) });
+    writeRun(2, {});
+    writeRun(3, { capture: captured(1) });
+
+    const lines = await linesOf({ runs: 3 });
+
+    expect(line(lines, 'Search summary')).toMatch(/ran=1\b.*no_record=2\b/);
+    expect(line(lines, 'Capture summary')).toMatch(/ran=1\b.*no_record=2\b/);
+  });
+
+  it('counts a broken JSON record as no record without failing, including when it is the newest record', async () => {
+    writeRun(1, { search: injected(2), capture: captured(1) });
+    writeRun(2, { search: '{ not json', capture: '' });
+    writeRun(3, { search: '[1, 2', capture: '{"status":' });
+
+    const status = await collect();
+    const lines = formatKnowledgeStatusLines(status);
+
+    expect(line(lines, 'Search summary')).toMatch(/ran=1\b.*injected_total=2\b.*no_record=2\b/);
+    expect(line(lines, 'Capture summary')).toMatch(/ran=1\b.*saved_total=1\b.*no_record=2\b/);
+    expect(status.lastRun).toBeUndefined();
+    expect(status.lastCapture).toBeUndefined();
+  });
+
+  it('counts a record with unusable field types as no record instead of printing NaN', async () => {
+    writeRun(1, { search: injected(2) });
+    writeRun(2, { search: { status: 'injected', returned: 'many', injected: 'lots' } });
+
+    const lines = await linesOf();
+
+    expect(line(lines, 'Search summary')).toMatch(/ran=1\b.*no_record=1\b/);
+    expect(lines.join('\n')).not.toContain('NaN');
+  });
+
+  it('keeps the existing last run and last capture lines next to the summary', async () => {
+    writeRun(1, { search: injected(2), capture: captured(1) });
+
+    const lines = await linesOf();
+
+    expect(line(lines, 'Last run record:')).toContain('run-1');
+    expect(line(lines, 'Last capture record:')).toContain('run-1');
+    expect(line(lines, 'Search summary')).toBeDefined();
+  });
+
+  describe('token_env_unset guidance', () => {
+    const hints = (lines: string[]) => lines.filter((entry) => entry.startsWith('Hint:'));
+
+    it('shows the daemon environment hint with the summary when most recent runs skipped for token_env_unset', async () => {
+      writeRun(1, { search: injected(1) });
+      writeRun(2, { search: searchSkipped('token_env_unset') });
+      writeRun(3, { search: searchSkipped('token_env_unset') });
+      writeRun(4, { search: searchSkipped('token_env_unset') });
+
+      const lines = await linesOf();
+
+      expect(line(lines, 'Search skip reasons')).toMatch(/token_env_unset=3\b/);
+      expect(hints(lines)).toHaveLength(1);
+      expect(hints(lines)[0]).toMatch(/daemon/i);
+      expect(hints(lines)[0]).toMatch(/environment/i);
+    });
+
+    it('shows no hint when token_env_unset skips are few and the newest run is fine', async () => {
+      writeRun(1, { search: searchSkipped('token_env_unset') });
+      writeRun(2, { search: injected(1) });
+      writeRun(3, { search: injected(1) });
+      writeRun(4, { search: injected(1) });
+
+      expect(hints(await linesOf())).toEqual([]);
+    });
+
+    it('shows no hint for other skip reasons even when most runs skipped', async () => {
+      writeRun(1, { search: searchSkipped('unreachable') });
+      writeRun(2, { search: searchSkipped('unreachable') });
+      writeRun(3, { search: searchSkipped('auth_failed') });
+
+      expect(hints(await linesOf())).toEqual([]);
+    });
+
+    it('still shows the hint when only the newest run skipped for token_env_unset', async () => {
+      writeRun(1, { search: injected(1) });
+      writeRun(2, { search: injected(1) });
+      writeRun(3, { search: injected(1) });
+      writeRun(4, { search: searchSkipped('token_env_unset') });
+
+      const lines = await linesOf();
+      const status = await collect();
+
+      expect(status.lastRun?.reason).toBe('token_env_unset');
+      expect(hints(lines)).toHaveLength(1);
+    });
+
+    it('does not count runs without a record toward "most runs"', async () => {
+      writeRun(1, { search: searchSkipped('token_env_unset') });
+      writeRun(2, { search: injected(1) });
+      writeRun(3, {});
+      writeRun(4, {});
+      writeRun(5, {});
+
+      // 1 of the 2 runs that have a search record skipped: not a majority, and the newest records are empty.
+      expect(hints(await linesOf({ runs: 5 }))).toEqual([]);
+    });
+  });
+
+  describe('safe output', () => {
+    it('prints counts and reason codes only: no excerpt, error detail, saved title, candidate text or token value', async () => {
+      writeRun(1, { search: injected(2, { detail: 'DETAIL-WITH-TOKEN-sekret-status-77af' }), capture: captured(2, 2) });
+      writeRun(2, {
+        search: searchSkipped('unreachable', { detail: `ERROR-BODY ${TOKEN_VALUE}` }),
+        capture: captureSkipped('agent_failed'),
+      });
+
+      const status = await collect();
+      const text = `${formatKnowledgeStatusLines(status).join('\n')}\n${JSON.stringify(status)}`;
+
+      for (const secret of ['SECRET-EXCERPT-BODY', 'DETAIL-WITH-TOKEN', 'ERROR-BODY', 'SECRET-SAVED-TITLE', 'SECRET-CANDIDATE-TITLE', 'SECRET-CANDIDATE-REASON', TOKEN_VALUE]) {
+        expect(text).not.toContain(secret);
+      }
+      expect(text).toContain('unreachable');
+      expect(text).toContain('agent_failed');
     });
   });
 });

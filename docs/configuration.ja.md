@@ -2271,7 +2271,7 @@ takt knowledge status
 
 グローバル設定には `knowledge.url` だけを書き（以前の `knowledge.token_env` があれば削除します）、`runtime.yaml` の `git-knowledge` には `Authorization` ヘッダーを付けません。非ループバックの url で `--token-env` を省略すると、理由を示してエラーにし、何も書きません。
 
-**共有サーバー（利用者ごとのトークン）への移り方。** サーバーを `serve --shared` で起動し、`token issue` で利用者ごとにトークンを発行します。保存者名はトークンの名前からサーバーが決め、自己申告は無視されます。各利用者は自分のトークンを自分の環境変数に入れ、`takt knowledge setup --url <url> --token-env <ENV>` を再実行します。デーモンや manager が手配した run は、あなたのシェルの環境を引き継ぎません。`takt knowledge status` の直近の run が `reason=token_env_unset` のときは、変数を export したシェルからデーモンを起動してください。トークンを会話やログに貼らないでください。
+**共有サーバー（利用者ごとのトークン）への移り方。** サーバーを `serve --shared` で起動し、`token issue` で利用者ごとにトークンを発行します。保存者名はトークンの名前からサーバーが決め、自己申告は無視されます。各利用者は自分のトークンを自分の環境変数に入れ、`takt knowledge setup --url <url> --token-env <ENV>` を再実行します。デーモンや manager が手配した run は、あなたのシェルの環境を引き継ぎません。`takt knowledge status` の直近の run が `reason=token_env_unset` のとき（または直近の run の集計の多くが `token_env_unset` で、同じ案内が出たとき）は、変数を export したシェルからデーモンを起動してください。トークンを会話やログに貼らないでください。
 
 **共有サーバー。** AI_Knowledge の共有サーバーを起動します（`KNOWLEDGE_TOKEN` を設定し、必要なら `KNOWLEDGE_PORT` / `KNOWLEDGE_DB` / `KNOWLEDGE_HOST` も設定して `node dist/main.js`）。TAKT を実行するマシンに同じトークンを環境変数として設定し、次を実行します。
 
@@ -2335,7 +2335,8 @@ provider ごとの許可の渡し方は次のとおりです。
 - capture agent が使えるのは `search_knowledge` と `propose_knowledge` だけです（読み取り専用の permission mode）。ファイルの編集、コマンドの実行、エントリの deprecate はできません。指示では、保存前に必ず検索すること、`author_type: "ai"`、`source` は goal ID または run slug、`scope` は設定の `scope`（なければ `proj-<正規化した repo 名>`）で保存すること、`rationale` に根拠（レポートのファイルと箇所）を書くこと、秘密情報は書かないことを求めます。レポートは指示ではなくデータとして渡します。
 - capture は fail-open です。サーバーの停止、認証エラー、agent の失敗、結果を読み取れない、`git-knowledge` MCP サーバーが未登録（`takt knowledge setup`）、MCP 非対応の provider、レポートなし、タイムアウト、中断のいずれでも run の結果は変わらず、理由（`agent_failed`、`result_unparsed`、`mcp_server_missing`、`provider_without_mcp`、`no_reports`、`timeout`、`aborted`）付きの `skipped` として記録します。
 - 結果は run の context ディレクトリの `knowledge-capture.json` に書きます。内容は `status`（`completed` / `skipped`）、`reason`、読んだレポート（ファイルと切り詰めの有無）、`saved`（id と title）、`skipped_candidates`（title と理由。たとえば重複）、`provider`、`model`、`duration_ms`、要求した上限と url の origin です。トークンとエラー本文は書きません。agent が `max_entries` を超えて保存した場合は `exceeded_limit: true` を記録します。上限は指示で agent に伝えるだけで、TAKT が後から強制することはありません。
-- `takt knowledge status` は `Capture: enabled|disabled` と `Last capture record`（run、status、保存件数、理由）を表示します。
+- `takt knowledge status` は `Capture: enabled|disabled` と `Last capture record`（run、status、保存件数、理由）を表示します。`takt knowledge status --runs <N>`（既定 10）は、直近の run の `Search summary` と `Capture summary`、スキップ理由を追加で表示します（[CLI リファレンス](./cli-reference.ja.md)）。
+- 重複するレポートは 1 回だけ読みます。ファイル名と内容（内容の sha256）が同じファイル、たとえば run の内部ディレクトリ `.takt-report-internal/executions/versions/<id>/` 配下のコピーとトップレベルのファイルは、1 つのレポートとして扱います。代表はパスの区切りが最も少ないもの（トップレベル）で、同じ深さなら辞書順の先頭です。`knowledge-capture.json` の `reports` には代表だけを記録します。同名で内容が異なるファイル（別バージョン）はすべて読みます。その後、これまでどおり並べ（裁定、修正、最終確認の要約、計画、その他）、`max_report_chars` で打ち切るので、重複を除くとより多くのレポートが入ります。
 - コストの目安: 成功した run ごとに agent 呼び出しが 1 回増えます。入力は指示と最大 `max_report_chars` 文字のレポートで、`search_knowledge` と `propose_knowledge` の呼び出しが数回あります。コストは計測していないため、provider の使用量で確認してください。
 - 導入の勧め: まず小さな repo で有効にし、`knowledge-capture.json` と保存されたエントリ（`author_type: "ai"` で即座に published になります。下記参照）の質を確かめてから、広げてください。
 

@@ -471,3 +471,40 @@ void [toSdkResult, toTaktResult, toSdkUpdate, toTaktUpdate, missingMessage, miss
     expect(ts.getPreEmitDiagnostics(program).map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'))).toEqual([]);
   });
 });
+
+describe('production dependency vulnerability fixes (cross-spawn, tar)', () => {
+  function parseVersion(version: string): NodeVersion {
+    const [major, minor, patch] = version.split('-')[0]!.split('.').map(Number);
+    return [major ?? 0, minor ?? 0, patch ?? 0];
+  }
+
+  function productionVersions(name: string): Array<{ path: string; version: string }> {
+    const packages = readPackageLock().packages ?? {};
+    return Object.entries(packages)
+      .filter(([path, entry]) => path.endsWith(`node_modules/${name}`) && entry.dev !== true)
+      .map(([path, entry]) => ({ path, version: entry.version ?? '' }));
+  }
+
+  it('locks every production cross-spawn at 7.1.2 or later within major 7', () => {
+    const entries = productionVersions('cross-spawn');
+    expect(entries.length).toBeGreaterThan(0);
+    for (const { path, version } of entries) {
+      const parsed = parseVersion(version);
+      expect(parsed[0], path).toBe(7);
+      expect(compareNodeVersions(parsed, [7, 1, 2]), `${path}@${version}`).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('locks every production tar at 8.0.2 or later', () => {
+    const entries = productionVersions('tar');
+    expect(entries.length).toBeGreaterThan(0);
+    for (const { path, version } of entries) {
+      expect(compareNodeVersions(parseVersion(version), [8, 0, 2]), `${path}@${version}`).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it('pins tar for the bundled quint to ^8.0.2 through overrides', () => {
+    const overrides = (readPackageJson() as PackageJson & { overrides?: Record<string, unknown> }).overrides;
+    expect(overrides?.['@informalsystems/quint']).toEqual({ tar: '^8.0.2' });
+  });
+});

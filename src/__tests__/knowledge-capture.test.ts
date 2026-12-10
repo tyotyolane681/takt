@@ -285,6 +285,125 @@ describe('captureRunKnowledge', () => {
     });
   });
 
+  describe('duplicate reports', () => {
+    const INTERNAL = '.takt-report-internal/executions/versions';
+    const writeInternal = (version: string, name: string, body: string) => {
+      const dir = join(reportsDir, INTERNAL, version);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, name), body, 'utf-8');
+    };
+    const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
+    const recordedFiles = () => (readRecord().reports as { file: string }[]).map((r) => r.file);
+    const run3 = (maxReportChars?: number) => {
+      const execute = vi.fn<ExecuteFn>(async () => response(agentJson({})));
+      const config = { url: APPROVED, tokenEnv: TOKEN_ENV, capture: { enabled: true, ...(maxReportChars === undefined ? {} : { maxReportChars }) } };
+      return { execute, done: run(execute, { config }) };
+    };
+
+    it('reads a report once when the internal copy and the top-level file have the same content, and records it once', async () => {
+      writeReport('plan.md', 'SAME-PLAN-MARKER');
+      writeInternal('u1', 'plan.md', 'SAME-PLAN-MARKER');
+      writeReport('summary.md', 'SAME-SUMMARY-MARKER');
+      writeInternal('u1', 'summary.md', 'SAME-SUMMARY-MARKER');
+      const { execute, done } = run3();
+
+      await done;
+
+      const text = instructionOf(execute);
+      expect(occurrences(text, 'SAME-PLAN-MARKER')).toBe(1);
+      expect(occurrences(text, 'SAME-SUMMARY-MARKER')).toBe(1);
+      expect([...recordedFiles()].sort()).toEqual(['plan.md', 'summary.md']);
+    });
+
+    it('keeps the top-level path as the representative of a duplicate group', async () => {
+      writeReport('plan.md', 'SAME-PLAN-MARKER');
+      writeInternal('u1', 'plan.md', 'SAME-PLAN-MARKER');
+      const { done } = run3();
+
+      await done;
+
+      expect(recordedFiles()).toEqual(['plan.md']);
+    });
+
+    it('picks the shallowest path, then the lexicographically first, when no top-level copy exists', async () => {
+      rmSync(join(reportsDir, 'plan.md'));
+      writeInternal('b-version', 'plan.md', 'SAME-PLAN-MARKER');
+      writeInternal('a-version', 'plan.md', 'SAME-PLAN-MARKER');
+      const { execute, done } = run3();
+
+      await done;
+
+      expect(occurrences(instructionOf(execute), 'SAME-PLAN-MARKER')).toBe(1);
+      expect(recordedFiles()).toEqual([`${INTERNAL}/a-version/plan.md`]);
+    });
+
+    it('reads both when the same file name has different content (another version)', async () => {
+      writeReport('plan.md', 'NEW-VERSION-MARKER');
+      writeInternal('u1', 'plan.md', 'OLD-VERSION-MARKER');
+      const { execute, done } = run3();
+
+      await done;
+
+      const text = instructionOf(execute);
+      expect(occurrences(text, 'NEW-VERSION-MARKER')).toBe(1);
+      expect(occurrences(text, 'OLD-VERSION-MARKER')).toBe(1);
+      expect([...recordedFiles()].sort()).toEqual([`${INTERNAL}/u1/plan.md`, 'plan.md']);
+    });
+
+    it('keeps files with different names even when their content is identical', async () => {
+      writeReport('summary.md', 'SAME-BODY-MARKER');
+      writeReport('other.md', 'SAME-BODY-MARKER');
+      const { execute, done } = run3();
+
+      await done;
+
+      expect(occurrences(instructionOf(execute), 'SAME-BODY-MARKER')).toBe(2);
+      expect(recordedFiles()).toEqual(expect.arrayContaining(['summary.md', 'other.md']));
+    });
+
+    it('fits more reports in the budget once duplicates are removed', async () => {
+      rmSync(join(reportsDir, 'plan.md'));
+      const body = (marker: string) => `${marker}${'x'.repeat(1500)}`;
+      writeReport('summary.md', body('SUMMARY-MARKER'));
+      writeInternal('u1', 'summary.md', body('SUMMARY-MARKER'));
+      writeReport('plan.md', body('PLAN-MARKER'));
+      writeInternal('u1', 'plan.md', body('PLAN-MARKER'));
+      writeReport('coding-review.md', body('CODING-MARKER'));
+      const { execute, done } = run3(4600);
+
+      await done;
+
+      expect(instructionOf(execute)).toContain('CODING-MARKER');
+      const reports = readRecord().reports as { file: string; truncated?: boolean }[];
+      expect(reports.map((r) => r.file)).toEqual(['summary.md', 'plan.md', 'coding-review.md']);
+      expect(reports.some((r) => r.truncated === true)).toBe(false);
+    });
+
+    it('keeps the rank order (adjudication, fix, summary, plan, other) and the total limit after deduplication', async () => {
+      rmSync(join(reportsDir, 'plan.md'));
+      writeReport('other-notes.md', 'OTHER-MARKER');
+      writeReport('plan.md', 'PLAN-MARKER');
+      writeInternal('u1', 'plan.md', 'PLAN-MARKER');
+      writeReport('final-summary.md', 'SUMMARY-MARKER');
+      writeInternal('u1', 'final-summary.md', 'SUMMARY-MARKER');
+      writeReport('fix-report.md', 'FIX-MARKER');
+      writeReport('review-resolution.md', 'RESOLUTION-MARKER');
+      const { execute, done } = run3();
+
+      await done;
+
+      const text = instructionOf(execute);
+      const order = ['RESOLUTION-MARKER', 'FIX-MARKER', 'SUMMARY-MARKER', 'PLAN-MARKER', 'OTHER-MARKER'].map((m) => text.indexOf(m));
+      expect(order.every((index) => index >= 0)).toBe(true);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+
+      const limited = run3(30);
+      await limited.done;
+      const total = (readRecord().reports as { chars: number }[]).reduce((sum, r) => sum + r.chars, 0);
+      expect(total).toBeLessThanOrEqual(30);
+    });
+  });
+
   describe('record', () => {
     it('stores read reports, saved entries, skipped candidates with reasons, provider, model and duration', async () => {
       const execute = vi.fn<ExecuteFn>(async () => response(agentJson({

@@ -774,8 +774,11 @@ takt knowledge setup --url http://127.0.0.1:18790/mcp
 # Show what would be written without writing
 takt knowledge setup --url https://knowledge.example.com/mcp --token-env AI_KNOWLEDGE_TOKEN --dry-run
 
-# Show settings, token env var presence, approval, auto-allowed agent tools, connectivity, and the latest run record
+# Show settings, token env var presence, approval, auto-allowed agent tools, connectivity, the latest run record, and a summary of the newest runs
 takt knowledge status
+
+# Summarize the newest 5 runs instead of the default 10
+takt knowledge status --runs 5
 ```
 
 | Option (`setup`) | Description |
@@ -785,7 +788,11 @@ takt knowledge status
 | `--scope <scope>` | Default scope; written to the project `.takt/config.yaml` |
 | `--dry-run` | Show the files and keys that would be written, without writing |
 
-`status` sends a search only when the url is approved by the global config and either the token env var is set or the url is loopback without `token_env` (shown as `Token env: (none, loopback)`). It never prints the token. When the latest run record has `reason=token_env_unset`, it prints a hint: runs started by a daemon or manager need the token environment variable in the daemon's own environment, so start the daemon from a shell where it is exported. It also prints `Capture: enabled|disabled` (`knowledge.capture.enabled`) and `Last capture record: <run> status=<completed|skipped> saved=<N> [reason=<reason>]` from the latest `knowledge-capture.json`, or `none` (see [Configuration > Knowledge capture](./configuration.md#knowledge-capture-knowledgecapture)). It also prints `Auto-allowed agent tools`: the `git-knowledge` tools TAKT approves for agents (`search_knowledge`, `propose_knowledge`, `deprecate_knowledge`; only `search_knowledge` for strict-readonly agents and report/status phases), or `none` when knowledge is disabled or the url is not approved. With `takt knowledge setup` done, no `.claude/settings.json` allow rule is needed (see [Configuration > Automatic tool approval](./configuration.md#automatic-tool-approval)).
+| Option (`status`) | Description |
+|-------------------|-------------|
+| `--runs <N>` | Number of newest runs (by run directory name, which starts with a timestamp) the summary covers. A positive integer; default 10 |
+
+`status` sends a search only when the url is approved by the global config and either the token env var is set or the url is loopback without `token_env` (shown as `Token env: (none, loopback)`). It never prints the token. When the latest run record has `reason=token_env_unset`, it prints a hint: runs started by a daemon or manager need the token environment variable in the daemon's own environment, so start the daemon from a shell where it is exported. It then prints a summary of the newest `--runs` runs, built only from each run's `context/knowledge-search.json` and `knowledge-capture.json`: `Search summary` (`ran`: runs with a search record, `injected`: runs whose status is `injected`, `injected_total` and `injected_avg` per run with a record, `no_record`: examined runs without a readable record), `Search skip reasons`, `Capture summary` (`ran`, `saved_total`, `skipped_candidates`: candidates the agent did not save, `no_record`) and `Capture skip reasons`. A missing or broken JSON record is counted as `no_record` and never an error. Only counts and reason codes are printed: never the token, error bodies, excerpts, titles or candidate text. When more than half of the runs with a search record were skipped with `token_env_unset`, the same hint is printed next to the summary. It also prints `Capture: enabled|disabled` (`knowledge.capture.enabled`) and `Last capture record: <run> status=<completed|skipped> saved=<N> [reason=<reason>]` from the latest `knowledge-capture.json`, or `none` (see [Configuration > Knowledge capture](./configuration.md#knowledge-capture-knowledgecapture)). It also prints `Auto-allowed agent tools`: the `git-knowledge` tools TAKT approves for agents (`search_knowledge`, `propose_knowledge`, `deprecate_knowledge`; only `search_knowledge` for strict-readonly agents and report/status phases), or `none` when knowledge is disabled or the url is not approved. With `takt knowledge setup` done, no `.claude/settings.json` allow rule is needed (see [Configuration > Automatic tool approval](./configuration.md#automatic-tool-approval)).
 
 ### takt resume
 
