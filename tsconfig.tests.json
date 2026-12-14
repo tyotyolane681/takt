@@ -116,6 +116,7 @@
     "src/__tests__/cli-slash-hash.test.ts",
     "src/__tests__/cli-update-check.test.ts",
     "src/__tests__/cli-worktree.test.ts",
+    "src/__tests__/clipboardImage.test.ts",
     "src/__tests__/clone-exec.test.ts",
     "src/__tests__/clone-generated-branch.test.ts",
     "src/__tests__/clone-meta.test.ts",
