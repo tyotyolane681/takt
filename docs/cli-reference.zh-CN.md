@@ -490,7 +490,7 @@ exec 模式中的命令：
 
 执行 `/go` 时，TAKT 写入 `.takt/exec/workflow.yaml`，并通过现有 workflow engine 执行。没有此前对话且没有内联任务文本时，`/go` 会在创建 workflow 前被拒绝。完成后读取 review result report，传回 exec assistant session，由其生成最终摘要。
 
-exec 输入支持图片附件。使用 `/paste-image` 或 macOS 上的 `Ctrl+V` 附加剪贴板图片，也可在支持的终端中粘贴 OSC 1337 内联图片。TAKT 插入 `[Image #N]` 占位符。只有当前 Assistant 消息或 `/go <note>` 引用该占位符时，图片才随请求发送；本 session 中未附加过的占位符按普通文本处理。运行 `/go` 时，只将引用的已保存图片复制到生成的 task spec，并列在附件节中。支持 PNG、JPEG、GIF 和 WebP，内联及剪贴板图片限制为 10 MiB。不支持的格式、内联图片扩展名与实际数据不符、超过大小上限，以及已保存附件的临时路径消失、为 symlink 或不是普通文件，都会报错。没有原生图片输入的 provider 会在 prompt 中收到本地路径引用。
+exec 输入支持图片附件。使用 `/paste-image` 或 macOS 和 Windows 上的 `Ctrl+V`（若终端中 `Ctrl+V` 无法传到 TUI，请使用 `/paste-image`） 附加剪贴板图片，也可在支持的终端中粘贴 OSC 1337 内联图片。TAKT 插入 `[Image #N]` 占位符。只有当前 Assistant 消息或 `/go <note>` 引用该占位符时，图片才随请求发送；本 session 中未附加过的占位符按普通文本处理。运行 `/go` 时，只将引用的已保存图片复制到生成的 task spec，并列在附件节中。支持 PNG、JPEG、GIF 和 WebP，内联及剪贴板图片限制为 10 MiB。不支持的格式、内联图片扩展名与实际数据不符、超过大小上限，以及已保存附件的临时路径消失、为 symlink 或不是普通文件，都会报错。没有原生图片输入的 provider 会在 prompt 中收到本地路径引用。
 
 生成的 exec workflow 用 `session_key` 分离 Worker、Review 和 Replanning agent 的 session；loop detection judge 始终使用新 session。在自定义 workflow 中，只有普通 agent step 和 parallel sub-step 支持 `session_key`；system step、workflow_call step、loop-monitor judge 和 parallel parent step 不支持。实际 session key 会附加解析后的 provider。
 
