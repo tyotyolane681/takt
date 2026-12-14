@@ -26,7 +26,7 @@ import * as workflowCore from '../core/workflow/index.js';
 import { formatTaskHistorySummary } from '../features/interactive/interactive-summary.js';
 import { ManagerView } from '../features/manager/ManagerView.js';
 import { buildManagerTurnPrompt } from '../features/manager/conversationPrompt.js';
-import { ManagerServiceClient, spyConversationCommand } from './helpers/manager-service-client.js';
+import { ManagerServiceClient, spyConversationCommand, submitAndWait } from './helpers/manager-service-client.js';
 import { createTaktMcpServer } from '../features/mcp/server.js';
 import { executeTaskAndCompleteWithDetails,executeTaskWithResult } from '../features/tasks/execute/taskExecution.js';
 import { listTasksNonInteractive } from '../features/tasks/list/listNonInteractive.js';
@@ -396,12 +396,16 @@ it('updates an open inquiry on terminal resize and uses the new scroll bounds wi
   const goal: Goal = { ...goalRecord(), objective: 'Resize inquiry fixture', questions: [pending] };
   const { store, call } = await mountGoalControls('en', goal);
   const saved = await store.get(goal.id);
-  const columns = vi.spyOn(app!.stdout, 'columns', 'get').mockReturnValue(82);
+  const columns = vi.spyOn(app!.stdout, 'columns', 'get').mockReturnValue(84);
   app!.stdout.emit('resize');
   const answer = spyConversationCommand(session!, 'answer_question');
-  const bodyRows = (): string[] | undefined => app!.lastFrame()!.match(/╭[^\n]*\n[\s\S]*?╰[^\n]*/gu)
-    ?.find((box) => box.includes(getLabel('manager.answerPrompt', 'en')))
-    ?.split('\n').slice(1, -2).map((row) => row.slice(1, -1).trimEnd());
+  const bodyRows = (): string[] | undefined => {
+    const heading = getLabel('manager.answerQuestion', 'en');
+    const box = app!.lastFrame()!.match(/╭[^\n]*\n[\s\S]*?╰[^\n]*/gu)?.find((candidate) => candidate.includes(heading));
+    const rows = box?.split('\n').map((row) => row.slice(2, -1).trimEnd());
+    if (rows === undefined) return undefined;
+    return rows.slice(rows.indexOf(heading) + 1, rows.findIndex((row) => row.includes('PgUp/PgDn Scroll')));
+  };
   await openMenu('answer');
   await waitFor(() => expect(app!.lastFrame()).toContain(getLabel('manager.selectionHint', 'en')));
   app!.stdin.write('\r');
@@ -409,7 +413,7 @@ it('updates an open inquiry on terminal resize and uses the new scroll bounds wi
   for (let move = 0; move < 20; move++) app!.stdin.write('\x1b[B');
   await waitFor(() => expect(bodyRows()).toEqual(lines.slice(2)));
 
-  columns.mockReturnValue(42);
+  columns.mockReturnValue(44);
   app!.stdout.emit('resize');
   await waitFor(() => expect(bodyRows()).toEqual(wrapped.slice(2, 10)));
   for (let move = 0; move < 20; move++) app!.stdin.write('\x1b[B');
@@ -420,7 +424,7 @@ it('updates an open inquiry on terminal resize and uses the new scroll bounds wi
   app!.stdin.write('\x1b[B');
   await waitFor(() => expect(bodyRows()).toEqual(wrapped.slice(12)));
 
-  columns.mockReturnValue(82);
+  columns.mockReturnValue(84);
   app!.stdout.emit('resize');
   await waitFor(() => expect(bodyRows()).toEqual(lines.slice(2)));
   app!.stdin.write('\x1b[A');
@@ -447,12 +451,15 @@ it.each(['enter', 'escape'] as const)('blocks inquiry entry during registration 
   const approval = spyConversationCommand(session!, 'approve_summary').mockImplementation(async (command) => {
     await registration;
     if (command.kind !== 'approve_summary') throw new Error('Expected approval');
-    await session!.submit({ kind: 'dismiss_summary', revision: command.revision, conversationId: command.conversationId });
+    const dismissal = await submitAndWait(session!, { proposalId: command.proposalId, kind: 'dismiss_summary',
+      revision: command.revision, conversationId: command.conversationId });
+    expect(dismissal).toMatchObject({ kind: 'notice' });
     return { kind: 'notice', message: 'Registration finished' };
   });
   const answer = spyConversationCommand(session!, 'answer_question');
   try {
     app!.stdin.write('\x1b[A');
+    app!.stdin.write('\r');
     app!.stdin.write('\r');
     await waitFor(() => expect(approval).toHaveBeenCalledOnce());
     app!.stdin.write('会話の下書き');
@@ -559,9 +566,9 @@ it.each(['ja', 'en'] as const)('[SCN-GOALLIST-N1] lists saved completed and abor
   const actions = (names: readonly string[]) => names.map((name) => getLabel(`manager.goalActions.${name}`, lang));
   await openMenu('goal');
   await waitFor(() => expect(menuRows()).toEqual([
-    `${open.objective} — ${getLabel('manager.goalStates.active', lang)}`,
-    `${completed.objective} — ${getLabel('manager.goalStates.completed', lang)}`,
-    `${aborted.objective} — ${getLabel('manager.goalStates.aborted', lang)}`,
+    `…${open.id.slice(-8)} · ${open.objective} — ${getLabel('manager.goalStates.active', lang)}`,
+    `…${completed.id.slice(-8)} · ${completed.objective} — ${getLabel('manager.goalStates.completed', lang)}`,
+    `…${aborted.id.slice(-8)} · ${aborted.objective} — ${getLabel('manager.goalStates.aborted', lang)}`,
   ]));
   app!.stdin.write('\r');
   await waitFor(() => expect(menuRows()).toEqual(actions(['pause', 'abort'])));
@@ -609,7 +616,7 @@ it.each(['ja', 'en'] as const)('deletes a finished goal and its task records fro
   await waitFor(() => expect(store.find(finished.id)).toBeUndefined());
   expect(new TaskStore(cwd).read().tasks.map((task) => task.name)).toEqual(['open-goal-work']);
   await openMenu('goal');
-  await waitFor(() => expect(menuRows()).toEqual([`${open.objective} — ${getLabel('manager.goalStates.active', lang)}`]));
+  await waitFor(() => expect(menuRows()).toEqual([`${open.id.slice(0, 8)} · ${open.objective} — ${getLabel('manager.goalStates.active', lang)}`]));
   expect(await store.get(open.id)).toEqual(open);
   expect(call).not.toHaveBeenCalled();
 });
@@ -665,11 +672,11 @@ it.each(['pause', 'resume', 'abort'] as const)('filters mixed saved goal states 
   const saved: Goal = { ...goalRecord(), objective: 'Eligible first', executionStatus };
   const { store, call } = await mountGoalControls('en', saved);
   const other = await store.create({ ...saved, id: '550e8400-e29b-41d4-a716-446655440001', objective: 'Eligible second' });
-  await store.create({ ...saved, id: '550e8400-e29b-41d4-a716-446655440002', objective: 'Completed candidate', status: 'completed',
+  const completed = await store.create({ ...saved, id: '550e8400-e29b-41d4-a716-446655440002', objective: 'Completed candidate', status: 'completed',
     completion: { goalBranch: saved.branch, goalSha: 'a'.repeat(40), targetBranch: 'main', targetSha: 'b'.repeat(40),
       summary: 'Completed', instructions: ['Verified merge'],
       changeSummary: { filesChanged: 0, additions: 0, deletions: 0, files: [], truncated: false, totalsTruncated: false } } });
-  await store.create({ ...saved, id: '550e8400-e29b-41d4-a716-446655440003', objective: 'Aborted candidate', executionStatus: 'aborted' });
+  const aborted = await store.create({ ...saved, id: '550e8400-e29b-41d4-a716-446655440003', objective: 'Aborted candidate', executionStatus: 'aborted' });
   await openMenu('goal');
   await waitFor(() => {
     const lists = app!.lastFrame()?.match(/╭[^\n]*\n[\s\S]*?╰[^\n]*/gu) ?? [];
@@ -679,8 +686,8 @@ it.each(['pause', 'resume', 'abort'] as const)('filters mixed saved goal states 
     expect(list).toContain(other.objective);
     const row = list!.split('\n').find((line) => line.includes(saved.objective));
     expect(row).toContain(`${saved.objective} — ${getLabel(`manager.goalStates.${executionStatus}`, 'en')}`);
-    expect(menuRows().slice(2)).toEqual([`Completed candidate — ${getLabel('manager.goalStates.completed', 'en')}`,
-      `Aborted candidate — ${getLabel('manager.goalStates.aborted', 'en')}`]);
+    expect(menuRows().slice(2)).toEqual([`…${completed.id.slice(-8)} · Completed candidate — ${getLabel('manager.goalStates.completed', 'en')}`,
+      `…${aborted.id.slice(-8)} · Aborted candidate — ${getLabel('manager.goalStates.aborted', 'en')}`]);
   });
   app!.stdin.write('\x1b[B');
   app!.stdin.write('\r');
@@ -756,7 +763,7 @@ it.each([
   await waitFor(expectAbortedGoal);
   expect(call).not.toHaveBeenCalled();
   await openMenu('goal');
-  await waitFor(() => expect(menuRows()).toEqual([`${saved.objective} — ${getLabel('manager.goalStates.aborted', lang)}`]));
+  await waitFor(() => expect(menuRows()).toEqual([`${saved.id.slice(0, 8)} · ${saved.objective} — ${getLabel('manager.goalStates.aborted', lang)}`]));
   app!.stdin.write('\r');
   await waitFor(() => expect(menuRows()).toEqual([getLabel('manager.goalActions.delete', lang)]));
   app!.stdin.write('\x1b[27u');
@@ -1069,7 +1076,7 @@ it('shows compact pending questions and an ID-free answer hint when notification
     expect(rows.find((row) => row.includes(input.body))).toContain(saved.objective);
     expect(rows.find((row) => row.includes(input.body))).toContain('質問');
     expect(frame).toContain('保存先はどこですか');
-    expect(frame).toContain('^R');
+    expect(frame).toContain(getLabel('manager.selectionHint', 'ja'));
     for (const row of rows) {
       for (const id of [goalId, added.questionId, remaining.questionId]) expect(row).not.toContain(id);
       for (const option of input.options) expect(row).not.toContain(option);
@@ -1085,7 +1092,7 @@ it('shows compact pending questions and an ID-free answer hint when notification
   await waitFor(() => {
     const frame = app!.lastFrame();
     expect(frame).toContain('保存先はどこですか');
-    expect(frame).toContain('^R');
+    expect(frame).toContain(getLabel('manager.selectionHint', 'ja'));
     expect(frame).not.toContain(added.questionId);
     expect(frame).not.toContain(input.body);
   });
@@ -1175,7 +1182,8 @@ it.each([true, false])('keeps human inquiries and custom notifications without p
     const frame = app!.lastFrame()!;
     expect(frame).toContain('出力形式はどれですか');
     expect(frame).toContain('出力先はどこですか');
-    const guidance = frame.split('\n').filter((row) => /\^R|Ctrl\+R/u.test(row));
+    const selectionHint = getLabel('manager.selectionHint', 'ja');
+    const guidance = frame.split('\n').filter((row) => row.includes(selectionHint));
     expect(guidance.length).toBeGreaterThan(0);
     for (const row of guidance) {
       expect(row).not.toContain(human.questionId);

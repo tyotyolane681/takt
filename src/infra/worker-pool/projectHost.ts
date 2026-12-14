@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { spawnManagedProcess } from '../../shared/utils/spawn.js';
-import { ProjectReplySchema, type ProjectReply, type ProjectRequest } from '../../core/worker-pool/projectProtocol.js';
+import { PROJECT_REQUEST_TIMEOUT_MS, ProjectReplySchema, type ProjectReply, type ProjectRequest } from '../../core/worker-pool/projectProtocol.js';
 import type { PendingTaskReason, ProjectClaimRetry, ProjectStartResult, ProjectWaitingResult, ProjectWork, WorkerProject } from '../../core/worker-pool/types.js';
 import { reportDaemonError } from '../daemon/diagnostics.js';
 import type { RemoteProjectRequest, RemoteProjectReply } from '../../core/worker-pool/remoteProtocol.js';
@@ -22,6 +23,8 @@ export class BuiltinProjectHost implements WorkerProject {
   private failure: { reason: unknown } | undefined;
   private ended = false;
   private stderr = '';
+  private readonly stderrDecoder = new StringDecoder('utf8');
+  private stderrDecoderEnded = false;
 
   constructor(private readonly cwd: string, configDirectory: string, private readonly finished: (taskName?: string) => void, remoteEnabled = false) {
     // Source execution uses the repository's installed tsx ESM loader; packaged execution needs no loader.
@@ -34,9 +37,13 @@ export class BuiltinProjectHost implements WorkerProject {
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''}${sourceLoader}`,
         TAKT_SLACK_APP_TOKEN: undefined, TAKT_SLACK_BOT_TOKEN: undefined },
     }, undefined);
-    this.managed.child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-8_192);
+    this.managed.child.stderr?.on('data', (chunk: Buffer | string) => {
+      this.appendStderr(typeof chunk === 'string' ? chunk : this.stderrDecoder.write(chunk));
     });
+    this.managed.child.stderr?.once('end', () => this.finishStderr());
+    // `waitForExit()` resolves on the leader's `exit`; stderr can still receive
+    // bytes after that, so finalize the decoder on EOF/`close` instead.
+    this.managed.child.once('close', () => this.finishStderr());
     this.exited = this.managed.waitForExit().then(async (exit) => {
       const describeExit = () => new Error(`Builtin worker process exited (code=${exit.code}, signal=${exit.signal}): ${this.stderr}`);
       if (exit.code !== 0 || this.closing === undefined) this.recordFailure(describeExit());
@@ -69,6 +76,16 @@ export class BuiltinProjectHost implements WorkerProject {
     this.managed.child.on('disconnect', () => {
       if (this.closing === undefined) this.closeAfterFailure(new Error('Builtin worker IPC disconnected'));
     });
+  }
+
+  private appendStderr(text: string): void {
+    this.stderr = (this.stderr + text).slice(-8_192);
+  }
+
+  private finishStderr(): void {
+    if (this.stderrDecoderEnded) return;
+    this.stderrDecoderEnded = true;
+    this.appendStderr(this.stderrDecoder.end());
   }
 
   private report(error: unknown): void {
@@ -118,7 +135,8 @@ export class BuiltinProjectHost implements WorkerProject {
         };
         const kind = request.kind === 'remote' ? `remote/${request.request.kind}` : request.kind;
         this.pending.set(request.id, { kind, sentAt: performance.now(), resolve, reject });
-        timer = setTimeout(() => failRequest(new Error('Builtin worker request timed out')), 30_000);
+        const timeout = 'deadlineAt' in request ? Math.max(0, request.deadlineAt - Date.now()) : PROJECT_REQUEST_TIMEOUT_MS;
+        timer = setTimeout(() => failRequest(new Error('Builtin worker request timed out')), timeout);
         try {
           this.managed.child.send(request, (error: Error | null) => {
             if (error !== null) failRequest(error);
@@ -143,13 +161,13 @@ export class BuiltinProjectHost implements WorkerProject {
   }
 
   async start(taskName: string, workerName: string): Promise<ProjectStartResult> {
-    const reply = await this.request({ kind: 'start', id: randomUUID(), taskName, workerName });
+    const reply = await this.request({ kind: 'start', id: randomUUID(), deadlineAt: Date.now() + PROJECT_REQUEST_TIMEOUT_MS, taskName, workerName });
     if (reply.kind !== 'started') throw new Error('Unexpected builtin worker start reply');
     return reply.result;
   }
 
   async remote(request: RemoteProjectRequest): Promise<RemoteProjectReply> {
-    const reply = await this.request({ kind: 'remote', id: randomUUID(), request });
+    const reply = await this.request({ kind: 'remote', id: randomUUID(), deadlineAt: Date.now() + PROJECT_REQUEST_TIMEOUT_MS, request });
     if (reply.kind !== 'remote') throw new Error('Unexpected remote worker project reply');
     return reply.result;
   }

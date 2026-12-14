@@ -1,16 +1,19 @@
+import { displayedConversationMessage } from '../../shared/conversations/message-attachment.js';
+import { useProposalDiscussion } from './useProposalDiscussion.js';
 import { useManagerImages } from './useManagerImages.js';
 import { basename } from 'node:path';
 import { Box, Text, useStdout } from 'ink';
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from 'react';
 import { useManagerAbortConfirmation, type ManagerGoalConfirmationTarget } from './useManagerAbortConfirmation.js';
 import { useManagerQuestionAnswer, type SaveManagerAnswer } from './useManagerQuestionAnswer.js';
-import type { PendingQuestion } from './inquiryAnswer.js';
+import { includesPendingQuestion, isPendingHumanQuestion, questionDiscussionMessage, questionProject, type PendingQuestion } from './inquiryAnswer.js';
 import { useManagerSummaryApproval } from './useManagerSummaryApproval.js';
-import { MAKE_GOAL_COMMAND, useManagerInput } from './useManagerInput.js';
+import { useManagerInput } from './useManagerInput.js';
 import { ManagerAnswerDialog } from './ManagerAnswerDialog.js';
 import { ManagerAbortDialog } from './ManagerAbortDialog.js';
-import { ManagerSummaryDialog } from './ManagerSummaryDialog.js';
+import { ManagerSummaryDialog, summaryDialogRows } from './ManagerSummaryDialog.js';
 import { formatPendingSummary } from './summaryDisplay.js';
+import type { PendingSummary } from '../../infra/conversations/schema.js';
 import { ManagerSelectionDialog } from './ManagerSelectionDialog.js';
 import { ManagerEpicDialog, formatManagerEpicDetail } from './ManagerEpicDialog.js';
 import { layoutQuestionBody } from './questionBodyLayout.js';
@@ -18,17 +21,20 @@ import { useManagerEpics } from './useManagerEpics.js';
 import { isGoalSelectionCandidate, useManagerSelection, type GoalOperation, type ManagerSelectedTarget, type ManagerSelectionCommand } from './useManagerSelection.js';
 import { formatGoalName } from './goalDisplay.js';
 import type { ManagerExecutionContext } from './startupResolution.js';
-import type { ConversationIpcClient } from './conversationIpcClient.js';
-import type { ConversationCommand, OperationResult } from './conversationPort.js';
-import { CLEAR_COMMAND } from './conversationCommands.js';
+import type { ConversationClientSnapshot, ConversationIpcClient } from './conversationIpcClient.js';
+import type { ConversationCommand, ConversationState, OperationResult } from './conversationPort.js';
+import { CLEAR_COMMAND, MAKE_GOAL_COMMAND } from './conversationCommands.js';
+import { makeGoalRequest } from './goalProposalRequest.js';
 import type { ConversationActivity } from '../../shared/types/conversation-activity.js';
 import { MAX_VISIBLE_ROWS, PromptInput } from '../tui/PromptInput.js';
 import { layoutPromptRows } from '../tui/promptLayout.js';
 import { resolveSlashCompletions } from '../tui/slashCompletion.js';
-import { useSlashCompletion } from '../tui/useSlashCompletion.js';
+import { useConversationSkillCompletion } from '../tui/useConversationSkillCompletion.js';
+import { prepareSkillSubmission } from '../tui/skillSubmission.js';
 import { TranscriptView, type TranscriptEntry } from '../tui/TranscriptEntryView.js';
 import { StatusLine } from '../tui/StatusLine.js';
-import { applyEditorKey, createEditorState, type EditorState } from '../tui/editorState.js';
+import { layoutShortcutHints, ShortcutHints } from '../tui/ShortcutHints.js';
+import { applyEditorKey, createEditorState, rememberEditorText, type EditorState } from '../tui/editorState.js';
 import { FALLBACK_USER_MESSAGE_COLORS } from '../tui/terminalColors.js';
 import { toDisplayText, toSingleLineText } from '../tui/displayText.js';
 import { getErrorMessage } from '../../shared/utils/index.js';
@@ -40,6 +46,7 @@ import { ToolActivityView } from '../tui/ToolActivityView.js';
 import { MAX_QUEUE_ROWS, QueueView } from '../tui/QueueView.js';
 import { useConversationToolHistory } from './useConversationToolHistory.js';
 import type { ToolActivityEntry } from '../../shared/tool-activity/types.js';
+import { formatUnconfirmedIssue } from './registrationIssueOutcome.js';
 
 const MANAGER_COMMANDS = [{ command: MAKE_GOAL_COMMAND, labelKey: 'manager.makeGoalDescription' },
   { command: '/verify', labelKey: 'interactive.commands.verify' }, { command: CLEAR_COMMAND, labelKey: 'manager.clearDescription' }];
@@ -48,6 +55,8 @@ const MIN_STATUS_HEADING_WIDTH = 12;
 const CLEAR_TERMINAL = '\x1b[2J\x1b[3J\x1b[H';
 
 const DEFAULT_MANAGER_REFRESH_INTERVAL_MS = 500;
+
+type ProposalCommand = 'approve_summary' | 'verify_summary_quint' | 'dismiss_summary';
 
 export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, assignment, refreshIntervalMs = DEFAULT_MANAGER_REFRESH_INTERVAL_MS }: {
   assignment: ManagerExecutionContext['assignment'];
@@ -65,6 +74,8 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
   const [editor, setEditor] = useState(editorRef.current);
   const answerEditorRef = useRef(createEditorState(''));
   const [answerEditor, setAnswerEditor] = useState(answerEditorRef.current);
+  const discussionEditorRef = useRef(createEditorState(''));
+  const [discussionEditor, setDiscussionEditor] = useState(discussionEditorRef.current);
   const [entries, setEntries] = useState<TranscriptEntry[]>(() => initialDiagnostics.map((content) => ({ role: 'system', content: toDisplayText(content) })));
   const [transcriptGeneration, setTranscriptGeneration] = useState(0);
   const [approve, setApprove] = useState(false);
@@ -76,7 +87,7 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
   const summaryOperation = useRef<string | null>(null);
   const clearOperation = useRef<string | null>(null);
   const active = useRef(false);
-  const registering = useRef(false);
+  const proposalOperation = useRef<{ kind: ProposalCommand; conversationId: string; operationId: string | null; acceptedSequence?: number } | null>(null);
   const selected = useRef(false);
   const mounted = useRef(true);
   const exiting = useRef(false);
@@ -101,15 +112,19 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     return () => { stdout.off('resize', handleResize); };
   }, [stdout]);
   const contentWidth = Math.max(1, (columns ?? 80) - 6);
-  const bodyWidth = Math.max(1, (columns ?? 80) - 2);
+  const bodyWidth = Math.max(1, (columns ?? 80) - 4);
   const ja = lang === 'ja';
+  const isRegistering = (current = client.getSnapshot()): boolean => {
+    const proposal = proposalOperation.current;
+    return current.state?.running?.kind === 'verify_summary_quint' || proposal !== null &&
+      (current.connection !== 'connected' || current.readStatus !== 'complete' || current.state?.conversationId === proposal.conversationId);
+  };
   const resetChoice = (): void => { selected.current = false; setApprove(false); };
   const abortConfirmation = useManagerAbortConfirmation({ selected, setApprove, resetChoice });
   const { abortTarget, setAbortTarget } = abortConfirmation;
-  const questionAnswer = useManagerQuestionAnswer(bodyWidth);
-  const { answerTarget, clearAnswer, beginAnswer } = questionAnswer;
+  const questionAnswer = useManagerQuestionAnswer(bodyWidth, lang);
+  const { answerTarget, clearAnswer, beginAnswer, discussion, finishDiscussion } = questionAnswer;
   const selection = useManagerSelection();
-  const slashCompletion = useSlashCompletion(resolveSlashCompletions(editor.text, lang, { formalSpec: true }, MANAGER_COMMANDS));
   const state = snapshot.state;
   const busy = sending || state?.running != null || (state?.queuedMessageCount ?? 0) > 0;
   const running = state?.running;
@@ -131,20 +146,35 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
       && current?.generation === running?.generation ? current : null);
   }, [running?.operationId, running?.generation, snapshot.connection]);
   active.current = busy;
-  const canApprove = snapshot.connection === 'connected' && snapshot.readStatus === 'complete';
+  const canApprove = (): boolean => {
+    const current = client.getSnapshot();
+    return current.connection === 'connected' && current.readStatus === 'complete';
+  };
+  const appendDisplayText = (content: string, role: TranscriptEntry['role']): void => {
+    if (mounted.current) setEntries((previous) => [...previous, { role, content: toDisplayText(content) }]);
+  };
   const append = (content: string, role: TranscriptEntry['role'] = 'system'): void => {
-    if (mounted.current) setEntries((previous) => [...previous, { role, content: toDisplayText(sanitizeSensitiveText(content)) }]);
+    appendDisplayText(sanitizeSensitiveText(content), role);
+  };
+  const appendSummary = (current: ConversationState | null, afterClear = false): void => {
+    if (current === null) return;
+    const proposal = current.proposals[0];
+    if (proposal === undefined) return;
+    const key = `${current.conversationId}:${proposal.proposalId}:${proposal.revision}`;
+    if (!afterClear && displayedSummaries.current.has(key)) return;
+    displayedSummaries.current.add(key);
+    append(formatPendingSummary(proposal, lang), 'assistant');
   };
   const appendUserMessage = (message: { operationId: string; message: string }): void => {
     if (displayedMessages.current.has(message.operationId)) return;
     displayedMessages.current.add(message.operationId);
-    append(message.message, 'user');
+    append(displayedConversationMessage(message.message).text, 'user');
   };
   const appendTool = (entry: ToolActivityEntry): void => {
     const content = tools.transcript(entry);
     if (mounted.current && content !== undefined) setEntries((previous) => [...previous, { role: 'tool', content: toDisplayText(content) }]);
   };
-  const send = async (command: ConversationCommand, onAccepted?: (id: string) => void): Promise<string | null> => {
+  const send = async (command: ConversationCommand, onAccepted?: (id: string, acceptedSequence?: number) => void): Promise<string | null> => {
     submitting.current++;
     setSending(true);
     try {
@@ -163,17 +193,15 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     }
     finally { submitting.current--; if (mounted.current) setSending(submitting.current > 0); }
   };
-  const summaryApproval = useManagerSummaryApproval({ selected, setApprove, resetChoice,
-    dismissSummary: async (revision) => {
-      const conversationId = client.getSnapshot().state?.conversationId;
-      if (conversationId === undefined) return;
-      if (await send({ kind: 'dismiss_summary', revision, conversationId }) === null) {
-        setPending(client.getSnapshot().state?.pending ?? null);
-      }
-    } });
+  const proposalDiscussion = useProposalDiscussion();
+  const summaryApproval = useManagerSummaryApproval({
+    dismissSummary: (proposal) => submitProposal({ kind: 'dismiss_summary' }, proposal),
+    discussProposal: proposalDiscussion.select,
+  });
   const { pending, setPending } = summaryApproval;
   const edit = (next: EditorState): void => { editorRef.current = next; setEditor(next); };
   const editAnswer = (next: EditorState): void => { answerEditorRef.current = next; setAnswerEditor(next); };
+  const editDiscussion = (next: EditorState): void => { discussionEditorRef.current = next; setDiscussionEditor(next); };
   const currentAssignment = snapshot.items.find((item) => item.kind === 'assignment')?.assignment ?? assignment;
   if (currentAssignment.kind === 'daemon') throw new Error('Manager view received a director assignment');
   const epicItems = snapshot.items.flatMap((item) => item.kind === 'epic' ? [item] : []);
@@ -183,7 +211,7 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     ? [] : formatManagerEpicDetail(epics.selected, lang, bodyWidth);
   const goals = snapshot.items.flatMap((item) => item.kind === 'goal' ? [item.goal] : []);
   const questions: PendingQuestion[] = snapshot.items.flatMap((item): PendingQuestion[] => {
-    if (item.kind !== 'inquiry') return [];
+    if (item.kind !== 'inquiry' || !isPendingHumanQuestion(item.inquiry.question)) return [];
     const { target, question, objective } = item.inquiry;
     if (target.goalId === null) return [{ ...target, question }];
     if (objective === undefined) throw new Error('Missing inquiry objective');
@@ -194,24 +222,29 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     if (snapshot.connection !== 'connected' || snapshot.readStatus === 'complete') savingAnswer.current = null;
   }, [snapshot.connection, snapshot.readStatus]);
   useEffect(() => {
-    if (snapshot.connection !== 'connected' || snapshot.readStatus !== 'complete' || answerTarget === null) return;
-    if (!questions.some(({ question }) => question.id === answerTarget.pending.question.id)) {
+    if (snapshot.connection !== 'connected' || snapshot.readStatus !== 'complete') return;
+    if (answerTarget !== null && !includesPendingQuestion(questions, answerTarget.pending)) {
       clearAnswer(answerTarget.pending.question.id);
       editAnswer(createEditorState(''));
     }
-  }, [snapshot.connection, snapshot.readStatus, snapshot.items]);
+    if (discussion !== null && !includesPendingQuestion(questions, discussion.pending)) {
+      const draft = discussionEditorRef.current.text;
+      finishDiscussion();
+      editDiscussion(createEditorState(''));
+      if (draft.trim() !== '') {
+        edit(rememberEditorText(editorRef.current, draft));
+        append(getLabel('manager.discussionDraftSaved', lang));
+      } else append(getLabel('manager.discussionClosed', lang));
+    }
+  }, [snapshot.connection, snapshot.readStatus, snapshot.items, discussion]);
   useEffect(() => {
-    setPending(state?.pending ?? null);
+    setPending(state?.proposals[0] ?? null);
+    summaryApproval.reset();
     resetChoice();
-  }, [state?.revision, state?.pending]);
+  }, [state?.conversationId, state?.revision, state?.proposals[0]?.proposalId]);
   useEffect(() => {
-    if (state?.pending == null) return;
-    const key = `${state.conversationId}:${state.pending.revision}`;
-    if (displayedSummaries.current.has(key)) return;
-    const content = formatPendingSummary(state.pending, lang);
-    displayedSummaries.current.add(key);
-    append(content, 'assistant');
-  }, [state?.conversationId, state?.pending, lang]);
+    appendSummary(state);
+  }, [state?.conversationId, state?.proposals[0], lang]);
   useEffect(() => {
     if (snapshot.error !== null && snapshot.error !== lastError.current) append(snapshot.error);
     lastError.current = snapshot.error;
@@ -224,10 +257,12 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
   }, [snapshot.items, snapshot.readStatus, snapshot.error]);
   /** 結果を会話ログへ一度だけ積む。ライブの配送とスナップショットからの復元で同じ表示にする。 */
   const appendResult = (result: OperationResult, operationId: string, goal?: ManagerGoalConfirmationTarget['goal']): void => {
+    if (proposalOperation.current?.operationId === operationId) finishProposalOperation();
     if (displayedResults.current.has(operationId)) return;
     displayedResults.current.add(operationId);
     // 保存済みの結果がライブより先に届いても消すように、表示の入口で判定する。
-    if (clearOperation.current === operationId && result.kind === 'notice' && mounted.current) {
+    const cleared = clearOperation.current === operationId && result.kind === 'notice' && mounted.current;
+    if (cleared) {
       // Static は書き出した行を端末に残し、何件目まで書いたかも覚えている。配列を空にするだけでは
       // 前の会話が画面に残り、続く通知も書かれないため、端末を消してから Static を作り直す。
       // 消去は新しい Static が書き出す前に済ませる必要があるので、描画後の Effect ではなくここで行う。
@@ -235,14 +270,18 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
       setEntries([]);
       setTranscriptGeneration((generation) => generation + 1);
     }
-    if (result.kind === 'goal_registered') append(getLabel('manager.goalRegistered', lang, {
-      name: formatGoalName(result.goal.objective), id: result.goal.id, branch: result.goal.branch,
-    }));
-    else {
+    if (result.kind === 'goal_registered') {
+      append(getLabel('manager.goalRegistered', lang, {
+        name: formatGoalName(result.goal.objective, result.goal.title), id: result.goal.id, branch: result.goal.branch,
+      }));
+      if (result.goal.trackingIssue !== undefined) append(getLabel('manager.trackingIssue', lang, { url: result.goal.trackingIssue.url }));
+      if (result.skippedTrackingIssue !== undefined) append(formatUnconfirmedIssue(result.skippedTrackingIssue, lang));
+    } else {
       const message = goal !== undefined && result.kind === 'notice'
-        ? formatGoalName(goal.objective) + '\n' + result.message : result.message;
+        ? formatGoalName(goal.objective, goal.title) + '\n' + result.message : result.message;
       append(message, result.kind === 'reply' ? 'assistant' : 'system');
     }
+    if (cleared) appendSummary(client.getSnapshot().state, true);
     if (result.kind === 'error' && result.answerSaved) append(getLabel('manager.conversation.answer_saved', lang));
   };
   const showResult = (result: OperationResult, operationId: string): void => {
@@ -255,7 +294,7 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     if (goalOperation?.kind === 'abort') setAbortTarget(result.kind === 'error'
       ? { goal: goalOperation.goal, retry: true, kind: 'abort' } : null);
     if (summaryOperation.current === operationId) {
-      if (result.kind === 'reply' && latest.current.state?.pending == null) append(getLabel('manager.goSummaryUnavailable', lang));
+      if (result.kind === 'reply' && latest.current.state?.proposals[0] == null) append(getLabel('manager.goSummaryUnavailable', lang));
       summaryOperation.current = null;
       setSummarizing(false);
     }
@@ -266,21 +305,40 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
       if (clearAnswer(answer.questionId)) editAnswer(createEditorState(''));
       setEntries((previous) => [...previous, { role: 'user', content: toDisplayText(answer.text) }]);
     }
-    registering.current = false;
     void client.refresh().catch((error: unknown) => append(getErrorMessage(error)));
+  };
+  const finishProposalOperation = (): void => {
+    const kind = proposalOperation.current?.kind;
+    proposalOperation.current = null;
+    if (kind === 'dismiss_summary') setPending(client.getSnapshot().state?.proposals[0] ?? null);
   };
   useEffect(() => {
     mounted.current = true;
     let observedRunning = client.getSnapshot().state?.running;
     const observeState = (): void => {
       const current = client.getSnapshot();
+      if (current.state?.running?.kind === 'verify_summary_quint' && summaryApproval.isChoosingIssue()) {
+        summaryApproval.closeIssueChoice();
+      }
       if (current.connection === 'connected' && current.readStatus === 'complete') {
+        if (current.state !== null && proposalOperation.current !== null
+          && proposalOperation.current.conversationId !== current.state.conversationId) proposalOperation.current = null;
         for (const item of current.items) {
           if (item.kind === 'user_message') {
             if (!item.pending || current.state?.running?.operationId === item.operationId) appendUserMessage(item);
           } else if (item.kind === 'tool_history') {
             for (const entry of item.history.history.entries) appendTool(entry);
-          } else if (item.kind === 'turn_result') appendResult(item.result, item.operationId);
+          } else if (item.kind === 'turn_result') {
+            const proposal = proposalOperation.current;
+            // /clear は同じ会話の人の操作を追い越さず、完了すると古い結果が履歴から省かれる。
+            if (proposal?.acceptedSequence !== undefined && proposal.conversationId === current.state?.conversationId
+              && item.acceptedSequence > proposal.acceptedSequence && item.result.kind === 'notice'
+              && current.items.some((message) => message.kind === 'user_message' && message.operationId === item.operationId
+                && message.message.trim() === CLEAR_COMMAND)) {
+              finishProposalOperation();
+            }
+            appendResult(item.result, item.operationId);
+          }
         }
       }
       const state = current.state;
@@ -312,7 +370,7 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
         if (current.connection === 'connected'
           && !(interrupted?.operationId === output.operationId && interrupted.generation === output.generation)
           && (running == null || running.operationId === output.operationId && running.generation === output.generation)) {
-          append(output.message, 'assistant');
+          appendDisplayText(output.message, 'thinking');
         }
       } else if (output.kind === 'progress' || output.kind === 'reply' || output.kind === 'notice') {
         append(output.message, output.kind === 'reply' ? 'assistant' : 'system');
@@ -325,27 +383,46 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     }, refreshIntervalMs);
     return () => { mounted.current = false; clearInterval(timer); unsubscribeState(); unsubscribe(); client.close(); };
   }, [client]);
-  const register = async (revision: number): Promise<void> => {
+  const submitProposal = async (decision: { kind: 'approve_summary'; createIssue: boolean } | { kind: 'verify_summary_quint' | 'dismiss_summary' },
+    target: PendingSummary): Promise<void> => {
+    const { kind } = decision;
     const current = client.getSnapshot();
-    if (current.connection !== 'connected' || current.readStatus !== 'complete'
-      || registering.current || current.state?.pending?.revision !== revision) return;
-    const conversationId = current.state.conversationId;
-    registering.current = true;
+    const selected = current.state?.proposals[0];
+    if (current.connection !== 'connected' || current.readStatus !== 'complete' || isRegistering(current)
+      || selected?.proposalId !== target.proposalId || selected.revision !== target.revision || current.state === null) {
+      if (kind === 'dismiss_summary') setPending(selected ?? null);
+      return;
+    }
+    const { conversationId } = current.state;
+    const proposal = { kind, conversationId, operationId: null };
+    proposalOperation.current = proposal;
     resetChoice();
-    if (await send({ kind: 'approve_summary', revision, conversationId }) === null) registering.current = false;
+    summaryApproval.reset();
+    const accepted = await send({ ...decision, proposalId: target.proposalId, revision: target.revision, conversationId }, (operationId, acceptedSequence) => {
+      if (proposalOperation.current === proposal) proposalOperation.current = { ...proposal, operationId, acceptedSequence };
+    });
+    if (accepted === null && proposalOperation.current === proposal) finishProposalOperation();
   };
   const submit = (text: string): void => {
-    const summaryRequest = text.trim() === MAKE_GOAL_COMMAND;
+    const discussing = finishDiscussion();
+    const summaryRequest = discussing === null && text.trim() === MAKE_GOAL_COMMAND;
+    const attachment = discussing === null && !['/verify', CLEAR_COMMAND].includes(text.trim()) ? proposalDiscussion.getTarget() : null;
     if (summaryRequest) setSummarizing(true);
     resetChoice();
     const sending = messageQueue.current.then(async () => {
+      if (!mounted.current || exiting.current) return;
       const resolved = await images.resolve(text);
-      void send({ kind: 'message', ...(resolved.ids.length === 0 ? {} : { imageAttachmentIds: resolved.ids }),
-        text: summaryRequest ? getLabel('manager.goSummaryRequest', lang) : resolved.text,
-        ...(summaryRequest ? { display: false, requestProposal: true } : {}) },
+      const prepared = await prepareSkillSubmission(resolved.text, lang);
+      if (!mounted.current || exiting.current) return;
+      if (prepared.kind === 'error') { append(prepared.message); return; }
+      const command = summaryRequest ? makeGoalRequest(lang) : { kind: 'message' as const,
+        text: discussing === null ? prepared.text : questionDiscussionMessage(discussing, prepared.text, lang) };
+      const proposalReference = proposalDiscussion.take(attachment);
+      void send({ ...command, ...(proposalReference === undefined ? {} : { proposalReference }),
+        ...(resolved.ids.length === 0 ? {} : { imageAttachmentIds: resolved.ids }) },
       (accepted) => {
         if (summaryRequest) summaryOperation.current = accepted;
-        if (text.trim() === CLEAR_COMMAND) clearOperation.current = accepted;
+        if (discussing === null && text.trim() === CLEAR_COMMAND) clearOperation.current = accepted;
       }).then((id) => { if (id === null && summaryRequest) setSummarizing(false); });
     });
     messageQueue.current = sending.catch((error: unknown) => {
@@ -392,26 +469,40 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     if (operationId === null && savingAnswer.current === saving) savingAnswer.current = null;
   };
   const openMenu = (kind: ManagerSelectionCommand): void => {
-    if (kind === 'answer' && registering.current) return;
+    if (kind === 'answer' && isRegistering()) return;
+    summaryApproval.closeIssueChoice();
     epics.close();
     clearAnswer(); setAbortTarget(null); resetChoice();
     if (!selection.open(kind, display)) append(getLabel('manager.selectionEmpty.' + kind, lang));
     void client.refresh().catch((error: unknown) => append(getErrorMessage(error)));
   };
   const openEpics = (): void => {
+    summaryApproval.closeIssueChoice();
     clearAnswer();
     if (!epicsOpen) setAbortTarget(null);
     resetChoice(); selection.close(); epics.open();
     void client.refresh().catch((error: unknown) => append(getErrorMessage(error)));
   };
-  const visibleEditor = answerTarget === null ? editor : answerEditor;
+  const questionInput = answerTarget !== null || discussion !== null;
+  const visibleEditor = discussion !== null ? discussionEditor : answerTarget !== null ? answerEditor : editor;
   const conversationInput = !epicsOpen && answerTarget === null && selection.selection === null && abortTarget === null;
+  const slashCompletion = useConversationSkillCompletion(visibleEditor.text, conversationInput,
+    discussion === null ? resolveSlashCompletions(editor.text, lang, { formalSpec: true }, MANAGER_COMMANDS) : []);
+  const resetCompletion = slashCompletion.reset;
+  useEffect(() => { resetCompletion(); }, [discussion, resetCompletion]);
   const [imageNotice, setImageNotice] = useState<string | null>(null);
   const images = useManagerImages({ lang, client, connection: snapshot.connection, enabled: conversationInput && !exiting.current,
-    insert: (text) => { edit(applyEditorKey(editorRef.current, { kind: 'insert', text })); slashCompletion.reset(); },
+    insert: (text) => {
+      if (discussion === null) edit(applyEditorKey(editorRef.current, { kind: 'insert', text }));
+      else editDiscussion(applyEditorKey(discussionEditorRef.current, { kind: 'insert', text }));
+      slashCompletion.reset();
+    },
     notice: setImageNotice,
   });
-  const summaryVisible = !epicsOpen && !registering.current && pending !== null && selection.selection === null && answerTarget === null && abortTarget === null;
+  const isSummaryVisible = (current: ConversationClientSnapshot): boolean => proposalDiscussion.target === null && !epics.isOpen()
+    && !isRegistering(current) && pending !== null && !selection.isOpen() && !questionInput && abortTarget === null;
+  const summaryVisible = isSummaryVisible(snapshot);
+  const proposalAttachment = !questionInput && conversationInput ? proposalDiscussion.target : null;
   const selectingSummary = summaryVisible && editor.text === '';
   const repositoryDirectories = currentAssignment.repositoryDirectories;
   const startupRepositoryDirectory = assignment.startupRepositoryDirectory ?? cwd;
@@ -420,12 +511,9 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     : getLabel(repositoryDirectories.length > 1 ? 'manager.assignmentHeadingMultiple' : 'manager.assignmentHeading', lang, {
       name: toSingleLineText(basename(headingRepository)), count: String(repositoryDirectories.length - 1),
     });
-  const inputHint = getLabel(selectingSummary
+  const inputHint = getLabel(selectingSummary && summaryApproval.issueChoice !== null ? 'manager.summary.issueHint' : selectingSummary
     ? (busy ? 'manager.summaryInputHintWorking' : 'manager.summaryInputHint')
     : 'manager.inputHint', lang);
-  const hintSeparator = selectingSummary ? ' / ' : '  ';
-  const hintItems = inputHint.split(hintSeparator).map((item, index, items) =>
-    item + (index < items.length - 1 ? hintSeparator : ''));
   const statusDetails = getLabel('manager.counts', lang, {
     goals: String(goals.filter((goal) => isGoalSelectionCandidate('abort', goal) && !goal.awaitingHumanMerge).length),
     awaiting: String(goals.filter((goal) => isGoalSelectionCandidate('abort', goal) && goal.awaitingHumanMerge).length),
@@ -446,21 +534,11 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     ...(state?.interrupted ? [getLabel('manager.conversation.interrupted', lang)] : []),
   ];
   const epicNoticeLines = epicsOpen ? noticeMessages.flatMap((text) => layoutQuestionBody(text, statusWidth)) : [];
-  const epicFooterLines: string[] = [];
-  if (epicsOpen) {
-    let line = '';
-    for (const item of hintItems) {
-      if (line !== '' && measureWidth(line + item) > statusWidth) {
-        epicFooterLines.push(...layoutQuestionBody(line, statusWidth));
-        line = '';
-      }
-      line += item;
-    }
-    epicFooterLines.push(...layoutQuestionBody(line, statusWidth));
-  }
+  const showShortcuts = discussion !== null || (!questionInput && selection.selection?.kind !== 'answer');
+  const shortcuts = layoutShortcutHints(discussion !== null ? getLabel('manager.discussionHint', lang) : inputHint, statusWidth);
   // Reserve dialog/prompt borders, status/footer rows and Ink's final line break.
   const epicChromeRows = 2 + epicTitleLines.length + epicHintLines.length + epicNoticeLines.length
-    + 1 + 2 + epicFooterLines.length + (splitStatus ? 2 : 1) + 1;
+    + 1 + 2 + shortcuts.height + (splitStatus ? 2 : 1) + 1;
   const minimumEpicRows = epics.navigation?.kind === 'list' ? 2 : 1;
   const epicPromptRows = Math.max(1, Math.min(MAX_VISIBLE_ROWS,
     epicsOpen ? layoutPromptRows(visibleEditor.text, visibleEditor.cursor, contentWidth).rows.length : MAX_VISIBLE_ROWS,
@@ -475,33 +553,28 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
     ...(hiddenQueued > 0 ? [getLabel('tui.ui.queuedMore', lang, { count: String(hiddenQueued) })] : [])].join('  ');
   const promptRows = Math.min(MAX_VISIBLE_ROWS, layoutPromptRows(visibleEditor.text, visibleEditor.cursor, contentWidth).rows.length);
   const completionRows = conversationInput ? Math.min(3, slashCompletion.completions.length) : 0;
-  let hintRows = 1;
-  let hintRowWidth = 0;
-  for (const item of hintItems) {
-    const width = measureWidth(item);
-    if (hintRowWidth > 0 && hintRowWidth + width > statusWidth) {
-      hintRows++;
-      hintRowWidth = 0;
-    }
-    hintRowWidth += width;
-  }
   const toolContentHeight = epicsOpen || selection.selection !== null || answerTarget !== null || abortTarget !== null ? 0
-    : Math.max(0, (rows ?? 24) - promptRows - 2 - completionRows - 1 - hintRows - queueRows
-      - (splitStatus ? 2 : 1) - (summaryVisible ? 6 : 0)
+    : Math.max(0, (rows ?? 24) - promptRows - 2 - completionRows - 1 - (showShortcuts ? shortcuts.height : 0) - queueRows
+      - (splitStatus ? 2 : 1) - (summaryVisible ? summaryDialogRows(statusWidth, lang) : 0) - Number(discussion !== null) - Number(proposalAttachment !== null)
       - Number(snapshot.connection !== 'connected') - Number(snapshot.readStatus !== 'complete') - Number(state?.interrupted === true));
   const toolHeight = tools.height(toolContentHeight);
   useManagerInput({
-    exiting, active, registering, savingAnswer, editorRef: answerTarget === null ? editorRef : answerEditorRef,
-    edit: answerTarget === null ? edit : editAnswer, submit, images, currentHandlers: currentInputHandlers,
+    exiting, active, isRegistering, savingAnswer, editorRef: discussion !== null ? discussionEditorRef : answerTarget !== null ? answerEditorRef : editorRef,
+    edit: discussion !== null ? editDiscussion : answerTarget !== null ? editAnswer : edit, submit, images, currentHandlers: currentInputHandlers,
     onExit: () => { void images.stop().then(onExit); }, contentWidth, canApprove,
     abortTurn: () => {
       const running = latest.current.state?.running;
+      if (running?.kind !== 'verify_summary_quint') setPending(null);
       if (running != null) void send({ kind: 'abort_turn', operationId: running.operationId, generation: running.generation }, () => {
         interruptedTurn.current = { operationId: running.operationId, generation: running.generation };
       });
     },
-    abortConfirmation, questionAnswer, summaryApproval, selection, selectTarget,
-    confirmGoalOperation: (target) => changeGoal(target.kind, target.goal, true, target.retry), saveAnswer, register, openMenu,
+    abortConfirmation, questionAnswer, summaryApproval, isSummaryVisible: () => isSummaryVisible(client.getSnapshot()), selection, selectTarget,
+    confirmGoalOperation: (target) => changeGoal(target.kind, target.goal, true, target.retry), saveAnswer, openMenu,
+    register: (proposal, createIssue) => submitProposal({ kind: 'approve_summary', createIssue }, proposal),
+    verifyProposal: (proposal) => submitProposal({ kind: 'verify_summary_quint' }, proposal),
+    hasProposalAttachment: proposalDiscussion.target !== null,
+    clearProposalDiscussion: () => proposalAttachment !== null && proposalDiscussion.detach(),
     isEpicsOpen: epics.isOpen, openEpics,
     handleEpicInput: (key) => epics.handleInput(key, Math.max(0, epicDetailLines.length - epicPageRows), epicPageRows),
     slashCompletion,
@@ -512,7 +585,7 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
   const baseLabel = activityLabel ?? (state?.queuedMessageCount
     ? getLabel('manager.conversation.waiting', lang, { count: String(state.queuedMessageCount) })
     : summarizing ? getLabel('manager.summaryWorking', lang)
-    : running?.kind === 'turn' ? getLabel('tui.ui.thinking', lang) : ja ? '処理中' : 'Working');
+    : running?.kind === 'turn' || running?.kind === 'verify_summary_quint' ? getLabel('tui.ui.thinking', lang) : ja ? '処理中' : 'Working');
   const elapsed = clock.current === null ? undefined
     : formatElapsedTime(Math.max(0, Math.floor((Date.now() - (running?.startedAt ?? clock.current.startedAt)) / 1000)));
   const displayedActivity = elapsed === undefined ? baseLabel
@@ -520,33 +593,39 @@ export function ManagerView({ cwd, lang, client, initialDiagnostics, onExit, ass
   const statusLabel = elapsed === undefined ? displayedActivity
     : displayedActivity === '' ? elapsed : `${displayedActivity} ${elapsed}`;
   return <Box flexDirection="column">
-    <TranscriptView key={transcriptGeneration} entries={entries} userMessageColors={FALLBACK_USER_MESSAGE_COLORS}
-      startupNotice={getLabel('manager.experimentalNotice', lang)} />
+    <TranscriptView key={transcriptGeneration} entries={entries} userMessageColors={FALLBACK_USER_MESSAGE_COLORS} />
     {epicsOpen ? epicNoticeLines.length > 0 && <Text wrap="truncate-end">{epicNoticeLines.join('\n')}</Text>
       : noticeMessages.map((text) => <Text key={text}>{text}</Text>)}
     {epics.navigation !== null && <ManagerEpicDialog navigation={epics.navigation} epics={epicItems} index={epics.index}
       detailLines={epicDetailLines} pageRows={epicPageRows} titleLines={epicTitleLines} hintLines={epicHintLines}
       lang={lang} workspace={currentAssignment.kind === 'workspace'} />}
     {selection.selection !== null && <ManagerSelectionDialog selection={selection.selection} lang={lang} />}
-    {answerTarget !== null && selection.selection === null && <ManagerAnswerDialog answerTarget={answerTarget} bodyText={questionAnswer.bodyText} lang={lang} />}
+    {answerTarget !== null && selection.selection === null && <ManagerAnswerDialog answerTarget={answerTarget} bodyText={questionAnswer.bodyText} bodyRange={questionAnswer.bodyRange} lang={lang} />}
     {!epicsOpen && abortTarget !== null && selection.selection === null && <ManagerAbortDialog abortTarget={abortTarget} approve={approve} lang={lang} />}
-    {summaryVisible && <ManagerSummaryDialog approve={approve} lang={lang} />}
+    {summaryVisible && pending !== null && <ManagerSummaryDialog pending={pending} choice={summaryApproval.choice}
+      issueChoice={selectingSummary ? summaryApproval.issueChoice : null} lang={lang} />}
     {!epicsOpen && toolHeight > 0 && <ToolActivityView page={tools.page(toolHeight)} state={tools.state} labels={tools.labels} height={toolHeight} />}
     {imageNotice !== null && <Text color="red">{imageNotice}</Text>}
     <StatusLine busy={busy} label={statusLabel} streamed="" />
     {queueRows > 0 && <QueueView heading={queueHeading}
-      lines={queuedMessages.slice(0, queueRows - 1).map((message) => sanitizeSensitiveText(message))} />}
+      lines={queuedMessages.slice(0, queueRows - 1).map((message) => sanitizeSensitiveText(displayedConversationMessage(message).text))} />}
+    {discussion !== null && <Text bold wrap="truncate-end">{getLabel('manager.discussionHeading', lang, {
+      id: discussion.pending.question.id.slice(0, 8), project: toDisplayText(questionProject(discussion.pending)),
+    })}</Text>}
+    {proposalAttachment !== null && <Text dimColor wrap="truncate-end">{getLabel('manager.proposalDiscussion.attached', lang, {
+      objective: toDisplayText(sanitizeSensitiveText(proposalAttachment.objective)), id: proposalAttachment.proposalId.slice(0, 8),
+      revision: String(proposalAttachment.revision),
+    })}</Text>}
     <PromptInput text={visibleEditor.text} cursor={visibleEditor.cursor} contentWidth={contentWidth}
-      placeholder={answerTarget === null ? (ja ? 'ゴールを相談してください' : 'Discuss your goal') : (ja ? '回答を入力してください' : 'Enter your answer')}
+      placeholder={discussion !== null ? getLabel('manager.discussionPlaceholder', lang)
+        : answerTarget === null ? (ja ? 'ゴールを相談してください' : 'Discuss your goal') : getLabel('manager.answerPrompt', lang)}
       hint={inputHint} showHint={false}
       maxVisibleRows={epicsOpen ? epicPromptRows : undefined}
       completions={conversationInput ? slashCompletion.completions : []}
       completionIndex={slashCompletion.completionIndex}
       maxVisibleCompletions={3}
       disabled={epicsOpen || selection.selection !== null || abortTarget !== null || selectingSummary} />
-    {epicsOpen ? <Text dimColor wrap="truncate-end">{epicFooterLines.join('\n')}</Text> : <Box flexWrap="wrap">{hintItems.map((item) =>
-      <Box key={item} width={measureWidth(item)} flexShrink={0}><Text dimColor>{item}</Text></Box>,
-    )}</Box>}
+    {showShortcuts && <ShortcutHints rows={shortcuts.rows} />}
     <Box flexDirection={splitStatus ? 'column' : 'row'} width={statusWidth}>
       <Box width={headingWidth} flexShrink={0}><Text dimColor wrap="truncate-middle">{assignmentHeading}</Text></Box>
       <Text dimColor wrap="truncate-end">{splitStatus ? statusDetails : ` | ${statusDetails}`}</Text>

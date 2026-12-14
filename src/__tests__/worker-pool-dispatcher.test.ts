@@ -44,6 +44,21 @@ it('reserves a shared slot until completion and then dispatches only one pending
   } finally { await f.pool.close(); }
 });
 
+it('pauses all reservations for restart only after active work completes', async () => {
+  const f = fixture();
+  try {
+    await f.pool.dispatch();
+    f.pool.setRemoteWorkers([{ name: 'remote', kind: 'remote', concurrency: 1 }]);
+    expect(f.pool.tryPauseForRestart()).toBe(false);
+    f.finished.get('R1')!('a');
+    expect(f.pool.tryPauseForRestart()).toBe(true);
+    expect(f.pool.pull('builtin')).toBeUndefined();
+    expect(f.pool.pull('remote')).toBeUndefined();
+    await f.pool.dispatch();
+    expect(f.hosts.get('R1')!.start).toHaveBeenCalledOnce();
+  } finally { await f.pool.close(); }
+});
+
 it('restores project snapshots without starting pending work until normal dispatch is enabled', async () => {
   const f = fixture();
   try {
@@ -421,5 +436,18 @@ it.each(['inspect', 'waiting'] as const)('preserves active ownership and discard
     expect(f.pool.pull('builtin')).toBeUndefined();
     await f.pool.dispatch();
     expect(host.start.mock.calls).toEqual([['a', 'builtin'], ['c', 'builtin']]);
+  } finally { await f.pool.close(); }
+});
+
+it('exposes the selected remote registration with a reserved task before the next refresh', async () => {
+  const f = fixture();
+  f.snapshots.get('R1')!.tasks = [{ taskName: 'remote-work', mergeTask: false, origin: 'https://example.invalid/project' }];
+  f.pool.setRemoteWorkers([{ kind: 'remote', name: 'worker', concurrency: 1, registrationGeneration: 'current' }]);
+  try {
+    await f.pool.restore();
+    expect(f.pool.pull('worker')).toMatchObject({ taskName: 'remote-work', registrationGeneration: 'current' });
+    expect(f.pool.inspectWorkers([]).assignments).toEqual([
+      { projectId: 'R1', taskName: 'remote-work', workerName: 'worker', registrationGeneration: 'current' },
+    ]);
   } finally { await f.pool.close(); }
 });

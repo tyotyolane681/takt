@@ -11,6 +11,7 @@ import { isDeletableTaskStatus, type DeletableTaskStatus } from '../../features/
 import { getLabel } from '../../shared/i18n/index.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
+import { withTaktVersion } from '../../shared/utils/taktVersionNote.js';
 import { program } from './program.js';
 import { resolveAgentOverrides, resolveWorkflowCliOption } from './helpers.js';
 
@@ -77,7 +78,7 @@ const workerCommand = program.command('worker')
     try {
       resolved = resolveWorkerToken({ token: options.token, tokenFile: options.tokenFile }, process.env);
     } catch (error) {
-      process.stderr.write(`${sanitizeTerminalText(getErrorMessage(error))}\n`);
+      process.stderr.write(`${withTaktVersion(sanitizeTerminalText(getErrorMessage(error)))}\n`);
       process.exitCode = 1;
       return;
     }
@@ -122,7 +123,7 @@ program
 
 program
   .command('director')
-  .description('Open the experimental director conversation TUI')
+  .description('Open the director conversation TUI')
   .action(async () => {
     const { getCliExecutionContext } = await import('./initialization.js');
     const { runDirector } = await import('../../features/director/runDirector.js');
@@ -131,7 +132,7 @@ program
 
 program
   .command('manager')
-  .description('Open the experimental manager conversation TUI')
+  .description('Open the manager conversation TUI')
   .action(async () => {
     const { getCliExecutionContext } = await import('./initialization.js');
     const { runManager } = await import('../../features/manager/runManager.js');
@@ -216,7 +217,9 @@ program
     try {
       for (const target of provider === undefined ? MANAGED_PROVIDERS : [provider]) {
         controller.signal.throwIfAborted();
-        if ((await inspectProviderInstallation(target)).state === 'stale') await installProvider(target, { signal: controller.signal });
+        const inspected = await inspectProviderInstallation(target);
+        if (inspected.state === 'incompatible') throw inspected.cause;
+        if (inspected.state === 'stale') await installProvider(target, { signal: controller.signal });
       }
     } catch (error) {
       if (interrupted === undefined) throw error;
@@ -496,7 +499,7 @@ program
       const facetType = parseFacetType(typeOrName);
       if (!facetType) {
         const { sanitizeTerminalText } = await import('../../shared/utils/text.js');
-        console.error(`Invalid facet type: ${sanitizeTerminalText(typeOrName)}. Valid types: ${VALID_FACET_TYPES.join(', ')}`);
+        console.error(withTaktVersion(`Invalid facet type: ${sanitizeTerminalText(typeOrName)}. Valid types: ${VALID_FACET_TYPES.join(', ')}`));
         process.exitCode = 1;
         return;
       }

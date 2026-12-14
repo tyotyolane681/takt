@@ -70,33 +70,7 @@ AI often repeats the same patterns, including mistakes.
 | Inconsistent implementation | Same logic implemented differently across files |
 | Boilerplate explosion | Unnecessary repetition that could be abstracted |
 
-## Redundant Conditional Branch Detection
-
-AI tends to generate if/else blocks that call the same function with only argument differences.
-
-| Pattern | Example | Verdict |
-|---------|---------|---------|
-| Branch differs only in argument presence | `if (x) f(a, b, c) else f(a, b)` | REJECT |
-| Branch differs only in options | `if (x) f(a, {opt: x}) else f(a)` | REJECT |
-| Redundant else without using return value | `if (x) { f(a, x); return; } f(a);` | REJECT |
-
-```typescript
-// REJECT - both branches call the same function, differing only in the 3rd argument
-if (options.format !== undefined) {
-  await processFile(input, output, { format: options.format });
-} else {
-  await processFile(input, output);
-}
-
-// OK - extract the conditional into a variable, then make a single call
-const formatOpt = options.format !== undefined ? { format: options.format } : undefined;
-await processFile(input, output, formatOpt);
-```
-
-Verification approach:
-1. Find if/else blocks calling the same function
-2. If the only difference is optional argument presence, unify with ternary or spread syntax
-3. If branches have different preprocessing, store results in a variable and make a single call
+{{machine_check:ai-antipattern/redundant-optional-call}}
 
 ## Callback + External Variable Capture Abuse
 

@@ -79,11 +79,10 @@ describe.each(['en', 'ja'] as const)('manager system prompt MCP guidance (%s)', 
     return {
       lang: language,
       facets: { persona: 'PERSONA', policy: 'POLICY', knowledge: 'KNOWLEDGE', instruction: 'INSTRUCTION' },
-      specificationConfiguration: { mode: false, comments: false },
-      formalSpecVerifierConstraints: '',
       repository: '/repo',
       mainMerge: 'merge',
       concurrency: 1,
+      runtimeAssignments: [],
       ...extra,
     };
   }

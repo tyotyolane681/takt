@@ -1,6 +1,7 @@
 import { scheduleWorkerPool, workerPoolAvailability } from '../../core/worker-pool/scheduler.js';
 import type { PoolAssignment, PoolWorker, PoolWorkerAdapter, ProjectStartResult, ProjectWork, WorkerProject, WorkerPullPort } from '../../core/worker-pool/types.js';
 import type { RemoteTaskRecord } from '../../core/worker-pool/remoteProtocol.js';
+import type { WorkerPoolInspection } from '../../core/worker-pool/inspection.js';
 
 interface WorkerProjectFactory {
   create(cwd: string, finished: (taskName?: string) => void): WorkerProject;
@@ -16,6 +17,7 @@ export class TaskDispatcher implements WorkerPullPort {
   private readonly retiringHosts = new Map<WorkerProject, { projectId: string; cleanup: Promise<HostCleanup> }>();
   private readonly work = new Map<string, ProjectWork>();
   private readonly active = new Map<string, PoolAssignment>();
+  private pausedForRestart = false;
   private running: Promise<void> | undefined;
   private closing: Promise<void> | undefined;
   private remoteWorkers: readonly PoolWorker[] = [];
@@ -31,6 +33,13 @@ export class TaskDispatcher implements WorkerPullPort {
 
   get activeTaskCount(): number { return [...this.active.values()].filter((entry) => !entry.retryReservation).length; }
 
+  tryPauseForRestart(): boolean {
+    if (this.pausedForRestart || this.closing !== undefined || this.running !== undefined
+      || this.retiringHosts.size > 0 || this.activeTaskCount > 0) return false;
+    this.pausedForRestart = true;
+    return true;
+  }
+
   project(projectId: string): WorkerProject | undefined { return this.hosts.get(projectId); }
 
   hasProjectSnapshot(projectId: string): boolean { return this.work.has(projectId); }
@@ -42,6 +51,17 @@ export class TaskDispatcher implements WorkerPullPort {
   }
 
   setRemoteWorkers(workers: readonly PoolWorker[]): void { this.remoteWorkers = workers.map((worker) => ({ ...worker })); }
+
+  inspectWorkers(remote: readonly WorkerPoolInspection['workers'][number][]): WorkerPoolInspection {
+    return {
+      workers: [
+        ...this.input.workers.map(({ worker }) => ({ name: worker.name, kind: worker.kind, status: 'ready' as const })),
+        ...remote,
+      ],
+      assignments: [...this.active.values()].filter((entry) => !entry.retryReservation)
+        .map(({ projectId, taskName, workerName, registrationGeneration }) => ({ projectId, taskName, workerName, registrationGeneration })),
+    };
+  }
 
   remoteSnapshots(): RemoteProjectSnapshot[] {
     return this.projectsToInspect.map((projectId) => {
@@ -99,7 +119,7 @@ export class TaskDispatcher implements WorkerPullPort {
 
   // All adapters reserve through this synchronous boundary before transferring a task to an executor.
   pull(workerName: string): PoolAssignment | undefined {
-    if (this.closing !== undefined) return undefined;
+    if (this.pausedForRestart || this.closing !== undefined) return undefined;
     const worker = [...this.input.workers.map((adapter) => adapter.worker), ...this.remoteWorkers].find((worker) => worker.name === workerName);
     if (worker === undefined) throw new Error(`Unknown worker: ${workerName}`);
     const assignment = scheduleWorkerPool({ workers: [...this.input.workers.map((adapter) => adapter.worker), ...this.remoteWorkers], requestedWorker: worker.name,
@@ -124,12 +144,12 @@ export class TaskDispatcher implements WorkerPullPort {
   }
 
   dispatch(): Promise<void> {
-    if (this.closing !== undefined) return Promise.resolve();
+    if (this.pausedForRestart || this.closing !== undefined) return Promise.resolve();
     return this.running ??= this.dispatchAvailable(true).finally(() => { this.running = undefined; });
   }
 
   restore(): Promise<void> {
-    if (this.closing !== undefined) return Promise.resolve();
+    if (this.pausedForRestart || this.closing !== undefined) return Promise.resolve();
     return this.running ??= this.dispatchAvailable(false).finally(() => { this.running = undefined; });
   }
 

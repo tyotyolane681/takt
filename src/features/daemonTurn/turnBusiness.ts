@@ -29,13 +29,22 @@ export async function createTurnBusiness(configDirectory: string, assignment: Co
       if (current === undefined || current.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
       assertDirectorManagerHumanMessage(current.input.event.event);
     },
-    async addManager(repositoryDirectories, signal) {
+    async addManager(repositoryDirectories, signal, githubAccount) {
       const turn = current;
       if (turn === undefined || turn.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
-      const reply = await turn.io.request({ kind: 'add_director_manager', repositoryDirectories: [...repositoryDirectories] }, signal);
+      const reply = await turn.io.request({ kind: 'add_director_manager', repositoryDirectories: [...repositoryDirectories],
+        ...(githubAccount === undefined ? {} : { githubAccount }) }, signal);
       if (reply.kind === 'error') throw new Error(reply.message);
       if (reply.kind !== 'director_manager_added') throw new Error('Manager was not prepared');
       return { managerId: reply.managerId };
+    },
+    async setManagerGithubAccount(managerId, githubAccount, signal) {
+      const turn = current;
+      if (turn === undefined || turn.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
+      const reply = await turn.io.request({ kind: 'set_manager_github_account', managerId, githubAccount }, signal);
+      if (reply.kind === 'error') throw new Error(reply.message);
+      if (reply.kind !== 'manager_github_account_set' || reply.managerId !== managerId) throw new Error('Manager account was not saved');
+      return { managerId: reply.managerId, githubAccount: reply.githubAccount };
     },
     async fireManager(managerId, signal) {
       const turn = current;
@@ -45,14 +54,14 @@ export async function createTurnBusiness(configDirectory: string, assignment: Co
       if (reply.kind !== 'director_manager_fired' || reply.managerId !== managerId) throw new Error('Manager was not fired');
       return { managerId: reply.managerId };
     },
-    async tellManager(managerId, text, origin, cwd) {
+    async tellManager(managerId, text, origin, cwd, imageAttachmentIds) {
       const turn = current;
       if (turn === undefined || turn.input.state.assignment.kind !== 'daemon') throw new Error('Director turn required');
       const reply = await turn.io.request({ kind: 'get_delivery', conversationId: managerId });
       if (reply.kind !== 'delivery' || reply.conversationId !== managerId || reply.assignment.kind === 'daemon'
         || conversationId(reply.assignment) !== managerId) throw new Error('Unknown manager delivery');
       return tellDirectorManager({ turn: turn.input.turn,
-        bus: { request: (_turn, request, _signal) => turn.io.request(request) } }, managerId, text, origin, turn.io.signal, cwd);
+        bus: { request: (_turn, request, _signal) => turn.io.request(request) } }, managerId, text, origin, turn.io.signal, cwd, imageAttachmentIds);
     },
     async withdrawManagerInquiry(input, signal, failIfAssignmentLocked) {
       const turn = current;
@@ -66,7 +75,7 @@ export async function createTurnBusiness(configDirectory: string, assignment: Co
         ...(subject === undefined ? {} : { subject: { ...subject, key: createHash('sha256').update(subject.key).digest('hex') } }) });
       if (reply.kind === 'error') throw new Error(reply.message);
       if (reply.kind !== 'notification_saved') throw new Error('Director notification was not saved');
-      return { id: reply.notificationId, message };
+      return { id: reply.notificationId, message, ...(reply.saved === undefined ? {} : { saved: reply.saved }) };
     },
   });
   const service = createConversationTurnService(configDirectory, runtime);

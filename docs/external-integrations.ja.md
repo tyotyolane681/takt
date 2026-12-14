@@ -28,6 +28,12 @@
 |------|------|
 | AI_Knowledge 共有サーバー | MCP で提供する共有ナレッジ（`search_knowledge`、`propose_knowledge`、`review_knowledge`、`deprecate_knowledge`）。`KNOWLEDGE_TOKEN` を設定した共有モードで起動し、TAKT 側で `takt knowledge setup --url <url> --token-env <ENV>` を実行して有効化します。認証なしのローカル単独サーバー（`git-knowledge serve`）でも使えます。ループバックの URL なら `--token-env` を省略します。共有モードへは `serve --shared` と、利用者ごとに `token issue` で発行したトークンで移ります。トークンは各利用者が自分の環境変数に入れます（変数を export したシェルからデーモンを起動し、トークンを会話やログに貼らない）。TAKT は run 開始時に自動検索し（fail-open、結果は `knowledge-search.json` に記録）、`.takt/runtime.yaml` に http 型 MCP サーバーとして登録するため、agent が保存や deprecated 化を直接行えます。TAKT は `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を agent に自動で許可します（`edit: false` の step も含みます。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` のみ。`review_knowledge` は許可しません）。そのため `.claude/settings.json` の許可ルールは不要です。provider ごとの対応は[設定 > ツールの自動許可](./configuration.ja.md#ツールの自動許可)の表を参照してください。`knowledge.capture.enabled: true`（既定は無効。成功した run ごとに AI 呼び出しが 1 回増える）にすると、完了後に run のレポートを読み、新しい知見を最大 3 件 `propose_knowledge` で保存します（fail-open、結果は `knowledge-capture.json` に記録）。まず小さな repo で試してください（[設定 > Knowledge capture](./configuration.ja.md#knowledge-captureknowledgecapture)）。詳細は[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。 |
 
+## run の監視
+
+| 統合 | 説明 |
+|-----|------|
+| [kanae-chaika/takt-dashboard](https://github.com/kanae-chaika/takt-dashboard) | CLI で起動した run を、複数のリポジトリと worktree にまたがって見張る、読み取り専用のローカル Web ダッシュボード。タイムライン、judge の結果、provider の切替、レポートを表示します。依存パッケージはなく、`npm install -g takt-dashboard` で導入できます。 |
+
 ## Runtime MCP と legacy workflow `mcp_servers` の関係
 
 TAKT には2つの MCP 設定モードがあります。

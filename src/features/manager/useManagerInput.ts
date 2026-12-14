@@ -1,27 +1,26 @@
 import { useInput, usePaste, type Key } from 'ink';
 import type { useManagerImages } from './useManagerImages.js';
 import type { RefObject } from 'react';
-import { applyEditorKey, commitEditorInput, replaceEditorText, type EditorState } from '../tui/editorState.js';
-import type { useSlashCompletion } from '../tui/useSlashCompletion.js';
+import { applyEditorKey, commitEditorInput, createEditorState, replaceEditorText, type EditorState } from '../tui/editorState.js';
+import type { useConversationSkillCompletion } from '../tui/useConversationSkillCompletion.js';
 import { resolveEditorKey } from '../tui/editorKeys.js';
 import type { ManagerGoalConfirmationTarget, useManagerAbortConfirmation } from './useManagerAbortConfirmation.js';
 import type { SaveManagerAnswer, useManagerQuestionAnswer } from './useManagerQuestionAnswer.js';
 import type { useManagerSummaryApproval } from './useManagerSummaryApproval.js';
+import type { PendingSummary } from '../../infra/conversations/schema.js';
 import type { ManagerSelectedTarget, ManagerSelectionCommand, useManagerSelection } from './useManagerSelection.js';
-import { CLEAR_COMMAND } from './conversationCommands.js';
-
-export const MAKE_GOAL_COMMAND = '/make-goal';
+import { CLEAR_COMMAND, MAKE_GOAL_COMMAND } from './conversationCommands.js';
 
 export function useManagerInput({
-  exiting, active, registering, savingAnswer, editorRef, edit, submit, onExit, contentWidth, canApprove, abortTurn,
-  abortConfirmation, questionAnswer, summaryApproval, selection, selectTarget, confirmGoalOperation, saveAnswer, register, onInputUnavailable,
+  exiting, active, isRegistering, savingAnswer, editorRef, edit, submit, onExit, contentWidth, canApprove, abortTurn,
+  abortConfirmation, questionAnswer, summaryApproval, isSummaryVisible, selection, selectTarget, confirmGoalOperation, saveAnswer, register, verifyProposal, hasProposalAttachment, clearProposalDiscussion, onInputUnavailable,
   openMenu, slashCompletion, isEpicsOpen, openEpics, handleEpicInput, browseTools, images, currentHandlers,
 }: {
   images: ReturnType<typeof useManagerImages>;
   currentHandlers: RefObject<{ pasteText(text: string): void; handleInput(input: string, key: Key): void } | null>;
   exiting: RefObject<boolean>;
   active: RefObject<boolean>;
-  registering: RefObject<boolean>;
+  isRegistering: () => boolean;
   savingAnswer: RefObject<{ operationId: string | null } | null>;
   editorRef: RefObject<EditorState>;
   edit: (next: EditorState) => void;
@@ -29,29 +28,34 @@ export function useManagerInput({
   abortTurn: () => void;
   onExit: () => void;
   contentWidth: number;
-  canApprove: boolean;
+  canApprove: () => boolean;
   abortConfirmation: ReturnType<typeof useManagerAbortConfirmation>;
   questionAnswer: ReturnType<typeof useManagerQuestionAnswer>;
   summaryApproval: ReturnType<typeof useManagerSummaryApproval>;
+  isSummaryVisible: () => boolean;
   selection: ReturnType<typeof useManagerSelection>;
   selectTarget: (target: ManagerSelectedTarget) => void;
   confirmGoalOperation: (target: ManagerGoalConfirmationTarget) => Promise<void>;
   saveAnswer: SaveManagerAnswer;
-  register: (revision: number) => Promise<void>;
+  register: (proposal: PendingSummary, createIssue: boolean) => Promise<void>;
+  verifyProposal: (target: PendingSummary) => Promise<void>;
+  hasProposalAttachment: boolean;
+  clearProposalDiscussion: () => boolean;
   onInputUnavailable: (confirming: ManagerGoalConfirmationTarget['kind']) => void;
   openMenu: (kind: ManagerSelectionCommand) => void;
   isEpicsOpen: () => boolean;
   openEpics: () => void;
   handleEpicInput: (key: Key) => void;
-  slashCompletion: ReturnType<typeof useSlashCompletion>;
+  slashCompletion: ReturnType<typeof useConversationSkillCompletion>;
   browseTools: (direction: 'toggle' | 'previous' | 'next') => void;
 }): void {
   const { abortTarget } = abortConfirmation;
-  const { answerTarget } = questionAnswer;
-  const { pending, setPending } = summaryApproval;
+  const { answerTarget, discussion, finishDiscussion } = questionAnswer;
+  const pending = hasProposalAttachment ? null : summaryApproval.pending;
+  const canShowIssueChoice = (): boolean => editorRef.current.text === '' && isSummaryVisible();
   const editDraft = (next: EditorState): void => {
-    if (!registering.current && pending !== null
-      && answerTarget === null && !selection.isOpen() && abortTarget === null
+    if (!isRegistering() && pending !== null
+      && answerTarget === null && discussion === null && !selection.isOpen() && abortTarget === null
       && next.text !== editorRef.current.text
       && !(next.text.trim() !== '' && [MAKE_GOAL_COMMAND, '/verify', CLEAR_COMMAND].some((command) => command.startsWith(next.text.trim())))) {
       summaryApproval.dismiss(pending);
@@ -61,9 +65,10 @@ export function useManagerInput({
   };
   const insertText = (text: string, kind: 'insert' | 'paste' = 'insert'): void => {
     if (exiting.current || savingAnswer.current) return;
-    if (selection.isOpen() || isEpicsOpen()) return;
+    if (selection.isOpen() || isEpicsOpen() || (canShowIssueChoice() && summaryApproval.isChoosingIssue())) return;
     if (abortTarget !== null) { onInputUnavailable(abortTarget.kind); return; }
     if (answerTarget !== null) questionAnswer.switchToFreeText();
+    if (answerTarget?.stage === 'report') return;
     editDraft(applyEditorKey(editorRef.current, { kind, text }));
   };
   const pasteText = (text: string): void => {
@@ -79,17 +84,23 @@ export function useManagerInput({
       onExit();
       return;
     }
+    if (canShowIssueChoice() && summaryApproval.handleIssueInput(pending, key, canApprove(), register)) return;
     if (images.hasPending()) { images.defer(() => currentHandlers.current?.handleInput(input, key)); return; }
     if (savingAnswer.current) return;
     if (answerTarget === null && !selection.isOpen() && abortTarget === null && !isEpicsOpen()) {
       if (images.paste.routeInput(input, key)) return;
       if (key.ctrl && input === 'v') { images.paste.captureClipboard(); return; }
     }
-    if (key.ctrl && input === 't') {
+    if (discussion !== null && key.escape) {
+      edit(createEditorState(''));
+      finishDiscussion(true);
+      return;
+    }
+    if (discussion === null && key.ctrl && input === 't') {
       openEpics();
       return;
     }
-    if (key.ctrl && (input === 'r' || input === 'g')) {
+    if (discussion === null && key.ctrl && (input === 'r' || input === 'g')) {
       openMenu(input === 'r' ? 'answer' : 'goal');
       return;
     }
@@ -108,12 +119,12 @@ export function useManagerInput({
       browseTools(key.ctrl ? 'toggle' : key.pageUp ? 'previous' : 'next');
       return;
     }
+    if (key.escape && clearProposalDiscussion()) return;
     if (active.current && key.escape) {
       abortTurn();
-      setPending(null);
       return;
     }
-    if (registering.current && key.escape) {
+    if (isRegistering() && key.escape) {
       return;
     }
     if (abortTarget !== null) {
@@ -123,7 +134,7 @@ export function useManagerInput({
     }
     const editKey = resolveEditorKey(input, key, contentWidth);
     if (key.ctrl && editKey === null) return;
-    if (answerTarget === null && slashCompletion.handleInput(key, (text) => {
+    if (answerTarget === null && (discussion === null || slashCompletion.active) && slashCompletion.handleInput(key, (text) => {
       editDraft(replaceEditorText(editorRef.current, text));
     })) return;
     // Ink は本文と同じチャンクに入った CR/LF を Enter と分類しない。
@@ -134,11 +145,11 @@ export function useManagerInput({
     if (answerTarget !== null) {
       if (questionAnswer.handleInput(key, submitInput, editorRef, saveAnswer)) return;
     }
-    if (!registering.current && canApprove && answerTarget === null && pending !== null
+    if (!isRegistering() && canApprove() && answerTarget === null && discussion === null && pending !== null
       && (key.escape || (editorRef.current.text === ''
         && (key.upArrow || key.downArrow || (editKey === null && !key.return)
           || (key.return && !key.shift && !key.meta))))) {
-      if (summaryApproval.handleInput(pending, key, register)) return;
+      if (summaryApproval.handleInput(pending, key, verifyProposal)) return;
     }
     if (submitInput) {
       if (key.shift || key.meta) {

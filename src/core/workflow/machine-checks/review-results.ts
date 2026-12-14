@@ -1,0 +1,183 @@
+import type { MachineCheckEvidence, WorkflowStep } from '../../models/types.js';
+import { isNormalOrTeamLeaderWorkflowStep } from '../../models/workflow-types.js';
+import { sanitizeSensitiveText } from '../../../shared/utils/sensitiveText.js';
+import type { TaskReviewScope } from '../review-scope.js';
+import { sanitizeMachineCheckEvidence } from './evidence.js';
+import { indexMachineCheckIdsByFullFingerprint, isMachineCheckOpaqueId, machineCheckDisplayId, machineCheckEvidenceId, machineCheckOpaqueId } from './attempts.js';
+import { fingerprintMachineCheckSources, JAVASCRIPT_SOURCE_EXTENSIONS } from './source-fingerprint.js';
+
+const MAX_PREVIOUS_RESULTS = 20;
+export const MACHINE_CHECK_RESULTS_TAG = 'takt-machine-check-results';
+const RESULTS_TAG_LINE = new RegExp(`^<(/?${MACHINE_CHECK_RESULTS_TAG})>(?=\\r?$)`, 'gm');
+
+export function escapeMachineCheckResultTags(variables: Record<string, string | boolean>): Record<string, string | boolean> {
+  // Reserve standalone tag lines for the structured block inserted by the builder.
+  return Object.fromEntries(Object.entries(variables).map(([key, value]) => [
+    key, typeof value === 'string' ? value.replace(RESULTS_TAG_LINE, '&lt;$1&gt;') : value,
+  ]));
+}
+
+export function machineCheckDisplayResolver(
+  evidence: readonly MachineCheckEvidence[] | undefined,
+): (uses: string) => string {
+  const maskedCheckIds = new Set<string>();
+  for (const attempt of evidence ?? []) {
+    if (attempt.displayUses !== undefined || attempt.artifactCheckId !== undefined || isMachineCheckOpaqueId(attempt.uses)) {
+      maskedCheckIds.add(machineCheckEvidenceId(attempt));
+    }
+  }
+  return maskedCheckIds.size === 0 ? machineCheckDisplayId : (uses) => machineCheckDisplayId(uses, maskedCheckIds);
+}
+
+function publicAttempt(checkId: string, attempt: MachineCheckEvidence): MachineCheckEvidence {
+  const visibleAttempt = sanitizeMachineCheckEvidence(
+    attempt.displayUses !== undefined || isMachineCheckOpaqueId(attempt.uses) || checkId === attempt.uses
+      ? attempt
+      : { ...attempt, displayUses: checkId },
+  );
+  return { ...visibleAttempt, uses: checkId };
+}
+
+function checkedSourceFingerprint(attempt: MachineCheckEvidence | undefined): string | undefined {
+  return attempt?.status === 'PASS' && attempt.enforcement === 'required' ? attempt.sourceFingerprint : undefined;
+}
+
+function reviewSourceFingerprint(scope: TaskReviewScope | undefined, extensions?: readonly string[]): string | undefined {
+  if (scope?.kind !== 'collected') return undefined;
+  const { source } = scope;
+  if (source.kind === 'pull_request' ? source.diffRange === undefined : source.baseRange.kind === 'unresolved') {
+    return undefined;
+  }
+  try {
+    // Older attempts recorded fingerprints for JS/TS without listing their extensions.
+    return fingerprintMachineCheckSources(scope, extensions === undefined ? JAVASCRIPT_SOURCE_EXTENSIONS : new Set(extensions));
+  } catch {
+    // Files that cannot be read contribute no proof of current coverage.
+    return undefined;
+  }
+}
+
+function summarizeCheck(checkId: string, attempts: readonly MachineCheckEvidence[], currentFingerprint: string | undefined) {
+  const visibleAttempts = attempts.map((attempt) => publicAttempt(checkId, attempt));
+  const latest = visibleAttempts.at(-1);
+  const lastAttempt = attempts.at(-1);
+  const sourceMatches = currentFingerprint !== undefined && currentFingerprint === checkedSourceFingerprint(lastAttempt);
+  return {
+    check_id: checkId,
+    status: latest?.status ?? 'NOT_RUN',
+    attempts: visibleAttempts,
+    ...(latest === undefined ? {} : { latest_result: latest }),
+    ...(sourceMatches ? { verified_current_source: true } : {}),
+    ...(sourceMatches && lastAttempt?.sourceExtensions !== undefined
+      ? { verified_source_extensions: lastAttempt.sourceExtensions }
+      : {}),
+  };
+}
+
+interface MachineCheckReviewInput {
+  readonly step: WorkflowStep;
+  readonly entrySequence: number | undefined;
+  readonly evidence: readonly MachineCheckEvidence[] | undefined;
+  readonly directiveCheckIds: readonly string[];
+  readonly displayCheckId?: (uses: string) => string;
+  readonly reviewScope?: TaskReviewScope;
+}
+
+export interface MachineCheckReviewResults {
+  readonly text: string;
+  readonly verifiedUpstreamExtensions: ReadonlyMap<string, readonly string[]>;
+}
+
+export function prepareMachineCheckReviewResults(input: MachineCheckReviewInput): MachineCheckReviewResults {
+  const verifiedUpstreamExtensions = new Map<string, readonly string[]>();
+  if (!isNormalOrTeamLeaderWorkflowStep(input.step)) return { text: '', verifiedUpstreamExtensions };
+  const promptContext = input.step.internalPromptContext;
+  const teamPart = promptContext?.kind === 'team_part' ? promptContext : undefined;
+  const directiveChecks = new Set(input.directiveCheckIds);
+  const boundChecks = [
+    ...(input.step.machineChecks?.map((check) => check.uses) ?? []),
+    ...(teamPart?.parentMachineCheckIds ?? []),
+  ];
+  const checkIds = new Set([...directiveChecks, ...boundChecks]);
+  if (checkIds.size === 0) return { text: '', verifiedUpstreamExtensions };
+
+  const evidence = input.evidence ?? [];
+  const checkIdsByFingerprint = evidence.some(({ artifactCheckId }) => artifactCheckId !== undefined)
+    ? indexMachineCheckIdsByFullFingerprint(new Set([...checkIds, ...evidence.map(({ uses }) => uses).filter((uses) => !isMachineCheckOpaqueId(uses))]))
+    : undefined;
+  const currentStep = sanitizeSensitiveText(input.step.name);
+  const checkOwnerStep = teamPart !== undefined
+    ? sanitizeSensitiveText(teamPart.ownerStepName)
+    : currentStep;
+  const { entrySequence } = input;
+  const currentAttempts = new Map<string, MachineCheckEvidence[]>();
+  const previousAttempts: { checkId: string; attempt: MachineCheckEvidence }[] = [];
+  const upstreamEntries = new Map<string, number>();
+  for (const attempt of evidence) {
+    if (entrySequence === undefined) continue;
+    const checkId = checkIds.has(attempt.uses) || attempt.artifactCheckId === undefined
+      ? attempt.uses
+      : checkIdsByFingerprint?.get(machineCheckOpaqueId(attempt.artifactCheckId));
+    if (checkId == null || !checkIds.has(checkId)) continue;
+    if (attempt.entrySequence === entrySequence && attempt.stepName === checkOwnerStep) {
+      const current = currentAttempts.get(checkId) ?? [];
+      current.push(attempt);
+      currentAttempts.set(checkId, current);
+    } else if (attempt.entrySequence < entrySequence) {
+      previousAttempts.push({ checkId, attempt });
+      if (directiveChecks.has(checkId)) {
+        const upstream = upstreamEntries.get(checkId);
+        if (upstream === undefined || attempt.entrySequence > upstream) {
+          upstreamEntries.set(checkId, attempt.entrySequence);
+        }
+      }
+    }
+  }
+
+  const upstreamAttempts = [...upstreamEntries].map(([checkId, sourceEntry]) => [
+    checkId,
+    previousAttempts
+      .filter(({ checkId: previousCheckId, attempt }) => previousCheckId === checkId && attempt.entrySequence === sourceEntry)
+      .map(({ attempt }) => attempt),
+  ] as const);
+  const fingerprints = new Map<string, string | undefined>();
+  const fingerprintFor = (attempt: MachineCheckEvidence | undefined): string | undefined => {
+    if (checkedSourceFingerprint(attempt) === undefined) return undefined;
+    const key = JSON.stringify(attempt?.sourceExtensions ?? null);
+    if (!fingerprints.has(key)) fingerprints.set(key, reviewSourceFingerprint(input.reviewScope, attempt?.sourceExtensions));
+    return fingerprints.get(key);
+  };
+  const displayCheckId = input.displayCheckId ?? machineCheckDisplayResolver(input.evidence);
+  const upstreamResults = upstreamAttempts.map(([checkId, attempts]) => {
+    const latest = attempts.at(-1);
+    const result = summarizeCheck(displayCheckId(checkId), attempts, fingerprintFor(latest));
+    if (input.step.edit === false && !boundChecks.includes(checkId) && result.verified_current_source === true
+      && result.latest_result?.inputPath !== undefined && result.latest_result.resultPath !== undefined) {
+      const extensions = latest?.sourceExtensions;
+      if (extensions !== undefined) verifiedUpstreamExtensions.set(checkId, extensions);
+    }
+    return result;
+  });
+  const json = JSON.stringify({
+    current_step: currentStep,
+    current_entry_sequence: entrySequence ?? null,
+    current_results: [...checkIds].map((checkId) => summarizeCheck(
+      displayCheckId(checkId),
+      currentAttempts.get(checkId) ?? [],
+      fingerprintFor(currentAttempts.get(checkId)?.at(-1)),
+    )),
+    ...(upstreamResults.length === 0 ? {} : { upstream_results: upstreamResults }),
+    previous_results: previousAttempts
+      .filter(({ checkId, attempt }) => attempt.entrySequence !== upstreamEntries.get(checkId))
+      .slice(-MAX_PREVIOUS_RESULTS)
+      .map(({ checkId, attempt }) => publicAttempt(displayCheckId(checkId), attempt)),
+  }, null, 2);
+  return {
+    text: `<${MACHINE_CHECK_RESULTS_TAG}>\n${json}\n</${MACHINE_CHECK_RESULTS_TAG}>`,
+    verifiedUpstreamExtensions,
+  };
+}
+
+export function renderMachineCheckReviewResults(input: MachineCheckReviewInput): string {
+  return prepareMachineCheckReviewResults(input).text;
+}

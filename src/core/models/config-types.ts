@@ -10,6 +10,7 @@
 import type { ProviderType } from '../../shared/types/provider.js';
 import type { PermissionMode } from './types.js';
 import type { QualityGate, RateLimitFallbackConfig, StepProviderOptions, WorkflowRuntimeConfig } from './workflow-types.js';
+import type { MachineCheckReference } from './machine-check-types.js';
 import type { ProviderPermissionProfiles } from './provider-profiles.js';
 import type { VcsProviderType } from './vcs-types.js';
 
@@ -186,14 +187,19 @@ export interface StepQualityGatesOverride {
   qualityGates?: QualityGate[];
 }
 
-/** Workflow-level overrides (quality_gates, etc.) */
+export interface StepWorkflowOverride extends StepQualityGatesOverride {
+  machineChecks?: MachineCheckReference[];
+}
+
+/** Workflow-level overrides (quality_gates, machine_checks, etc.) */
 export interface WorkflowOverrides {
   /** Global quality gates applied to all steps */
   qualityGates?: QualityGate[];
   /** Whether to apply quality_gates only to edit: true steps */
   qualityGatesEditOnly?: boolean;
-  /** Step-specific quality gates overrides */
-  steps?: Record<string, StepQualityGatesOverride>;
+  machineChecks?: MachineCheckReference[];
+  machineChecksEditOnly?: boolean;
+  steps?: Record<string, StepWorkflowOverride>;
   /** Persona-specific quality gates overrides */
   personas?: Record<string, StepQualityGatesOverride>;
 }
@@ -344,6 +350,11 @@ export interface WorkflowCommandGatesConfig {
   customScripts?: boolean;
 }
 
+export interface WorkflowMachineChecksConfig {
+  /** Allow project-defined command machine checks (default: false) */
+  customScripts?: boolean;
+}
+
 /** Workflow-level system command input policy */
 export interface WorkflowSystemCommandsConfig {
   customScripts?: boolean;
@@ -404,7 +415,7 @@ export interface NotificationSoundEventsConfig {
  */
 export interface ProjectConfig {
   manager?: { permission?: ManagerPermission; providerPermissions?: Record<string, ManagerPermission>; patrolInterval?: number; refreshIntervalMs?: number; autoRun?: boolean; preserveGoalWorktree?: boolean; workflows?: ManagerWorkflowsConfig; runtimeAssignments?: ManagerRuntimeAssignmentsConfig; mainMerge?: 'auto' | 'approve'; notifications?: ManagerNotifications;
-    slack?: { channelId: string; allowedUserIds: string[] } };
+    slack?: { channelId: string } };
   /** UI / builtin resource language override for this project */
   language?: Language;
   /** Provider selection for agent runtime */
@@ -480,6 +491,7 @@ export interface ProjectConfig {
   workflowRuntimePrepare?: WorkflowRuntimePrepareConfig;
   /** Workflow-level command quality gate policy */
   workflowCommandGates?: WorkflowCommandGatesConfig;
+  workflowMachineChecks?: WorkflowMachineChecksConfig;
   workflowSystemCommands?: WorkflowSystemCommandsConfig;
   /** Workflow-level Arpeggio policy */
   workflowArpeggio?: WorkflowArpeggioConfig;
@@ -498,11 +510,12 @@ export interface ProjectConfig {
  */
 export interface GlobalConfig extends Omit<ProjectConfig, 'submodules' | 'withSubmodules' | 'assistant' | 'manager'> {
   /** @globalOnly */
-  daemon?: { builtinWorker?: { concurrency?: number }; remoteWorker?: { host: string; port: number;
+  daemon?: { managerGithubAccounts?: Record<string, string>; builtinWorker?: { concurrency?: number }; remoteWorker?: { host: string; port: number;
     credentials?: import('./daemon-config-schema.js').RemoteCredentialsConfig } };
   /** @globalOnly */
   director?: { slack?: { channelId: string; allowedUserIds: string[] } };
-  manager?: { permission?: ManagerPermission; providerPermissions?: Record<string, ManagerPermission>; patrolInterval?: number; refreshIntervalMs?: number; autoRun?: boolean; preserveGoalWorktree?: boolean; workflows?: ManagerWorkflowsConfig; runtimeAssignments?: ManagerRuntimeAssignmentsConfig; notifications?: ManagerNotifications };
+  manager?: { permission?: ManagerPermission; providerPermissions?: Record<string, ManagerPermission>; patrolInterval?: number; refreshIntervalMs?: number; autoRun?: boolean; preserveGoalWorktree?: boolean; workflows?: ManagerWorkflowsConfig; runtimeAssignments?: ManagerRuntimeAssignmentsConfig; notifications?: ManagerNotifications;
+    slack?: { allowedUserIds?: string[] } };
   /** Global default for assistant task-instruction formatting. */
   assistant?: GlobalAssistantConfig;
   /** @globalOnly */

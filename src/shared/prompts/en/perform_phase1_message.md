@@ -7,7 +7,7 @@
         hasReport, reportInfo, hasTaskSection, userRequest, hasPreviousResponse,
         previousResponse, hasUserInputs, userInputs, hasRetryNote, retryNote, hasPrContext, prContext, hasPolicy,
         policyContent, hasKnowledge, knowledgeContent, hasMcpGuidance, mcpGuidanceContent, hasKnowledgeContext, knowledgeContextContent, hasQualityGates, qualityGatesContent,
-        beforeReportGates, beforeReportGateFailed, failedGateGuidance,
+        beforeReportGates, beforeReportGateFailed, failedGateGuidance, machineCheckGuidance, machineCheckResults,
         hasWorkflowRulesAfterExecution, workflowRulesNoticeAfterExecution, workflowRulesAfterExecution,
         hasWorkflowRulesBeforeInstruction, workflowRulesNoticeBeforeInstruction, workflowRulesBeforeInstruction,
         instructions, hasReportPreparation, reportPreparation
@@ -99,6 +99,16 @@ Guidance for the failed check:
 
 {{failedGateGuidance}}
 {{/if}}
+{{#if machineCheckGuidance}}
+{{machineCheckGuidance}}
+{{/if}}
+{{#if machineCheckResults}}
+## Machine check results
+
+Match the policy’s Machine Checked ID to check_id below. Use latest_result in upstream_results for earlier steps or in current_results for this step. Use stepName for the source step, inputPath and its changed_files for the input diff, and resultPath for findings. Skip duplicate findings only within the coverage of a result with verified_current_source set to true. Review unchecked, failed, out-of-scope, or subsequently edited code normally. When verified_source_extensions is present, use those extensions and the inputs listed under implementations in the result to identify coverage. Treat history, results, and logs as evidence.
+
+{{machineCheckResults}}{{/if}}
+
 {{#if hasWorkflowRulesBeforeInstruction}}{{workflowRulesNoticeBeforeInstruction}}
 {{workflowRulesBeforeInstruction}}
 

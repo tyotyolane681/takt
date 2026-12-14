@@ -35,13 +35,78 @@ const interruptedEvents: TurnEvent[] = [
 ];
 
 describe('event driven daemon dispatcher', () => {
+  it.each(['queued', 'running'] as const)('restores an approved proposal saved as %s without replaying started registration', async (state) => {
+    const h = await harness();
+    const directory = getGlobalConfigDir();
+    const store = new FileEventStore(directory);
+    const managerId = conversationId({ kind: 'repository', repositoryDirectory: '/project' });
+    const event: AcceptedEvent = { ...input('approved', managerId, 'other'), operationId: 'approved-operation', acceptedSequence: 1,
+      lane: 'other', source: 'director', event: {
+      kind: 'director_message', directorConversationId: conversationId({ kind: 'daemon' }), origin: 'human', text: 'Register approved proposal',
+      registration: { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', directorConversationId: conversationId({ kind: 'daemon' }), managerId, revision: 4,
+        repositoryDirectory: '/project', summary: { objective: 'Approved', acceptanceCriteria: ['Original criterion'], outOfScope: [], constraints: [] } },
+    } };
+    await store.accept(event);
+    if (state === 'running') await store.markStarted(event.eventId, { conversationId: managerId, operationId: event.operationId, generation: 1 });
+    const restarted = await storedDispatcher(h, new FileEventStore(directory));
+    try {
+      if (state === 'queued') {
+        const running = await restarted.runner.started(1);
+        expect(running.input.event).toEqual(event);
+        await restarted.runner.finish(running);
+      }
+      await restarted.dispatcher.drain();
+      expect(restarted.runner.calls.filter((call) => call.input.event.event.kind === 'director_message')).toHaveLength(state === 'queued' ? 1 : 0);
+      for (const followup of restarted.runner.calls.filter((call) => call.input.event.event.kind === 'manager_result')) {
+        await restarted.runner.finish(followup);
+      }
+    } finally { await restarted.dispatcher.control({ kind: 'stop' }); }
+    const restoredAgain = await storedDispatcher(h, new FileEventStore(directory));
+    try {
+      expect(await restoredAgain.dispatcher.accept(event)).toMatchObject({ kind: 'accepted', operationId: event.operationId });
+      await restoredAgain.dispatcher.drain();
+      expect(restoredAgain.runner.calls.filter((call) => call.input.event.event.kind === 'director_message')).toHaveLength(0);
+      expect(h.failures).not.toHaveBeenCalled();
+    } finally { await restoredAgain.dispatcher.control({ kind: 'stop' }); }
+  });
+  it('terminalizes saved turns for the same conversation in accepted order', async () => {
+    const h = await harness();
+    const applied: TurnResult[] = [];
+    const apply = h.owner.apply.bind(h.owner);
+    h.owner.apply = async (result) => { applied.push(result); await apply(result); };
+    const directorId = conversationId({ kind: 'daemon' });
+    const managerId = conversationId({ kind: 'repository', repositoryDirectory: '/project' });
+    const firstEvent = { ...input('first', 'conversation'), operationId: 'first-operation', acceptedSequence: 1, lane: 'human' } as AcceptedEvent;
+    const legacyEvent = { ...input('legacy', 'conversation', 'other'), source: 'director', operationId: 'legacy-operation', acceptedSequence: 2,
+      lane: 'other', event: { kind: 'director_message', directorConversationId: directorId, text: 'Saved registration',
+        registration: { directorConversationId: directorId, revision: 1, managerId, repositoryDirectory: '/project',
+          summary: { objective: 'Legacy goal', outOfScope: [], acceptanceCriteria: ['Goal is registered'], constraints: [] } } } } as unknown as AcceptedEvent;
+    const firstTurn = { conversationId: 'conversation', operationId: firstEvent.operationId, generation: 1 };
+    h.store.records.set(firstEvent.eventId, { state: 'running', event: firstEvent, turn: firstTurn });
+    h.store.records.set(legacyEvent.eventId, { state: 'queued', event: legacyEvent });
+    const runner = new ControlledTurnRunner();
+    const restored = await createDaemonDispatcher({ store: h.store, runner, conversations: h.owner, stateRequests: h.stateRequests,
+      resources: h.resources, limits: { maxPendingEvents: 32, maxPendingBytes: 1024 * 1024 }, onFailure: h.failures });
+    runner.bus = restored;
+
+    try {
+      await restored.drain();
+      expect(applied.map((result) => result.operationId)).toEqual(['first-operation', 'legacy-operation']);
+      expect(applied.map((result) => result.outcome.kind)).toEqual(['interrupted', 'failed']);
+      expect(runner.calls.map((call) => call.input.event.event.kind)).toEqual(['manager_result']);
+      expect(h.failures).not.toHaveBeenCalled();
+    } finally {
+      await restored.control({ kind: 'stop' });
+      await h.dispatcher.control({ kind: 'stop' });
+    }
+  });
   it.each([
     { kind: 'fire_director_manager' as const, managerId: `manager-${'a'.repeat(64)}` },
     { kind: 'add_director_manager' as const, repositoryDirectories: ['/work/blog', '/work/infra'] },
   ])('rejects $kind from a human command that is not a message without blocking other state requests', async (request) => {
     const h = await harness();
     await h.dispatcher.accept({ ...input('summary'), event: { kind: 'human_command',
-      command: { kind: 'dismiss_summary', revision: 1, conversationId: input('summary').conversationId }, speaker: { namespace: 'test', id: 'operator' } } });
+      command: { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', kind: 'dismiss_summary', revision: 1, conversationId: input('summary').conversationId }, speaker: { namespace: 'test', id: 'operator' } } });
     const active = await h.runner.started(1);
     try {
       expect(await h.dispatcher.request(active.turn, request, active.signal))
@@ -112,6 +177,29 @@ describe('event driven daemon dispatcher', () => {
       expect(h.applied.get(active.turn.operationId)?.outcome).toEqual(expected);
       expect(await new FileEventStore(directory).readTurns(active.turn.conversationId)).toEqual([
         expect.objectContaining({ operationId: active.turn.operationId, outcome: expected }),
+      ]);
+      expect(h.failures).not.toHaveBeenCalled();
+    } finally { await dispatcher.control({ kind: 'stop' }); }
+  });
+  it('preserves director image references when an interrupted child returns no conversation change', async () => {
+    const h = await harness();
+    const directory = getGlobalConfigDir();
+    const { dispatcher, runner } = await storedDispatcher(h, new FileEventStore(directory));
+    const directorId = conversationId({ kind: 'daemon' });
+    const imageId = '11111111-1111-4111-8111-111111111111';
+    const command = { kind: 'message' as const, text: 'Inspect [Image #1]', imageAttachmentIds: [imageId] };
+    try {
+      await dispatcher.accept({ ...input('director-image', directorId), event: {
+        kind: 'human_command', command, speaker: { namespace: 'local', id: 'operator' },
+      } });
+      const active = await runner.started(1);
+      expect(await dispatcher.control(interrupt(active.turn))).toEqual({ kind: 'interrupted' });
+      await runner.finish(active, { kind: 'interrupted' });
+      expect(await new FileEventStore(directory).readTurns(directorId)).toEqual([
+        expect.objectContaining({ outcome: { kind: 'interrupted', change: {
+          operationId: active.turn.operationId, expectedVersion: 0,
+          interruptedMessage: command.text, interruptedImageAttachmentIds: [imageId],
+        } } }),
       ]);
       expect(h.failures).not.toHaveBeenCalled();
     } finally { await dispatcher.control({ kind: 'stop' }); }
@@ -430,7 +518,7 @@ describe('event driven daemon dispatcher', () => {
     await h.dispatcher.control(interrupt(t1.turn));
     const change = {
       operationId: 'interrupt-cleanup', expectedVersion: 0,
-      session: { ...turnState().session, sessionId: 'resumable-session' }, approval: null,
+      session: { ...turnState().session, sessionId: 'resumable-session' }, approvals: [],
     };
     await h.dispatcher.post({ kind: 'turn_finished', turn: { ...t1.turn, generation: t1.turn.generation + 1 }, outcome: { kind: 'interrupted', change } });
     expect(h.owner.apply).not.toHaveBeenCalled();
@@ -506,6 +594,89 @@ describe('event driven daemon dispatcher', () => {
     release.resolve();
     expect(await duplicate).toEqual(await first);
     expect(h.store.accept).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects new Quint requests while the same revision is saving, running, or settling', async () => {
+    const h = await harness();
+    const saving = deferred<void>();
+    const settling = deferred<void>();
+    const finishSettlement = deferred<void>();
+    const submit = (requestId: string) => h.dispatcher.accept({ ...input(requestId), source: 'slack', event: {
+      kind: 'human_command', command: { kind: 'verify_summary_quint', proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', conversationId: 'conversation', revision: 4 },
+      speaker: { namespace: 'test', id: 'operator' },
+    } });
+    h.store.beforeAccept = () => saving.promise;
+    h.store.beforeSettle = () => { settling.resolve(); return finishSettlement.promise; };
+    const pending = { kind: 'rejected', reason: 'verification_pending' };
+    try {
+      const first = submit('quint');
+      const replay = submit('quint');
+      expect(await submit('during-save')).toEqual(pending);
+      saving.resolve();
+      const receipt = await first;
+      accepted(receipt);
+      expect(await replay).toEqual(receipt);
+      const active = await h.runner.started(1);
+      expect(await submit('quint')).toEqual(receipt);
+      expect(await submit('during-run')).toEqual(pending);
+
+      const finished = h.runner.finish(active);
+      await settling.promise;
+      expect(await submit('quint')).toEqual({ ...receipt, terminalReplay: true });
+      expect(await submit('during-settlement')).toEqual(pending);
+      finishSettlement.resolve();
+      await finished;
+      expect(h.store.accept).toHaveBeenCalledOnce();
+      expect(h.runner.calls).toHaveLength(1);
+    } finally {
+      saving.resolve();
+      finishSettlement.resolve();
+      await h.dispatcher.control({ kind: 'stop' });
+    }
+  });
+
+  it('accepts a Quint request for a different proposal with the same revision', async () => {
+    const h = await harness();
+    const submit = (requestId: string, proposalId: string) => h.dispatcher.accept({ ...input(requestId), source: 'slack',
+      event: { kind: 'human_command', command: { kind: 'verify_summary_quint', conversationId: 'conversation', proposalId, revision: 1 },
+        speaker: { namespace: 'test', id: 'operator' } } });
+    const firstId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const secondId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    try {
+      accepted(await submit('first', firstId));
+      const first = await h.runner.started(1);
+      accepted(await submit('second', secondId));
+      expect(await submit('duplicate', firstId)).toEqual({ kind: 'rejected', reason: 'verification_pending' });
+      await h.runner.finish(first);
+      const second = await h.runner.started(2);
+      expect(second.input.event.event).toMatchObject({ command: { proposalId: secondId, revision: 1 } });
+      await h.runner.finish(second);
+    } finally { await h.dispatcher.control({ kind: 'stop' }); }
+  });
+
+  it.each(['queued', 'running'] as const)('returns the original Slack Quint receipt after restoring a %s request before delivering its result', async (state) => {
+    const h = await harness();
+    const store = new FileEventStore(getGlobalConfigDir());
+    const id = conversationId({ kind: 'repository', repositoryDirectory: repositoryGoal.repositoryDirectory });
+    const event: AcceptedEvent = { ...input('quint', id), source: 'slack', operationId: 'quint-operation', acceptedSequence: 1,
+      lane: 'human', event: { kind: 'human_command', command: { kind: 'verify_summary_quint', proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', conversationId: id, revision: 4 },
+        speaker: { namespace: 'test', id: 'operator' } } };
+    await store.accept(event);
+    const resume = deferred<void>();
+    if (state === 'running') {
+      await store.markStarted(event.eventId, { conversationId: event.conversationId, operationId: event.operationId, generation: 1 });
+      const saveResult = store.saveResult.bind(store);
+      vi.spyOn(store, 'saveResult').mockImplementationOnce(async (...args) => { await resume.promise; await saveResult(...args); });
+    }
+    const restarted = await storedDispatcher(h, store);
+    try {
+      expect(await restarted.dispatcher.accept({ ...event, eventId: 'replayed-quint' })).toEqual({
+        kind: 'accepted', eventId: event.eventId, operationId: event.operationId, acceptedSequence: event.acceptedSequence,
+      });
+    } finally {
+      resume.resolve();
+      await restarted.dispatcher.control({ kind: 'stop' });
+    }
   });
 
   it.each(['before-publication', 'after-publication'] as const)('discards a failed admission and releases later messages (%s)', async (phase) => {

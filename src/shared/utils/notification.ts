@@ -6,6 +6,7 @@
 
 import { execFile } from 'node:child_process';
 import { platform } from 'node:os';
+import { withTaktVersion } from './taktVersionNote.js';
 
 /** Notification sound types */
 export type NotificationSound = 'success' | 'error' | 'warning' | 'info';
@@ -146,7 +147,7 @@ export function notifySuccess(title: string, message: string): void {
  * Send error notification with sound
  */
 export function notifyError(title: string, message: string): void {
-  sendNotification({ title, message, sound: 'error' });
+  sendNotification({ title, message: withTaktVersion(message), sound: 'error' });
 }
 
 /**

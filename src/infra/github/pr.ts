@@ -1,3 +1,4 @@
+import { buildChildProcessEnv } from '../../shared/utils/child-process-env.js';
 /**
  * GitHub Pull Request utilities
  *
@@ -7,6 +8,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { z } from 'zod';
 import { PrHeadObservationMismatchError, PrStatusTimeoutError, type PrDetails } from '../../core/workflow/system/pr-execution-context.js';
+import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
 import { createLogger, getErrorMessage } from '../../shared/utils/index.js';
 import { fetchPaginatedApi } from '../git/paginated-api.js';
 import { isTaktManagedPrBody } from '../git/format.js';
@@ -41,7 +43,7 @@ export function findExistingPr(branch: string, cwd: string): ExistingPr | undefi
   try {
     const output = execFileSync(
       'gh', ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url', '--limit', '1'],
-      { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] },
+      { cwd, env: buildChildProcessEnv(), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] },
     );
     const prs = JSON.parse(output) as ExistingPr[];
     return prs[0];
@@ -134,7 +136,7 @@ export function listOpenPrNumbers(cwd: string): number[] {
       'api', 'graphql', '-f', `owner=${owner}`, '-f', `name=${name}`,
       ...(endCursor === undefined ? [] : ['-f', `endCursor=${endCursor}`]),
       '-f', `query=${OPEN_PR_NUMBERS_QUERY}`,
-    ], { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_PR_NUMBERS_MAX_BUFFER_BYTES });
+    ], { cwd, env: buildChildProcessEnv(), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_PR_NUMBERS_MAX_BUFFER_BYTES });
     const response = JSON.parse(raw) as {
       data?: { repository?: { pullRequests?: {
         nodes?: Array<{ number?: unknown } | null>;
@@ -169,6 +171,7 @@ export function listOpenPrNumbers(cwd: string): number[] {
 
 export function fetchPrListItem(prNumber: number, cwd: string): PrListItem | undefined {
   const raw = execFileSync('gh', ['api', `repos/{owner}/{repo}/pulls/${prNumber}`], {
+    env: buildChildProcessEnv(),
     cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES,
   });
   const response = JSON.parse(raw) as GhPrListResponseItem;
@@ -193,6 +196,7 @@ export function fetchPrSelectionData(prNumber: number, cwd: string): PrSelection
   const repo = resolveRepositoryNameWithOwner(cwd);
   const endpoint = `repos/${repo}/pulls/${prNumber}`;
   const raw = execFileSync('gh', ['api', endpoint], {
+    env: buildChildProcessEnv(),
     cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
     maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES,
   });
@@ -260,6 +264,7 @@ export function commentOnPr(prNumber: number, body: string, cwd: string, target?
   try {
     execFileSync('gh', ['pr', 'comment', target?.url ?? String(prNumber), '--body', body], {
       cwd,
+      env: buildChildProcessEnv(),
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -795,7 +800,7 @@ function fetchReviewThreadComments(
       'gh',
       [...buildReviewThreadCommentsGraphqlArgs(thread.id, pageInfo.endCursor),
         ...(hostname === undefined ? [] : ['--hostname', hostname])],
-      { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES },
+      { cwd, env: buildChildProcessEnv(), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES },
     );
     const nextComments = parseReviewThreadCommentsResponse(raw);
     comments.push(...nextComments.nodes);
@@ -841,7 +846,7 @@ function fetchPrReviewThreads(owner: string, repo: string, prNumber: number, cwd
         'gh',
         [...buildReviewThreadsGraphqlArgs(owner, repo, prNumber, endCursor),
           ...(hostname === undefined ? [] : ['--hostname', hostname])],
-        { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES },
+        { cwd, env: buildChildProcessEnv(), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES },
       );
       const reviewThreads = parseReviewThreadsResponse(raw);
 
@@ -918,11 +923,18 @@ function runGhCommand(
     return Promise.reject(new ReviewStatusDeadlineExceededError());
   }
 
+  const env = buildChildProcessEnv();
+  const remainingTimeout = deadlineAt === undefined ? undefined : deadlineAt - Date.now();
+  if (remainingTimeout !== undefined && remainingTimeout <= 0) {
+    return Promise.reject(new ReviewStatusDeadlineExceededError());
+  }
+
   const options = {
     cwd,
+    env,
     encoding: 'utf-8' as const,
     ...(maxBuffer !== undefined ? { maxBuffer } : {}),
-    ...(timeout !== undefined ? { timeout, killSignal: 'SIGKILL' as const } : {}),
+    ...(remainingTimeout !== undefined ? { timeout: remainingTimeout, killSignal: 'SIGKILL' as const } : {}),
     ...(signal !== undefined ? { signal } : {}),
   };
   return new Promise((resolve, reject) => {
@@ -1777,7 +1789,7 @@ export function fetchPrReviewComments(prNumber: number, cwd: string, target?: Gi
   const raw = execFileSync(
     'gh',
     ['pr', 'view', target?.url ?? String(prNumber), '--json', PR_REVIEW_JSON_FIELDS],
-    { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES },
+    { cwd, env: buildChildProcessEnv(), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GITHUB_LARGE_RESPONSE_MAX_BUFFER_BYTES },
   );
 
   const data = JSON.parse(raw) as GhPrViewReviewResponse;
@@ -1845,6 +1857,7 @@ export function createPullRequest(options: CreatePrOptions, cwd: string): Create
   try {
     const output = execFileSync('gh', args, {
       cwd,
+      env: buildChildProcessEnv(),
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1854,9 +1867,12 @@ export function createPullRequest(options: CreatePrOptions, cwd: string): Create
 
     return { success: true, url };
   } catch (err) {
-    const errorMessage = getErrorMessage(err);
-    log.error('PR creation failed', { error: errorMessage });
-    return { success: false, error: errorMessage };
+    const detail = getErrorMessage(err);
+    const stderr = err instanceof Error && 'stderr' in err && typeof err.stderr === 'string' ? err.stderr.trim() : '';
+    const error = stderr !== '' ? sanitizeSensitiveText(stderr)
+      : detail.startsWith('Command failed:') ? 'No diagnostic from GitHub CLI' : sanitizeSensitiveText(detail);
+    log.error('PR creation failed', { error });
+    return { success: false, error, ...(stderr === '' ? {} : { errorOutput: error }) };
   }
 }
 
@@ -1871,6 +1887,7 @@ export function mergePr(prNumber: number, cwd: string, method: import('../../cor
       ...(options?.deleteBranch === false ? [] : ['--delete-branch']),
       ...(expectedHeadSha === undefined ? [] : ['--match-head-commit', expectedHeadSha])], {
       cwd,
+      env: buildChildProcessEnv(),
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1891,6 +1908,7 @@ export function closePr(prNumber: number, cwd: string, target?: GitHubPullReques
   try {
     execFileSync('gh', ['pr', 'close', target?.url ?? String(prNumber)], {
       cwd,
+      env: buildChildProcessEnv(),
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });

@@ -1,33 +1,61 @@
+import { conflictsWithWebOperation, eventRequestKey, WebOperationConflictError, webOperationEventId, webOperationEventIdFromRequest, webOperationKey } from '../../core/daemon/webOperation.js';
 import { createHash } from 'node:crypto';
+import { DirectorRegistrationProgressSchema, type DirectorRegistrationProgress } from '../../core/daemon/goalRegistration.js';
 import { opendir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { truncateUtf8 } from '../../shared/utils/utf8.js';
-import type { TurnIdentity, TurnResult } from '../../core/daemon/messages.js';
+import { getErrorMessage } from '../../shared/utils/error.js';
+import { reportDaemonError } from './diagnostics.js';
+import { currentIpcTiming } from '../../shared/utils/ipc-request-timing.js';
+import { usesProposalResultForTranscript, type TurnIdentity, type TurnResult } from '../../core/daemon/messages.js';
 import { isDirectorDelegation, type ManagerDelegationRef } from '../../core/daemon/managerResult.js';
 import type { AcceptedEvent } from '../../core/daemon/events.js';
 import type { ConversationTurns, EventStore, StoredEvent } from '../../core/daemon/ports.js';
 import { conversationId as idForAssignment } from '../conversations/identity.js';
 import type { ConversationAssignment } from '../conversations/schema.js';
-import { AcceptedEventSchema, EventRecordSchema, EventRecordWriteSchema, isRetiredWatchEvent, storedStandaloneInboxAnswer, TurnResultSchema, StoredTurnSchema, type EventRecord } from './eventRecord.js';
-import { ensurePrivateDirectory, hasCode, readEntirePrivateFile, writePrivateFile } from './privateFile.js';
+import { AcceptedEventSchema, EventRecordSchema, EventRecordWriteSchema, isRetiredWatchEvent, isRetiredProposalEvent, isLegacyDirectorRegistration, storedStandaloneInboxAnswer, TurnResultSchema, StoredTurnSchema, type EventRecord } from './eventRecord.js';
+import { ensurePrivateDirectory, hasCode, readEntirePrivateFile, syncPrivateDirectory, writePrivateFile } from './privateFile.js';
 import { FileAsyncLock } from './lock.js';
 import { ConversationStateStore } from './conversationStateStore.js';
 import { DaemonPersistedFiles } from './persistedFiles.js';
 
 const fileKey = (id: string): string => createHash('sha256').update(id).digest('hex');
-const requestKey = (event: AcceptedEvent): string => JSON.stringify([event.conversationId, event.requestId]);
 const directorId = idForAssignment({ kind: 'daemon' });
+type ConversationTurn = Awaited<ReturnType<ConversationTurns['readTurns']>>[number];
+interface ManagerHistoryRetention {
+  owners: Set<symbol>;
+  turns: Map<string, ConversationTurn>;
+}
+
+function toConversationTurn(record: EventRecord): ConversationTurn {
+  const { event } = record;
+  const message = event.event.kind === 'human_command' && event.event.command.kind === 'message'
+    && event.event.command.display !== false ? event.event.command.text : undefined;
+  return { operationId: event.operationId, ...(message === undefined ? {} : { message }),
+    acceptedSequence: event.acceptedSequence, pending: record.state === 'queued',
+    ...(event.event.kind === 'human_command' && event.event.command.kind === 'delete_director_goal'
+      ? { directorGoalDeletion: true } : {}),
+    ...(record.state === 'settled' ? { outcome: record.result.outcome } : {}),
+    ...(record.state === 'settling' && usesProposalResultForTranscript(record.result.outcome) ? { suppressProposalNotice: true } : {}) };
+}
 
 function toDirectorDelegation(record: EventRecord) {
   const { event, state } = record;
   if (!isDirectorDelegation(event)) throw new Error('Stored director delegation identity mismatch');
   const outcome = state === 'settled' || state === 'settling' ? record.result.outcome : undefined;
   const result = outcome?.kind === 'completed' ? outcome.result : outcome;
+  let reply = result !== undefined && 'message' in result ? result.message ?? null : null;
+  if (record.registration?.state === 'returned') {
+    if (event.event.registration === undefined || record.registration.decision?.kind !== 'return') {
+      throw new Error('Returned director registration requires the approved proposal and return reason');
+    }
+    reply = JSON.stringify({ state: 'returned', proposal: event.event.registration, reason: record.registration.decision.reason });
+  }
   return {
     operationId: event.operationId, managerId: event.conversationId, requestedAt: event.occurredAt, origin: event.event.origin ?? null,
     request: event.event.text, state, outcome: result?.kind ?? null,
-    reply: result !== undefined && 'message' in result ? result.message ?? null : null,
+    reply,
   };
 }
 function summarizeDirectorDelegation(record: EventRecord) {
@@ -45,6 +73,8 @@ export class FileEventStore implements EventStore, ConversationTurns {
   private readonly directorDelegations = new Map<string, { path: string; sequence: number; managerId: string }>();
   private readonly directorObservations = new Map<string, string>();
   private readonly knownFiles = new Set<string>();
+  private readonly settledTurns = new Map<string, ConversationTurn>();
+  private readonly managerHistories = new Map<string, ManagerHistoryRetention>();
   private readonly lock = new FileAsyncLock();
   private readonly conversations: ConversationStateStore;
   private readonly files: DaemonPersistedFiles;
@@ -108,9 +138,27 @@ export class FileEventStore implements EventStore, ConversationTurns {
 
   private path(eventId: string): string { return join(this.directory, `${fileKey(eventId)}.json`); }
 
+  retainHistory(conversationId: string): () => void {
+    let history = this.managerHistories.get(conversationId);
+    if (history === undefined) {
+      history = { owners: new Set<symbol>(), turns: new Map<string, ConversationTurn>() };
+      this.managerHistories.set(conversationId, history);
+    }
+    const retained = history;
+    const owner = Symbol();
+    retained.owners.add(owner);
+    return () => {
+      retained.owners.delete(owner);
+      if (retained.owners.size === 0 && this.managerHistories.get(conversationId) === retained) {
+        retained.turns.clear();
+        this.managerHistories.delete(conversationId);
+      }
+    };
+  }
+
   private index(record: EventRecord, path: string): void {
     const { event } = record;
-    const request = requestKey(event);
+    const request = eventRequestKey(event);
     const previous = this.requests.get(request);
     const sequence = this.sequences.get(event.acceptedSequence);
     if (previous !== undefined && previous !== path || sequence !== undefined && sequence !== event.eventId) throw new Error('Conflicting stored event index');
@@ -131,33 +179,98 @@ export class FileEventStore implements EventStore, ConversationTurns {
     }
     this.lastSequence = Math.max(this.lastSequence, event.acceptedSequence);
     this.knownFiles.add(path);
+    if (event.conversationId === directorId) this.cacheSettledTurn(path, record, this.settledTurns);
   }
 
-  readTurns(conversationId: string): ReturnType<ConversationTurns['readTurns']> {
-    return this.exclusive(async () => {
+  private cacheSettledTurn(path: string, record: EventRecord, cache: Map<string, ConversationTurn>): ConversationTurn | undefined {
+    // 他のストアが更新する登録進捗は履歴に含まれず、settled の結果は確定後に変わらない。
+    if (record.state !== 'settled') return undefined;
+    const turn = toConversationTurn(record);
+    cache.set(path, turn);
+    return turn;
+  }
+
+  async readTurns(conversationId: string): ReturnType<ConversationTurns['readTurns']> {
+    const retained = this.managerHistories.get(conversationId);
+    const cache = conversationId === directorId ? this.settledTurns : retained?.turns;
+    const timing = currentIpcTiming();
+    timing?.mark('eventStoreLockRequested');
+    const turns = await this.exclusive(async () => {
+      timing?.mark('eventStoreLockAcquired');
       await this.refresh();
-      const turns: Awaited<ReturnType<ConversationTurns['readTurns']>>[number][] = [];
-      // Completed turns and background-turn order must survive missed live
-      // delivery. Read the durable events of this conversation through the
-      // index that refresh() and accept() maintain, instead of reading every
-      // event file in the shared directory on every call.
+      timing?.mark('eventStoreIndexUpdated');
+      const history: ConversationTurn[] = [];
       const paths = this.byConversation.get(conversationId);
-      if (paths === undefined) return turns;
+      if (paths === undefined) return history;
       for (const path of [...paths.values()]) {
+        const settled = cache?.get(path);
+        if (settled !== undefined) {
+          history.push(settled);
+          continue;
+        }
         const record = await this.readStored(path);
         if (record === undefined) {
           this.forget(path);
           continue;
         }
-        const { event } = record;
-        const message = event.event.kind === 'human_command' && event.event.command.kind === 'message'
-          && event.event.command.display !== false ? event.event.command.text : undefined;
-        turns.push({ operationId: event.operationId, ...(message === undefined ? {} : { message }),
-          acceptedSequence: event.acceptedSequence, pending: record.state === 'queued',
-          ...(record.state === 'settled' ? { outcome: record.result.outcome } : {}) });
+        const active = conversationId === directorId || retained !== undefined && this.managerHistories.get(conversationId) === retained;
+        history.push(active && cache !== undefined ? this.cacheSettledTurn(path, record, cache) ?? toConversationTurn(record) : toConversationTurn(record));
       }
-      return turns.sort((left, right) => left.acceptedSequence - right.acceptedSequence);
+      return history.sort((left, right) => left.acceptedSequence - right.acceptedSequence);
     });
+    return structuredClone(turns);
+  }
+
+  private async readWebOperation(id: string) {
+    return this.exclusive(async () => {
+      // Reading under the same lock excludes renamed records whose directory sync is still pending.
+      const record = await this.readStored(this.path(webOperationEventId(id)));
+      if (record !== undefined && eventRequestKey(record.event) !== webOperationKey(id)) {
+        throw new Error('Stored Director Web operation identity mismatch');
+      }
+      return record;
+    });
+  }
+
+  async readWebAcceptance(id: string) {
+    const record = await this.readWebOperation(id);
+    // A queued file can remain if both the original directory sync and its rollback failed.
+    return record?.state === 'queued' ? undefined : record?.event;
+  }
+
+  async readQueuedWebOperation(id: string) {
+    const record = await this.readWebOperation(id);
+    return record?.state === 'queued' ? record.event : undefined;
+  }
+
+  async directorInquiryReminderStatus(eventId: string): Promise<'pending' | 'delivered' | 'retry'> {
+    const record = await this.readStored(this.path(eventId));
+    if (record === undefined) return 'retry';
+    if (record.event.conversationId !== directorId || record.event.event.kind !== 'director_inquiry_reminder') {
+      throw new Error('Stored Director inquiry reminder identity mismatch');
+    }
+    if (record.state !== 'settled') return 'pending';
+    const { outcome } = record.result;
+    // An empty reply confirms that a matching structured notification was already saved.
+    return outcome.kind === 'completed' && outcome.result.kind === 'reply' ? 'delivered' : 'retry';
+  }
+
+  async readDashboardOperationResult(conversationId: string, operationId: string, eventId: string) {
+    // The admission receipt identifies one atomically persisted record.
+    const record = await this.readStored(this.path(eventId));
+    if (record === undefined || record.event.conversationId !== conversationId || record.event.operationId !== operationId) return undefined;
+    const { event } = record.event;
+    const command = event.kind === 'human_command' ? event.command : undefined;
+    const goalExecution = (command?.kind === 'pause_goal' || command?.kind === 'resume_goal') && command.repositoryDirectory !== undefined
+      ? { goalId: command.goalId, repositoryDirectory: command.repositoryDirectory } : undefined;
+    const goalDeletion = event.kind === 'human_command' && command?.kind === 'delete_director_goal'
+      && conversationId === directorId && record.event.source === 'tui' && event.speaker.namespace !== 'agent'
+      && webOperationEventIdFromRequest(record.event.requestId) !== undefined;
+    if (event.kind !== 'inquiry_answer' && command?.kind !== 'approve_summary' && command?.kind !== 'dismiss_summary'
+      && command?.kind !== 'verify_summary_quint' && goalExecution === undefined && !goalDeletion) return undefined;
+    const inquiry = event.kind === 'inquiry_answer'
+      ? { target: event.command.target, questionId: event.command.questionId, answer: event.command.answer } : undefined;
+    return { inquiry, goalExecution, outcome: record.state === 'settled' ? record.result.outcome : undefined };
   }
 
   readDirectorDelegations(offset: number, limit: number, managerId: string | undefined, signal: AbortSignal, order?: 'newest_first') {
@@ -214,6 +327,33 @@ export class FileEventStore implements EventStore, ConversationTurns {
     return record.event;
   }
 
+  async readDirectorRegistration(operationId: string, signal: AbortSignal): Promise<DirectorRegistrationProgress | undefined> {
+    const record = await this.readDirectorDelegationRecord(operationId, signal);
+    if (record === undefined || record.event.event.kind !== 'director_message' || record.event.event.registration === undefined) {
+      throw new Error('Approved director proposal required');
+    }
+    return record.registration;
+  }
+
+  async saveDirectorRegistration(operationId: string, progress: DirectorRegistrationProgress): Promise<void> {
+    const value = DirectorRegistrationProgressSchema.parse(progress);
+    await this.exclusive(async () => {
+      await this.refresh();
+      const entry = this.directorDelegations.get(operationId);
+      if (entry === undefined) throw new Error('Missing director registration event');
+      const record = await this.read(entry.path);
+      if (record.event.event.kind !== 'director_message' || record.event.event.registration === undefined) {
+        throw new Error('Approved director proposal required');
+      }
+      await this.write({ ...record, registration: value });
+    });
+  }
+
+  withDirectorRegistrationLock<T>(operationId: string, signal: AbortSignal, action: () => Promise<T>): Promise<T> {
+    return this.lock.exclusiveWithAcquisitionTimeout(join(this.directory, `registration-${fileKey(operationId)}.lock`), action,
+      { signal, timeoutMs: 5000 });
+  }
+
   private readDirectorDelegationRecord(operationId: string, signal: AbortSignal) {
     return this.exclusive(async () => {
       signal.throwIfAborted();
@@ -263,6 +403,8 @@ export class FileEventStore implements EventStore, ConversationTurns {
 
   private forget(path: string): void {
     this.knownFiles.delete(path);
+    this.settledTurns.delete(path);
+    for (const history of this.managerHistories.values()) history.turns.delete(path);
     const removedIds = new Set<string>();
     for (const [eventId, candidate] of this.ids) {
       if (candidate === path) {
@@ -293,33 +435,60 @@ export class FileEventStore implements EventStore, ConversationTurns {
   async accept(input: AcceptedEvent): ReturnType<EventStore['accept']> {
     // 呼出し元が await 中に変更しても、受付内容は変えない。
     const event = AcceptedEventSchema.parse(JSON.parse(JSON.stringify(input)) as unknown);
+    const webEventId = webOperationEventIdFromRequest(event.requestId);
+    if (webEventId !== undefined) {
+      if (webEventId !== event.eventId) throw new Error('Invalid Director Web event identity');
+      return this.lock.exclusiveWithAcquisitionTimeout(join(this.directory, '.lock'), () => this.acceptRecord(event, async (record) => {
+        try { await this.write(record); }
+        catch (error) {
+          // Directory sync is part of durable acceptance. Roll back before receipt readers can acquire the lock.
+          await this.rollbackAcceptance(event.eventId);
+          throw error;
+        }
+      }), { signal: new AbortController().signal, timeoutMs: 5000 }, (error) => {
+        reportDaemonError(new Error(`Could not release the lock after committing a Director Web operation: ${getErrorMessage(error)}`));
+      });
+    }
+
     let writing = false;
     try {
-      return await this.exclusive(async () => {
-        await this.refresh();
-        const path = this.ids.get(event.eventId) ?? this.requests.get(requestKey(event));
-        if (path !== undefined) {
-          const stored = await this.read(path);
-          // 廃止した待機・実行中イベントを duplicate 経由で再びキューへ戻さない。
-          const state = isRetiredWatchEvent(stored.event) && stored.state !== 'settling' ? 'settled' : stored.state;
-          return { kind: 'duplicate', event: stored.event, state };
-        }
-        const record: EventRecord = { state: 'queued', event };
-        const sequence = this.sequences.get(event.acceptedSequence);
-        if (sequence !== undefined) throw new Error('Accepted sequence is already stored');
+      return await this.exclusive(() => this.acceptRecord(event, (record) => {
         writing = true;
-        await this.write(record);
-        this.index(record, this.path(event.eventId));
-        return { kind: 'stored' };
-      });
+        return this.write(record);
+      }));
     } catch (error) {
-      if (writing) {
-        // 保存後の応答・ロック解放の失敗でも、拒否した発言を復元させない。
-        await unlink(this.path(event.eventId)).catch((cleanup: unknown) => { if (!hasCode(cleanup, 'ENOENT')) throw cleanup; });
-        this.forget(this.path(event.eventId));
-      }
+      if (writing) await this.rollbackAcceptance(event.eventId);
       throw error;
     }
+  }
+
+  private async acceptRecord(event: AcceptedEvent, write: (record: EventRecord) => Promise<void>): ReturnType<EventStore['accept']> {
+    await this.refresh();
+    const path = this.ids.get(event.eventId) ?? this.requests.get(eventRequestKey(event));
+    if (path !== undefined) {
+      const stored = await this.read(path);
+      if (conflictsWithWebOperation(stored.event, event)) throw new WebOperationConflictError('Conflicting Director Web operation');
+      if (stored.state === 'queued' && webOperationEventIdFromRequest(event.requestId) !== undefined) {
+        // Retrying may adopt the file left by an earlier unconfirmed write.
+        await syncPrivateDirectory(this.directory);
+      }
+      if (event.event.kind === 'director_message' && event.event.registration !== undefined
+        && !isDeepStrictEqual(stored.event.event, event.event)) throw new Error('Conflicting approved director proposal');
+      // 廃止した待機・実行中イベントを duplicate 経由で再びキューへ戻さない。
+      const state = isRetiredWatchEvent(stored.event) && stored.state !== 'settling' ? 'settled' : stored.state;
+      return { kind: 'duplicate', event: stored.event, state };
+    }
+    if (this.sequences.has(event.acceptedSequence)) throw new Error('Accepted sequence is already stored');
+    const record: EventRecord = { state: 'queued', event };
+    await write(record);
+    this.index(record, this.path(event.eventId));
+    return { kind: 'stored' };
+  }
+
+  private async rollbackAcceptance(eventId: string): Promise<void> {
+    const path = this.path(eventId);
+    await unlink(path).catch((error: unknown) => { if (!hasCode(error, 'ENOENT')) throw error; });
+    this.forget(path);
   }
 
   private assertTurn(event: AcceptedEvent, turn: TurnIdentity): void {
@@ -341,7 +510,8 @@ export class FileEventStore implements EventStore, ConversationTurns {
         if (stored.generation !== turn.generation) throw new Error('Conflicting started turn');
         return;
       }
-      await this.write({ state: 'running', event: record.event, turn: { conversationId: turn.conversationId, operationId: turn.operationId, generation: turn.generation } });
+      await this.write({ state: 'running', event: record.event, turn: { conversationId: turn.conversationId, operationId: turn.operationId, generation: turn.generation },
+        ...(record.registration === undefined ? {} : { registration: record.registration }) });
     });
   }
 
@@ -355,7 +525,8 @@ export class FileEventStore implements EventStore, ConversationTurns {
         return;
       }
       if (record.state !== 'running' || record.turn.generation !== result.generation) throw new Error('Result has no matching running turn');
-      await this.write({ state: 'settling', event: record.event, result });
+      await this.write({ state: 'settling', event: record.event, result,
+        ...(record.registration === undefined ? {} : { registration: record.registration }) });
     });
   }
 
@@ -366,7 +537,7 @@ export class FileEventStore implements EventStore, ConversationTurns {
       if (result.outcome.kind === 'deferred' && record.state === 'queued' && isDeepStrictEqual(record.event, result.event)) return;
       if (record.state !== 'settling' && record.state !== 'settled' || !isDeepStrictEqual(record.result, result)) throw new Error('Result was not saved before settlement');
       if (record.state === 'settling') await this.write(result.outcome.kind === 'deferred'
-        ? { state: 'queued', event: record.event } : { ...record, state: 'settled' });
+        ? { state: 'queued', event: record.event, ...(record.registration === undefined ? {} : { registration: record.registration }) } : { ...record, state: 'settled' });
     });
   }
 
@@ -391,8 +562,9 @@ export class FileEventStore implements EventStore, ConversationTurns {
         if (record === undefined) continue;
         const event = record.event.event;
         if ((!activeOnly || legacySession || record.state !== 'settled')
-          && record.event.conversationId === conversationId && event.kind === 'human_command'
-          && event.command.kind === 'message' && event.command.imageAttachmentIds?.includes(imageId)) return true;
+          && record.event.conversationId === conversationId
+          && (event.kind === 'director_message' && event.imageAttachmentIds?.includes(imageId)
+            || event.kind === 'human_command' && event.command.kind === 'message' && event.command.imageAttachmentIds?.includes(imageId))) return true;
       }
       return false;
     }));
@@ -410,13 +582,21 @@ export class FileEventStore implements EventStore, ConversationTurns {
   }
 
   private async *pending(): AsyncGenerator<StoredEvent> {
+    let queuedWebRecordsSynced = false;
     for await (const entry of await opendir(this.directory)) {
       if (!entry.name.endsWith('.json')) continue;
       const record = await this.read(join(this.directory, entry.name));
-      if (isRetiredWatchEvent(record.event) && record.state !== 'settling') continue;
+      if ((isRetiredWatchEvent(record.event) || isRetiredProposalEvent(record.event) && !isLegacyDirectorRegistration(record.event))
+        && record.state !== 'settling') continue;
       if (record.state === 'settling') yield { ...record, state: 'settling' };
-      else if (record.state === 'queued') yield { state: 'queued', event: record.event };
-      else if (record.state === 'running') yield { state: 'running', event: record.event, turn: record.turn };
+      else if (record.state === 'queued') {
+        if (!queuedWebRecordsSynced && webOperationEventIdFromRequest(record.event.requestId) !== undefined) {
+          // Restoring a queued operation also makes its receipt available through the dispatcher.
+          await this.exclusive(() => syncPrivateDirectory(this.directory));
+          queuedWebRecordsSynced = true;
+        }
+        yield { state: 'queued', event: record.event };
+      } else if (record.state === 'running') yield { state: 'running', event: record.event, turn: record.turn };
     }
   }
 }

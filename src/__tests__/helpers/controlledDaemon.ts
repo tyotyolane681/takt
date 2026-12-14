@@ -151,7 +151,10 @@ export async function harness() {
   };
   const stateRequests = { handle: vi.fn<DaemonStateOwner['handle']>(async (_turn, request) => {
     switch (request.kind) {
+      case 'approve_goal_revision': return { kind: 'error', code: 'forbidden', message: 'No goal revision owner in this double' };
+      case 'handoff_director_goal': return { kind: 'error', code: 'forbidden', message: 'No director registration owner in this double' };
       case 'add_director_manager':
+      case 'set_manager_github_account':
       case 'fire_director_manager': return { kind: 'error', code: 'forbidden', message: 'No manager lifecycle owner in this double' };
       case 'publish_epic_events': return { kind: 'error', code: 'forbidden', message: 'No workspace Epic store in this double' };
       case 'wait_command': return { kind: 'error', code: 'forbidden', message: 'No wait command owner in this double' };
@@ -178,5 +181,5 @@ export function accepted(value: Admission): asserts value is Extract<Admission, 
 
 export function turnState(): ConversationTurnState {
   return { version: 0, assignment: { kind: 'repository', repositoryDirectory: '/project' },
-    session: { provider: 'mock', model: null, sessionId: null }, revision: 0, pending: null, approval: null };
+    session: { provider: 'mock', model: null, sessionId: null }, revision: 0, proposals: [], approvals: [] };
 }

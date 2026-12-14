@@ -1,3 +1,4 @@
+import { machineCheckDisplayResolver } from '../machine-checks/review-results.js';
 /**
  * Executes parallel workflow steps concurrently and aggregates results.
  *
@@ -94,6 +95,7 @@ import {
   createProviderStreamParseError,
   isAgentFailureError,
   isProviderStreamParseError,
+  isSessionResumeFailureCategory,
 } from '../../../shared/types/agent-failure.js';
 
 const log = createLogger('parallel-runner');
@@ -112,9 +114,36 @@ type ParallelSubStepResult = {
   workflowCallExecutionRejected?: boolean;
   executionRejected?: boolean;
   terminalOperation?: StepRunResult['terminalOperation'];
+  writtenReportNames?: readonly string[];
 };
 
 type ParallelTerminalStatus = 'error' | 'blocked' | 'rate_limited';
+
+type RateLimitedAttemptConclusions = {
+  readonly iteration: number;
+  readonly stepIteration: number;
+  readonly results: ReadonlyMap<string, ParallelSubStepResult>;
+};
+
+// Results of an earlier review round stay under the same sub-step names, so only the attempt
+// that this fallback retries may supply results.
+function selectReusableConclusions(
+  conclusions: RateLimitedAttemptConclusions | undefined,
+  step: WorkflowStep,
+  stepIteration: number,
+  fallback: RuntimeStepResolution['fallback'],
+): ReadonlyMap<string, ParallelSubStepResult> {
+  if (
+    conclusions === undefined
+    || fallback === undefined
+    || fallback.stepName !== step.name
+    || fallback.originalIteration !== conclusions.iteration
+    || stepIteration !== conclusions.stepIteration
+  ) {
+    return new Map();
+  }
+  return conclusions.results;
+}
 
 type ParallelProgressNotesRequest = {
   readonly identityInstruction: string;
@@ -281,6 +310,10 @@ export interface ParallelRunnerDeps {
   readonly getAbortSignal?: () => AbortSignal | undefined;
   readonly runWithoutInactivityTimeout?: RunQualityGatesOptions['runWithoutInactivityTimeout'];
   readonly getCwd: () => string;
+  readonly getReviewScope?: () => import('../review-scope.js').TaskReviewScope;
+  readonly machineCheckAttempts?: import('../machine-checks/attempts.js').MachineCheckAttemptTracker;
+  readonly machineCheckEvidence?: import('../../models/machine-check-types.js').MachineCheckEvidence[];
+  readonly getRunPaths?: () => import('../run/run-paths.js').RunPaths;
   readonly dynamicParallelSelector: DynamicParallelSelectorCoordinator;
   readonly getWorkflowName: () => string;
   readonly getTask: () => string;
@@ -293,6 +326,15 @@ export interface ParallelRunnerDeps {
   readonly getWorkflowCallRunner?: () => WorkflowCallRunner;
   readonly beginReportExecution?: (step: WorkflowStep, parallelParentStepName: string) => string | undefined;
   readonly finishReportExecution?: (id: string, completed: boolean) => void;
+  readonly carryReportsIntoActiveExecution?: (
+    step: WorkflowStep,
+    parallelParentStepName: string,
+    reportNames: readonly string[],
+  ) => void;
+  readonly carryWorkflowCallReportsIntoActiveExecution?: (
+    step: WorkflowStep,
+    parallelParentStepName: string,
+  ) => void;
   readonly claimStepOccurrence: (
     step: WorkflowStep,
     resumeStackPrefix: readonly WorkflowResumePointEntry[],
@@ -309,6 +351,7 @@ export interface ParallelRunnerDeps {
     projectRoot: string;
     step: WorkflowStep;
     childProcessEnv?: Readonly<Record<string, string>>;
+    signal?: AbortSignal;
     observabilityEnabled: boolean;
     runId?: string;
     workflowName?: string;
@@ -344,6 +387,7 @@ export interface ParallelRunnerDeps {
 
 export class ParallelRunner {
   private readonly explicitErrorAttemptsByStep = new Map<string, number>();
+  private readonly rateLimitedAttemptConclusionsByStep = new Map<string, RateLimitedAttemptConclusions>();
 
   constructor(
     private readonly deps: ParallelRunnerDeps,
@@ -366,8 +410,12 @@ export class ParallelRunner {
     runtime?: RuntimeStepResolution,
     activeStepIteration?: number,
     executionDeadlineContext?: WorkflowStepExecutionDeadlineContext,
+    machineCheckParentEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
   ): Promise<StepRunResult> {
     const liveIntervention = this.deps.engineOptions.liveIntervention;
+    const attemptIteration = state.iteration;
+    const previousConclusions = this.rateLimitedAttemptConclusionsByStep.get(step.name);
+    this.rateLimitedAttemptConclusionsByStep.delete(step.name);
     const attemptState = captureParallelAttemptState(state);
     // Progress notes identity and the active retry request outlive rolled-back parallel attempts.
     const progressNotesRequests = new Map<string, ParallelProgressNotesRequest>();
@@ -412,11 +460,14 @@ export class ParallelRunner {
           invalidatedSessions,
           progressNotesRequests,
           pendingGateFailures,
+          attemptIteration,
+          previousConclusions,
           runtime,
           activeStepIteration,
           executionDeadlineContext,
           liveDelivery,
           liveDeliveryCommitter,
+          machineCheckParentEntry,
         );
         await liveDeliveryCommitter?.settle();
         return result;
@@ -463,11 +514,14 @@ export class ParallelRunner {
     invalidatedSessions: Map<string, string>,
     progressNotesRequests: Map<string, ParallelProgressNotesRequest>,
     pendingGateFailures: Map<string, AgentResponse>,
+    attemptIteration: number,
+    previousConclusions: RateLimitedAttemptConclusions | undefined,
     runtime?: RuntimeStepResolution,
     activeStepIteration?: number,
     executionDeadlineContext?: WorkflowStepExecutionDeadlineContext,
     liveDelivery?: PreparedLiveInterventionDelivery,
     liveDeliveryCommitter?: LiveInterventionDeliveryCommitter,
+    machineCheckParentEntry?: import('../machine-checks/attempts.js').MachineCheckEntry,
   ): Promise<StepRunResult> {
     if (!step.parallel) {
       throw new Error(`Step "${step.name}" has no parallel sub-steps`);
@@ -508,6 +562,7 @@ export class ParallelRunner {
       throw new LiveInterventionParallelRestartRequested(parentOccurrence);
     };
     const restartIfLiveInterventionPending = (parentOccurrence?: number): void => {
+      throwIfAbortRequested();
       if (hasPendingOutsideDelivery(liveIntervention, liveDelivery)) {
         requestRestart(parentOccurrence);
       }
@@ -536,7 +591,29 @@ export class ParallelRunner {
         if (deadline !== undefined) executionDeadlineContext?.finish(key);
       }
     }
-    this.resolveAbortSignal()?.throwIfAborted();
+    const machineCheckAbortController = subSteps.some((subStep) => (
+      isWorkflowCallStep(subStep) || (subStep.machineChecks?.length ?? 0) > 0
+    ))
+      ? new AbortController()
+      : undefined;
+    const throwIfAbortRequested = (): void => {
+      this.resolveAbortSignal()?.throwIfAborted();
+      machineCheckAbortController?.signal.throwIfAborted();
+    };
+    // The active deadline can hide the workflow signal once a sub-step enters its scope.
+    const workflowAbortSignal = this.resolveAbortSignal();
+    const resolveSubStepAbortSignal = (agentAbortSignal?: AbortSignal): AbortSignal | undefined => {
+      if (machineCheckAbortController === undefined) return agentAbortSignal;
+      const signals = [...new Set([
+        workflowAbortSignal,
+        agentAbortSignal,
+        machineCheckAbortController.signal,
+      ])].filter((signal) => signal !== undefined);
+      return signals.length === 1
+        ? machineCheckAbortController.signal
+        : AbortSignal.any(signals);
+    };
+    throwIfAbortRequested();
     log.debug('Running parallel step', {
       step: step.name,
       subSteps: subSteps.map(s => s.name),
@@ -563,7 +640,19 @@ export class ParallelRunner {
     if (semaphore) {
       log.debug('Concurrency limit enabled', { step: step.name, concurrency: step.concurrency });
     }
-    const agentSubSteps = subSteps.filter(isAgentParallelSubStep);
+    // A live instruction has to reach every sub-step, so an attempt that delivers one reuses nothing.
+    const reusableConclusions = selectReusableConclusions(
+      liveDelivery === undefined ? previousConclusions : undefined,
+      step,
+      stepIteration,
+      runtime?.fallback,
+    );
+    const reusedResults = new Map(subSteps.flatMap((subStep) => {
+      const result = reusableConclusions.get(subStep.name);
+      return result === undefined ? [] : [[subStep.name, result] as const];
+    }));
+    const agentSubSteps = subSteps.filter(isAgentParallelSubStep)
+      .filter((subStep) => !reusedResults.has(subStep.name));
     const configuredProviderInfoByStep = new Map(agentSubSteps.map((subStep) => {
       const providerInfo = this.deps.optionsBuilder.resolveStepProviderModelBeforeAutoRouting(subStep, runtime);
       validateProviderModelRequirements(providerInfo.provider, providerInfo.model, {
@@ -632,8 +721,14 @@ export class ParallelRunner {
       }
     }
     const workflowCallResumeStack = subSteps.some(isWorkflowCallStep)
-      ? this.requireWorkflowCallResumeStack(step, stepIteration)
+      ? this.requireParallelResumeStack(step, stepIteration)
       : undefined;
+    if (machineCheckParentEntry !== undefined) {
+      this.deps.machineCheckAttempts?.registerParallelInvocation(
+        machineCheckParentEntry,
+        workflowCallResumeStack ?? this.requireParallelResumeStack(step, stepIteration),
+      );
+    }
     const parallelParentOccurrence = workflowCallResumeStack === undefined ? undefined : stepIteration;
     const providerInfoByStep = new Map(agentSubSteps.map((subStep) => {
       const routedProviderInfo = routedProviderInfoByStep.get(subStep.name);
@@ -674,6 +769,11 @@ export class ParallelRunner {
     const subStepStartedAtByName = new Map<string, number>();
     const subStepInstructionByName = new Map<string, string>();
     const dynamicFacetIdentityPath = this.deps.getCurrentWorkflowStack?.() ?? [];
+    // The rate-limited attempt gave back the iteration of every sub-step, including the reused ones.
+    const reusedSubIterations = new Map(subSteps.filter((subStep) => reusedResults.has(subStep.name)).map((subStep) => [
+      subStep.name,
+      incrementStepIteration(state, buildScopedStepIterationIdentity(subStep.name, [step.name])),
+    ]));
     const preparationResults = await Promise.allSettled(
       agentSubSteps.map(async (subStep) => {
         if (semaphore) {
@@ -721,12 +821,43 @@ export class ParallelRunner {
     // When semaphore is set, at most `concurrency` sub-steps execute simultaneously.
     const settled = await Promise.allSettled(
       subSteps.map(async (subStep, index) => {
+        const reusedResult = reusedResults.get(subStep.name);
+        if (reusedResult !== undefined) {
+          state.stepOutputs.set(subStep.name, reusedResult.response);
+          // The retried parent starts a new report execution and participation record, so the
+          // reports of the first attempt have to be recorded there again.
+          if (isWorkflowCallStep(subStep)) {
+            this.deps.carryWorkflowCallReportsIntoActiveExecution?.(subStep, step.name);
+          } else {
+            const subIteration = reusedSubIterations.get(subStep.name);
+            if (
+              subIteration === undefined
+              || reusedResult.providerInfo === undefined
+              || reusedResult.writtenReportNames === undefined
+            ) {
+              throw new Error(`Reused parallel sub-step "${subStep.name}" has no execution to report`);
+            }
+            this.deps.carryReportsIntoActiveExecution?.(subStep, step.name, reusedResult.writtenReportNames);
+            this.deps.stepExecutor.emitStepReports(
+              subStep,
+              {
+                iteration: state.iteration,
+                resumeStepName: step.name,
+                stepIteration: subIteration,
+                providerInfo: reusedResult.providerInfo,
+              },
+              reusedResult.writtenReportNames,
+            );
+          }
+          return reusedResult;
+        }
         if (semaphore) {
           await semaphore.acquire();
         }
         let reportExecution: string | undefined;
         let completed = false;
         try {
+          throwIfAbortRequested();
           reportExecution = this.deps.beginReportExecution?.(subStep, step.name);
           restartIfLiveInterventionPending();
           const startedAt = Date.now();
@@ -757,6 +888,7 @@ export class ParallelRunner {
               startedAt,
               workflowCallResumeStack,
               scopedWorkflowCallLiveIntervention,
+              resolveSubStepAbortSignal(),
             );
           }
           if (!isAgentParallelSubStep(subStep)) {
@@ -780,6 +912,15 @@ export class ParallelRunner {
           }
           const { executableSubStep, subIteration } = preparedSubStep;
           const gateFailure = pendingGateFailures.get(subStep.name);
+          const continueMachineChecks = liveDelivery?.context.target !== 'parallel_restart'
+            && (gateFailure !== undefined || machineCheckParentEntry?.continued === true);
+          const machineCheckEntry = machineCheckParentEntry === undefined
+            ? undefined
+            : this.deps.machineCheckAttempts?.beginParallelSubStep(
+                machineCheckParentEntry,
+                subStep.name,
+                continueMachineChecks,
+              );
           const subInstruction = this.deps.stepExecutor.prepareInstruction(
             step.inputReports === undefined || executableSubStep.inputReports !== undefined
               ? executableSubStep
@@ -794,6 +935,7 @@ export class ParallelRunner {
             ),
             undefined,
             { gateFailure },
+            machineCheckEntry,
           );
           const phase1Instruction = [subInstruction.text, resolveLiveInterventionPrompt(
             liveIntervention, liveDelivery, this.deps.engineOptions.language,
@@ -826,8 +968,11 @@ export class ParallelRunner {
             maxSteps,
           },
         };
+        const phase1Options = this.deps.optionsBuilder.buildAgentOptions(executableSubStep, subExecutionRuntime);
+        const abortSignal = resolveSubStepAbortSignal(phase1Options.abortSignal);
         const baseOptions: RunAgentOptions = {
-          ...this.deps.optionsBuilder.buildAgentOptions(executableSubStep, subExecutionRuntime),
+          ...phase1Options,
+          abortSignal,
           progressNotes: this.deps.optionsBuilder.buildProgressNotesRequest(executableSubStep, subInstruction.reviewScope),
         };
         let progressNotesRequest = progressNotesRequests.get(subStep.name);
@@ -889,6 +1034,7 @@ export class ParallelRunner {
               },
             };
         const promptResolvedAttempts = new Set<number>();
+        abortSignal?.throwIfAborted();
         const phase1Result = await runPhase1WithEmptyRecovery({
           workflowMeta: agentOptions.workflowMeta,
           language: agentOptions.language,
@@ -1047,6 +1193,7 @@ export class ParallelRunner {
             originalInstruction: subInstruction.text,
             getReviewRequirementsInstruction: () => phase1Instruction,
             initialResponse: subResponse,
+            signal: abortSignal,
             executeRetry: async (instruction, sessionId) => {
               // Completion retry prefixes this attempt's original instruction; retain only its retry suffix across restarts.
               const retrySuffix = instruction.slice(subInstruction.text.length);
@@ -1182,13 +1329,22 @@ export class ParallelRunner {
           projectRoot: this.deps.getCwd(),
           step: subStep,
           childProcessEnv: this.deps.engineOptions.childProcessEnv,
-          signal: this.resolveAbortSignal(),
+          signal: abortSignal,
           runWithoutInactivityTimeout: this.deps.runWithoutInactivityTimeout,
           observabilityEnabled: this.deps.observabilityEnabled,
           runId: this.deps.observabilityRunId,
           workflowName: this.deps.getWorkflowName(),
+          getReviewScope: this.deps.getReviewScope,
+          machineCheckAttempts: this.deps.machineCheckAttempts,
+          machineCheckEntry,
+          machineCheckRunRoot: this.deps.getRunPaths?.().runRootAbs,
+          stagedQuintReplay: this.deps.engineOptions.stagedQuintReplay,
+          machineCheckEvidenceHistory: this.deps.machineCheckEvidence,
         });
         if (!beforeReportGates.ok) {
+          if (beforeReportGates.response.machineCheckAbort === true) {
+            machineCheckAbortController?.abort();
+          }
           pendingGateFailures.set(subStep.name, beforeReportGates.response);
           state.stepOutputs.set(subStep.name, beforeReportGates.response);
           return {
@@ -1197,10 +1353,10 @@ export class ParallelRunner {
             instruction: phase1Instruction,
             providerInfo: subPm,
             durationMs: Math.max(0, beforeReportGates.response.timestamp.getTime() - startedAt),
-            qualityGateFailure: true,
+            ...(beforeReportGates.response.status === 'error' ? {} : { qualityGateFailure: true }),
           };
         }
-        if (beforeReportGates.evidence !== undefined) {
+        if (beforeReportGates.evidence !== undefined || beforeReportGates.machineCheckEvidence !== undefined) {
           passedBeforeReportGates.add(subStep.name);
         }
         restartIfLiveInterventionPending();
@@ -1230,6 +1386,7 @@ export class ParallelRunner {
                 usage,
               );
             },
+            abortSignal,
           );
           const phaseCtx = completionRetryDiagnostic === undefined
             ? basePhaseContext
@@ -1238,12 +1395,19 @@ export class ParallelRunner {
           if (subStep.outputContracts && subStep.outputContracts.length > 0) {
             let reportGenerationError: ReportPhaseGenerationError | undefined;
             try {
-              const reportResult = await runReportPhase(subStep, subIteration, {
+              abortSignal?.throwIfAborted();
+              const reportResult = await runReportPhase(executableSubStep, subIteration, {
                 ...phaseCtx,
                 lastStructuredOutput: subResponse.structuredOutput,
                 injectedReports: subInstruction.injectedReports,
                 reportInputs: reportInputTracker.snapshot(),
                 beforeReportGateEvidence: beforeReportGates.evidence,
+                machineCheckEvidence: this.deps.machineCheckAttempts?.promptEvidence(
+                  machineCheckEntry, this.deps.machineCheckEvidence,
+                ) ?? this.deps.machineCheckEvidence,
+                machineCheckEntrySequence: machineCheckEntry?.entrySequence,
+                machineCheckDisplayId: this.deps.machineCheckAttempts?.displayCheckId.bind(this.deps.machineCheckAttempts)
+                  ?? machineCheckDisplayResolver(this.deps.machineCheckEvidence),
                 phase1ExecutionLog: phase1ExecutionLog === undefined
                   ? undefined
                   : await this.deps.stepExecutor.savePhase1ExecutionLog(
@@ -1304,8 +1468,14 @@ export class ParallelRunner {
                 if (reportError.failureCategory === AGENT_FAILURE_CATEGORIES.PROVIDER_STREAM_PARSE_ERROR) {
                   throw createProviderStreamParseError(reportError.failureMessage ?? getErrorMessage(reportError));
                 }
-                if (reportError.failureCategory === AGENT_FAILURE_CATEGORIES.SESSION_CONTINUATION_UNSUPPORTED
-                  || reportError.failureCategory === AGENT_FAILURE_CATEGORIES.CREDENTIAL_BINDING_CHANGED) {
+                if (isSessionResumeFailureCategory(reportError.failureCategory)) {
+                  if (reportError.failureCategory === AGENT_FAILURE_CATEGORIES.SESSION_VERIFICATION_FAILED) {
+                    this.deps.stepExecutor.recordMissingReportGenerations(
+                      subStep,
+                      phaseCtx.reportDir,
+                      new Set(writtenReportNames),
+                    );
+                  }
                   throw createAgentFailureError(
                     reportError.failureCategory,
                     reportError.failureMessage ?? getErrorMessage(reportError),
@@ -1334,6 +1504,7 @@ export class ParallelRunner {
           let match;
           let commandGates: 'required' | 'skip' = 'required';
           try {
+            abortSignal?.throwIfAborted();
             restartIfLiveInterventionPending();
             match = await evaluatePostExecutionRules(
               subStep,
@@ -1374,6 +1545,7 @@ export class ParallelRunner {
             projectRoot: this.deps.getCwd(),
             step: subStep,
             childProcessEnv: this.deps.engineOptions.childProcessEnv,
+            signal: abortSignal,
             observabilityEnabled: this.deps.observabilityEnabled,
             runId: this.deps.observabilityRunId,
             workflowName: this.deps.getWorkflowName(),
@@ -1411,12 +1583,22 @@ export class ParallelRunner {
           instruction: phase1Instruction,
           providerInfo: subPm,
           durationMs: Math.max(0, finalResponse.timestamp.getTime() - startedAt),
+          writtenReportNames,
         };
             },
           );
+          if (result.response.machineCheckAbort === true) {
+            machineCheckAbortController?.abort();
+          }
           completed = result.response.status === 'done' && result.response.beforeReportGateFailed !== true;
           return result;
+        } catch (error) {
+          if (error instanceof WorkflowCallAbortedError && error.failure.kind === 'machine_check') {
+            machineCheckAbortController?.abort();
+          }
+          throw error;
         } finally {
+          parallelLogger?.flushSubStep(subStep.name);
           if (reportExecution !== undefined) this.deps.finishReportExecution?.(reportExecution, completed);
           if (semaphore) {
             semaphore.release();
@@ -1427,7 +1609,13 @@ export class ParallelRunner {
 
     parallelLogger?.flush();
 
-    if (restartRequested || hasPendingOutsideDelivery(liveIntervention, liveDelivery)) {
+    const hasTerminalMachineCheckAbort = settled.some((result) => (
+      result.status === 'fulfilled'
+        ? result.value.response.machineCheckAbort === true
+        : result.reason instanceof WorkflowCallAbortedError && result.reason.failure.kind === 'machine_check'
+    ));
+    if (!hasTerminalMachineCheckAbort
+      && (restartRequested || hasPendingOutsideDelivery(liveIntervention, liveDelivery))) {
       if (liveIntervention === undefined) {
         throw new Error('Live intervention restart requested without a live intervention channel');
       }
@@ -1452,6 +1640,12 @@ export class ParallelRunner {
       }
       const failedStep = subSteps[index]!;
       const errorMsg = getErrorMessage(result.reason);
+      const workflowCallFailure = result.reason instanceof WorkflowCallAbortedError
+        ? result.reason.failure
+        : undefined;
+      const machineCheckAbortFailure = workflowCallFailure?.kind === 'machine_check'
+        ? workflowCallFailure
+        : undefined;
       log.error('Sub-step failed', { step: failedStep.name, error: sanitizeSensitiveText(errorMsg) });
       const errorResponse: AgentResponse = {
         persona: failedStep.name,
@@ -1459,6 +1653,12 @@ export class ParallelRunner {
         content: '',
         timestamp: new Date(),
         error: errorMsg,
+        ...(machineCheckAbortFailure === undefined ? {} : {
+          machineCheckAbort: true,
+          ...(machineCheckAbortFailure.machineCheckEvidence === undefined
+            ? {}
+            : { machineCheckEvidence: machineCheckAbortFailure.machineCheckEvidence }),
+        }),
         ...(isProviderStreamParseError(result.reason)
           ? { failureCategory: result.reason.failureCategory }
           : isAgentFailureError(result.reason)
@@ -1475,6 +1675,7 @@ export class ParallelRunner {
         instruction: instruction === undefined ? '' : instruction,
         providerInfo: routedProviderInfoByStep.get(failedStep.name),
         executionRejected: true,
+        ...(workflowCallFailure === undefined ? {} : { workflowCallFailure }),
         durationMs: startedAt === undefined
           ? 0
           : Math.max(0, errorResponse.timestamp.getTime() - startedAt),
@@ -1488,9 +1689,37 @@ export class ParallelRunner {
             : {}),
       };
     });
-    this.mergeWorkflowCallSubStepEffects(step, subResults, state, updatePersonaSessionForAttempt);
-    this.recordSubStepRoutingResults(step, subResults);
-    this.emitSubStepRoutingDecisionEvents(subResults, state.iteration);
+    const executedSubResults = subResults.filter((result) => !reusedResults.has(result.subStep.name));
+    this.mergeWorkflowCallSubStepEffects(step, executedSubResults, state, updatePersonaSessionForAttempt);
+    this.recordSubStepRoutingResults(step, executedSubResults);
+    this.emitSubStepRoutingDecisionEvents(executedSubResults, state.iteration);
+
+    const gateFailures = subResults.flatMap(({ subStep }) => {
+      const failure = passedBeforeReportGates.has(subStep.name) ? undefined : pendingGateFailures.get(subStep.name);
+      return failure === undefined ? [] : [failure];
+    });
+    const gateDiagnostics = gateFailures.length > 0 ? { parallelBeforeReportGateFailures: gateFailures } : {};
+    const terminalParentContext = { step, state, stepIteration, subResults, gateDiagnostics };
+    const terminalResults = this.collectTerminalResults(subResults);
+    const machineCheckAbortResult = terminalResults.find(
+      (result) => result.response.machineCheckAbort === true,
+    );
+    if (machineCheckAbortResult !== undefined) {
+      this.explicitErrorAttemptsByStep.delete(step.name);
+      return this.createTerminalParentResult({
+        ...terminalParentContext,
+        terminalResults,
+        status: 'error',
+        providerInfo: machineCheckAbortResult.providerInfo ?? parentPm,
+        primaryFailure: machineCheckAbortResult,
+      });
+    }
+
+    const machineCheckRetryResult = subResults.find((result) => (
+      result.qualityGateFailure === true
+      && result.response.beforeReportGateFailed === true
+      && result.response.machineCheckEvidence !== undefined
+    ));
 
     const unhandledChildFailure = settled.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected'
@@ -1505,22 +1734,12 @@ export class ParallelRunner {
       const childExecutionState = getWorkflowCallChildExecutionState(unhandledChildFailure.reason);
       throw childExecutionState?.originalError ?? unhandledChildFailure.reason;
     }
-
-    const gateFailures = subResults.flatMap(({ subStep }) => {
-      const failure = passedBeforeReportGates.has(subStep.name) ? undefined : pendingGateFailures.get(subStep.name);
-      return failure === undefined ? [] : [failure];
-    });
-    const gateDiagnostics = gateFailures.length > 0 ? { parallelBeforeReportGateFailures: gateFailures } : {};
-    const terminalParentContext = { step, state, stepIteration, subResults, gateDiagnostics };
-    const terminalResults = this.collectTerminalResults(subResults);
     const parseFailureResult = terminalResults.find(
       (result) => result.response.failureCategory
         === AGENT_FAILURE_CATEGORIES.PROVIDER_STREAM_PARSE_ERROR,
     );
     const continuationFailureResult = terminalResults.find(
-      (result) => result.response.failureCategory
-        === AGENT_FAILURE_CATEGORIES.SESSION_CONTINUATION_UNSUPPORTED
-        || result.response.failureCategory === AGENT_FAILURE_CATEGORIES.CREDENTIAL_BINDING_CHANGED,
+      (result) => isSessionResumeFailureCategory(result.response.failureCategory),
     );
     const rateLimitedResult = terminalResults.find((r) => r.response.status === 'rate_limited');
     if (
@@ -1549,6 +1768,15 @@ export class ParallelRunner {
       });
     }
     if (rateLimitedResult) {
+      this.rateLimitedAttemptConclusionsByStep.set(step.name, {
+        iteration: attemptIteration,
+        stepIteration,
+        results: new Map(subResults.flatMap((result) => (
+          result.response.status === 'done' && result.qualityGateFailure !== true
+            ? [[result.subStep.name, result] as const]
+            : []
+        ))),
+      });
       return this.createTerminalParentResult({
         ...terminalParentContext,
         terminalResults,
@@ -1618,7 +1846,7 @@ export class ParallelRunner {
       });
     }
 
-    const qualityGateFailure = subResults.find((r) => (
+    const qualityGateFailure = machineCheckRetryResult ?? subResults.find((r) => (
       'qualityGateFailure' in r && r.qualityGateFailure === true
     ));
     const retryCount = sumRetryCounts(subResults.map((result) => result.response));
@@ -1737,6 +1965,7 @@ export class ParallelRunner {
     startedAt: number,
     resumeStackPrefix: readonly WorkflowResumePointEntry[],
     liveIntervention?: LiveInterventionChannel,
+    abortSignal?: AbortSignal,
   ): Promise<ParallelSubStepResult> {
     if (!isWorkflowCallStep(subStep)) {
       throw new Error(`Parallel sub-step "${subStep.name}" is not a workflow_call`);
@@ -1766,7 +1995,7 @@ export class ParallelRunner {
         subRuntime,
         resumeStackPrefix,
         workflowCallExecution,
-        { liveIntervention: liveIntervention ?? null },
+        { liveIntervention: liveIntervention ?? null, abortSignal },
       );
       return {
         subStep,
@@ -1791,7 +2020,7 @@ export class ParallelRunner {
     }
   }
 
-  private requireWorkflowCallResumeStack(
+  private requireParallelResumeStack(
     step: WorkflowStep,
     occurrence: number,
   ): WorkflowResumePointEntry[] {
@@ -1805,7 +2034,7 @@ export class ParallelRunner {
       || parentFrame.occurrence !== occurrence
     ) {
       throw new Error(
-        `Parallel workflow_call parent "${this.deps.getWorkflowName()}/${step.name}" has no active resume frame`,
+        `Parallel parent "${this.deps.getWorkflowName()}/${step.name}" has no active resume frame`,
       );
     }
     return [...stack];
@@ -2020,6 +2249,10 @@ export class ParallelRunner {
         ? { error: failureError || boundedContent }
         : {}),
       ...(failureCategory && { failureCategory }),
+      ...(primaryFailure.response.machineCheckAbort === true ? { machineCheckAbort: true } : {}),
+      ...(primaryFailure.response.machineCheckEvidence === undefined
+        ? {}
+        : { machineCheckEvidence: primaryFailure.response.machineCheckEvidence }),
       ...(retryCount === undefined ? {} : { retryCount }),
       ...options.gateDiagnostics,
       ...(options.status === 'rate_limited'
@@ -2081,16 +2314,29 @@ export class ParallelRunner {
   private toRunFailure(
     result: ParallelSubStepResult,
   ): StepRunResult['workflowCallFailure'] {
+    const failureError = truncateUtf8PreservingMarker(
+      sanitizeSensitiveText(result.response.error ?? result.response.content),
+      MAX_AGENT_FAILURE_MESSAGE_BYTES,
+    );
+    if (result.response.machineCheckAbort === true) {
+      const evidence = result.response.machineCheckEvidence;
+      if (evidence === undefined) {
+        throw new Error(`Machine check abort for parallel sub-step "${result.subStep.name}" is missing final evidence`);
+      }
+      return createRunFailure({
+        kind: 'machine_check',
+        step: evidence.stepName,
+        reason: failureError,
+        error: failureError,
+        machineCheckEvidence: evidence,
+      });
+    }
     if (result.workflowCallFailure !== undefined) {
       return result.workflowCallFailure;
     }
     if (result.response.status !== 'error') {
       return undefined;
     }
-    const failureError = truncateUtf8PreservingMarker(
-      sanitizeSensitiveText(result.response.error ?? result.response.content),
-      MAX_AGENT_FAILURE_MESSAGE_BYTES,
-    );
     return createRunFailure({
       kind: 'step_error',
       step: result.subStep.name,

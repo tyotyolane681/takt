@@ -710,6 +710,8 @@ steps:
 
 结果包含 `exit_code`（无法取得时为 `null`）、`timed_out`、`stdout` 和 `stderr`。仅当指定 `output: json`、退出码为 0、未超时且解析成功时才包含 `json`。非零退出和超时作为结果交给 rules。stdout 与 stderr 合计超过 65536 字节、启动失败、成功退出时的 JSON 无效都会使 step 失败，不执行 effects 或 rules。
 
+TAKT 在公开结果或写入上一响应的结构化输出前，会隐藏 JSON 字符串值和对象键中已注册的执行秘密值。无需转换的键保留原名。如果隐藏后的键发生冲突，TAKT 会先保留所有无需转换的键，再依次添加 `#1`、`#2` 等后缀以选择未使用的键名，保留每个值。例如，注册 `fixture-key-token` 后，`{"fixture-key-token":1,"[REDACTED]":2}` 会变为 `{"[REDACTED]#1":1,"[REDACTED]":2}`。`stdout` 和 `stderr` 按文本进行隐藏，不会从 `json` 重新生成，因此发生键冲突时，解析隐藏后的 `stdout` 可能得到与 `json` 不同的结果。
+
 条件求值时还可用 `context.approval...` 引用当前 command binding；同名的现有 step scope 优先。持久化的 context 和后续 instruction 使用完整的 `context.check.approval...` scope。
 
 TAKT 不展开 command 占位符，也不追加参数。`TAKT_PREVIOUS_RESPONSE_FILE` 提供上一响应正文的私有文件路径，没有正文时文件为空。仅当同一响应有结构化输出时才设置 `TAKT_PREVIOUS_STRUCTURED_OUTPUT_FILE`。脚本负责读取文件并验证内容。文件保留在 run context 中作为运行产物。环境变量仅包含 command gate 的基本允许列表及这两个文件路径。
@@ -1211,7 +1213,7 @@ caccia:
 
 `comment_pr`支持可选的`body_format: plain_text`。整个插值后的正文使用代码块输出，反引号分隔符比正文中的最长连续反引号更长。CI恢复停止及push失败评论使用该格式，使检查名、job名、调查摘要和错误保持为字面文本。未指定时继续按原样传递Markdown正文。
 
-恢复输入`pr_ci_failure`接受`source: current_pr`和完整的HEAD状态引用`head_sha`，返回PR、HEAD、完整性、包含run/attempt/job及日志的`checks`、`unavailable`、`fixRounds`、`rerunCount`及评论用`details`。commit status、第三方check等没有Actions日志的失败列在`external`中；它们仍视为失败，但不会使其他check的证据变为不完整。只有应当存在的证据进入`unavailable`，或没有任何可判断的Actions check时，`complete`才为`false`。`rerun_ci` effect接受`pr`和完整证据引用`failure`，仅在证据完整且调查判断为外部原因时对失败run去重并重跑一次。其`rerun`结果保存PR、HEAD及旧attempt；将完整引用传给`pr_status.rerun_from`即可等待新attempt。重跑step执行前，该可选引用保持普通polling。计数属于同一次workflow执行。
+恢复输入`pr_ci_failure`接受`source: current_pr`和完整的HEAD状态引用`head_sha`，返回PR、HEAD、完整性、包含run/attempt/job及日志的`checks`、`unavailable`、`fixRounds`、`rerunCount`及评论用`details`。在同一失败run中于执行中途被取消且`--log-failed`为空的job，仅当该job没有失败step（所有step的conclusion均为`success`、`cancelled`、`skipped`或`neutral`）、兄弟job的失败完成时间落在该job的开始到完成时间之间、该job的Check Run注释确认了fail-fast取消，且已收集到该兄弟job的失败日志时，才会以`cancelledBySibling: true`保留在`checks`中，不算作证据缺失；其他无法确认原因的取消仍归入`unavailable`。commit status、第三方check等没有Actions日志的失败列在`external`中；它们仍视为失败，但不会使其他check的证据变为不完整。只有应当存在的证据进入`unavailable`，或没有任何可判断的Actions check时，`complete`才为`false`。`rerun_ci` effect接受`pr`和完整证据引用`failure`，仅在证据完整且调查判断为外部原因时对失败run去重并重跑一次。其`rerun`结果保存PR、HEAD及旧attempt；将完整引用传给`pr_status.rerun_from`即可等待新attempt。重跑step执行前，该可选引用保持普通polling。计数属于同一次workflow执行。
 
 ### Caccia system effect
 

@@ -1,4 +1,7 @@
+import { plainConversationMessage } from '../../shared/conversations/message-attachment.js';
 import { randomUUID } from 'node:crypto';
+import { webOperationEventIdFromRequest } from '../../core/daemon/webOperation.js';
+import type { Admission } from '../../core/daemon/events.js';
 import type { DaemonIngress } from '../../core/daemon/ports.js';
 import type { ConversationSnapshot } from '../../core/daemon/messages.js';
 import { conversationId } from '../../infra/conversations/identity.js';
@@ -7,23 +10,32 @@ import { ConversationError } from './conversationErrors.js';
 import { ConversationCommandSchema } from './conversationCommands.js';
 import type { ConversationDelivery, ConversationInput, ConversationOpen, OutputVersion, PortOutput, SnapshotRead, SnapshotItem } from './conversationPort.js';
 import { SnapshotChanges } from './snapshotChanges.js';
+import { requireProposal, proposalOperationError } from './conversationProposals.js';
 import { managerImageDirectory, type ManagerImageAttachments } from './imageAttachments.js';
+
+interface ConversationHistoryRetention {
+  retain(conversationId: string): () => void;
+}
 
 /** 配送先の解決は登録済みの routing 情報で行い、業務 Store を読まない。 */
 export function createDaemonConversationInput(options: {
   ingress: DaemonIngress;
   configDirectory: string;
+  language: 'ja' | 'en';
   images: ManagerImageAttachments;
+  historyRetention: ConversationHistoryRetention;
   onImageCleanupError(error: unknown): void;
   resolveAssignment(selected: ConversationAssignment): Promise<ConversationAssignment>;
 }) {
-  const attachments = new Map<string, { input: ConversationOpen; delivery: ConversationDelivery; changes: SnapshotChanges; startedAt: number; validation: Promise<void>; hasImages?: boolean; activitySequence?: number }>();
+  const attachments = new Map<string, { input: ConversationOpen; delivery: ConversationDelivery; changes: SnapshotChanges; startedAt: number; validation: Promise<void>; releaseHistory: (() => void) | undefined; hasImages?: boolean; activitySequence?: number }>();
+  const pendingHistoryReleases = new Set<() => void>();
   const activities = new Map<string, { output: Extract<PortOutput, { kind: 'activity' }>; version: OutputVersion }>();
   const cleanup = new Set<Promise<void>>();
   const cleanupErrors: unknown[] = [];
   const detach = (id: string): void => {
     const attachment = attachments.get(id);
     attachments.delete(id);
+    attachment?.releaseHistory?.();
     if (attachment === undefined || !attachment.hasImages) return;
     const completion = (async () => {
       await attachment.validation;
@@ -48,10 +60,9 @@ export function createDaemonConversationInput(options: {
           if (item.kind === 'remove') throw new Error('Conversation owner must provide a complete projection');
           if (item.kind === 'tool_history' && attachment.input.binding.port !== 'tui') continue;
           if (item.kind === 'display_event') {
-            if (attachment.input.assignment.kind !== 'daemon' && item.recordedAt !== undefined && Date.parse(item.recordedAt) < attachment.startedAt) continue;
-            yield { kind: 'display_event', event: item.event,
-              ...(item.directorNotificationRecordedAt === undefined ? {}
-                : { directorNotificationRecordedAt: item.directorNotificationRecordedAt }) };
+            const { recordedAt, ...display } = item;
+            if (attachment.input.assignment.kind !== 'daemon' && recordedAt !== undefined && Date.parse(recordedAt) < attachment.startedAt) continue;
+            yield recordedAt === undefined ? display : { ...display, directorNotificationRecordedAt: recordedAt };
           } else if (item.kind === 'state') yield { ...item, state: { ...item.state, queuedMessageCount: snapshot.queuedMessageCount } };
           else yield item;
         }
@@ -90,19 +101,32 @@ export function createDaemonConversationInput(options: {
       if (!['tui', 'slack', 'slack-inquiry'].includes(request.binding.port)) throw new ConversationError('invalid_input');
       const assignment = await options.resolveAssignment(request.assignment);
       if (conversationId(assignment) !== request.conversationId) throw new ConversationError('invalid_assignment');
-      const attachment = { input: { ...request, assignment }, delivery, changes: new SnapshotChanges(), startedAt: Date.now(), validation: Promise.resolve() };
+      if (!accepting) throw new ConversationError('shutting_down');
+      const releaseHistory = assignment.kind !== 'daemon' && request.binding.port === 'tui'
+        ? options.historyRetention.retain(request.conversationId) : undefined;
+      if (releaseHistory !== undefined) pendingHistoryReleases.add(releaseHistory);
+      const attachment = { input: { ...request, assignment }, delivery, changes: new SnapshotChanges(), startedAt: Date.now(), validation: Promise.resolve(), releaseHistory };
       const attachmentId = randomUUID();
-      const snapshot = await read(request.conversationId, attachment, (snapshot, captured) => {
-        if (!accepting) throw new ConversationError('shutting_down');
-        enqueueSnapshot?.(replayActivityAfterRead(attachmentId, attachment, captured, snapshot), attachmentId);
-        attachments.set(attachmentId, attachment);
-        attachmentGeneration++;
-      });
-      return { attachmentId, read: snapshot };
+      try {
+        const snapshot = await read(request.conversationId, attachment, (snapshot, captured) => {
+          if (!accepting) { snapshot.cancel(); throw new ConversationError('shutting_down'); }
+          enqueueSnapshot?.(replayActivityAfterRead(attachmentId, attachment, captured, snapshot), attachmentId);
+          if (!accepting) { snapshot.cancel(); throw new ConversationError('shutting_down'); }
+          attachments.set(attachmentId, attachment);
+          if (releaseHistory !== undefined) pendingHistoryReleases.delete(releaseHistory);
+          attachmentGeneration++;
+        });
+        if (!accepting) { snapshot.cancel(); throw new ConversationError('shutting_down'); }
+        return { attachmentId, read: snapshot };
+      } catch (error) {
+        detach(attachmentId);
+        if (releaseHistory !== undefined && pendingHistoryReleases.delete(releaseHistory)) releaseHistory();
+        throw error;
+      }
     },
     async prepareImage(request) {
       const attachment = attached(request.attachmentId);
-      if (!accepting || attachment.input.binding.port !== 'tui' || attachment.input.assignment.kind === 'daemon') throw new ConversationError('invalid_input');
+      if (!accepting || attachment.input.binding.port !== 'tui') throw new ConversationError('invalid_input');
       attachment.hasImages = true;
       const previous = attachment.validation;
       let finish!: () => void;
@@ -122,7 +146,9 @@ export function createDaemonConversationInput(options: {
       if (request.speaker.namespace !== attachment.input.speaker.namespace || request.speaker.id !== attachment.input.speaker.id) {
         throw new ConversationError('invalid_input');
       }
-      const command = ConversationCommandSchema.parse(request.command);
+      const parsed = ConversationCommandSchema.parse(request.command);
+      const command = parsed.kind === 'message' && request.directorWeb !== true
+        ? { ...parsed, text: plainConversationMessage(parsed.text) } : parsed;
       const id = attachment.input.conversationId;
       let finishValidation = (): void => {};
       if (command.kind !== 'abort_turn') {
@@ -145,31 +171,48 @@ export function createDaemonConversationInput(options: {
             return { kind: 'accepted', operationId: command.operationId };
           } finally { snapshot.cancel(); }
         }
-        if (attachment.input.assignment.kind === 'daemon' && !['message', 'answer_question', 'approve_summary', 'dismiss_summary'].includes(command.kind)) throw new ConversationError('invalid_input');
-        if ((command.kind === 'approve_summary' || command.kind === 'dismiss_summary')
+        if (command.kind === 'message' && command.requestProposalBatch === true
+          && (attachment.input.assignment.kind !== 'daemon' || attachment.input.speaker.namespace === 'agent')) {
+          throw new ConversationError('invalid_input');
+        }
+        if (command.kind === 'delete_director_goal') {
+          if (attachment.input.assignment.kind !== 'daemon' || attachment.input.binding.port !== 'tui'
+            || attachment.input.speaker.namespace === 'agent') throw new ConversationError('invalid_input');
+        } else if (attachment.input.assignment.kind === 'daemon' && !['message', 'answer_question', 'approve_summary', 'dismiss_summary', 'verify_summary_quint'].includes(command.kind)) {
+          throw new ConversationError('invalid_input');
+        }
+        if ((command.kind === 'approve_summary' || command.kind === 'dismiss_summary' || command.kind === 'verify_summary_quint')
           && command.conversationId !== id) {
           return { kind: 'error', code: 'invalid_assignment', message: 'Conversation assignment changed' };
         }
-        if (command.kind === 'approve_summary' || command.kind === 'dismiss_summary') {
+        if (command.kind === 'approve_summary' || command.kind === 'dismiss_summary' || command.kind === 'verify_summary_quint') {
           const snapshot = await options.ingress.snapshot(id);
           try {
             const state = snapshot.turnState;
-            const registered = command.kind === 'approve_summary' && !command.requirePending
-              && state.approval?.revision === command.revision && state.approval.state === 'registered';
-            if (!registered && (state.revision !== command.revision || state.pending?.revision !== command.revision)) {
-              return { kind: 'error', code: 'stale_summary', message: 'The displayed proposal has changed' };
+            const registered = state.assignment.kind !== 'daemon' && command.kind === 'approve_summary' && !command.requirePending
+              && state.approvals.some((value) => value.proposalId === command.proposalId && value.revision === command.revision && value.state === 'registered');
+            if (!registered) {
+              try { requireProposal(state, command.proposalId, command.revision); }
+              catch (error) {
+                if (!(error instanceof ConversationError)) throw error;
+                return { kind: 'error', code: error.code, message: proposalOperationError(state, command.proposalId, command.revision, options.language) };
+              }
             }
           } finally { snapshot.cancel(); }
         }
-        const accept = () => options.ingress.accept({ eventId: randomUUID(), requestId: request.requestId, conversationId: id,
-          source: attachment.input.binding.port === 'tui' ? 'tui' : 'slack', occurredAt: new Date().toISOString(),
-          event: command.kind === 'answer_question' ? { kind: 'inquiry_answer', command }
-            : { kind: 'human_command', command, speaker: attachment.input.speaker,
-              ...(attachment.input.agentOverrides === undefined ? {} : { agentOverrides: attachment.input.agentOverrides }) } });
+        const accept = (): Promise<Admission> => {
+          if (!accepting) return Promise.resolve({ kind: 'rejected', reason: 'stopping' });
+          return options.ingress.accept({ eventId: webOperationEventIdFromRequest(request.requestId) ?? randomUUID(),
+            requestId: request.requestId, conversationId: id,
+            source: attachment.input.binding.port === 'tui' ? 'tui' : 'slack', occurredAt: new Date().toISOString(),
+            event: command.kind === 'answer_question' ? { kind: 'inquiry_answer', command }
+              : { kind: 'human_command', command, speaker: attachment.input.speaker,
+                ...(attachment.input.agentOverrides === undefined ? {} : { agentOverrides: attachment.input.agentOverrides }) } });
+        };
         const ids = command.kind === 'message' ? command.imageAttachmentIds ?? [] : [];
         let admission;
         if (ids.length > 0 && command.kind === 'message') {
-          if (attachment.input.binding.port !== 'tui' || attachment.input.assignment.kind === 'daemon') throw new ConversationError('invalid_input');
+          if (attachment.input.binding.port !== 'tui') throw new ConversationError('invalid_input');
           const cwd = await managerImageDirectory(attachment.input.assignment, options.configDirectory);
           admission = await options.images.accept(cwd, id, request.attachmentId, command.text, ids, accept);
         } else {
@@ -179,7 +222,8 @@ export function createDaemonConversationInput(options: {
           admission = await accepted;
         }
         if (admission.kind === 'accepted') return admission;
-        const codes = { capacity: 'queue_full', storage: 'storage_error', stopping: 'shutting_down' } as const;
+        if (admission.reason === 'verification_pending') throw new ConversationError(admission.reason);
+        const codes = { capacity: 'queue_full', storage: 'storage_error', stopping: 'shutting_down', request_conflict: 'request_conflict' } as const;
         return { kind: 'error', code: codes[admission.reason], message: `Event rejected: ${admission.reason}` };
       } finally { finishValidation(); }
     },
@@ -245,6 +289,7 @@ export function createDaemonConversationInput(options: {
     stopAccepting() { accepting = false; },
     async close() {
       accepting = false;
+      for (const release of pendingHistoryReleases) { pendingHistoryReleases.delete(release); release(); }
       for (const id of [...attachments.keys()]) detach(id);
       await Promise.allSettled([...cleanup]);
       activities.clear();

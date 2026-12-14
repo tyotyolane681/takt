@@ -69,10 +69,14 @@ export async function conversationDaemon(directory: string, runtime: Conversatio
     stateRequests: createDaemonStateRequests({ conversations, ingress: { accept: (event) => dispatcher.accept(event) }, connectedPorts: (id) => input.connectedPorts(id) }),
     resources: { close: () => conversations.close() }, limits: { maxPendingEvents: 32, maxPendingBytes: 1024 * 1024 },
     onFailure: ({ error }) => onError(error) });
-  const input = createDaemonConversationInput({ configDirectory: directory, images: new ManagerImageAttachments(events), onImageCleanupError: onError, ingress: dispatcher, async resolveAssignment(selected) {
+  const input = createDaemonConversationInput({ language: 'en', configDirectory: directory, images: new ManagerImageAttachments(events), onImageCleanupError: onError, ingress: dispatcher, async resolveAssignment(selected) {
     const assignment = await routing.resolve(selected);
     await conversations.ensure(assignment); return assignment;
-  } });
+  }, historyRetention: { retain(id) {
+    const releaseTurns = events.retainHistory(id);
+    const releaseTools = store.retainHistory(id);
+    return () => { releaseTurns(); releaseTools(); };
+  } } });
   await conversations.ensure({ kind: 'daemon' });
   const restored = await events.restore();
   await dispatcher.restore(restored.lastAcceptedSequence, restored.pending);

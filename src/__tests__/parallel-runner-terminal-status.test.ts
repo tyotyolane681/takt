@@ -1,15 +1,37 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { ParallelLogger } from '../core/workflow/engine/parallel-logger.js';
+import type { StreamCallback } from '../shared/types/provider.js';
 import {
   MAX_EXPLICIT_PARALLEL_ERROR_RETRIES,
   ParallelRunner,
   type ParallelRunnerDeps,
 } from '../core/workflow/engine/ParallelRunner.js';
-import type { AgentResponse, AgentWorkflowStep, WorkflowState, WorkflowStep } from '../core/models/index.js';
+import type {
+  AgentResponse,
+  AgentWorkflowStep,
+  MachineCheckEvidence,
+  ResolvedMachineCheck,
+  WorkflowState,
+  WorkflowStep,
+} from '../core/models/index.js';
+import {
+  createWorkflowStepAbortSignalContext,
+  createWorkflowStepDeadline,
+  type WorkflowStepExecutionDeadlineContext,
+} from '../core/workflow/engine/step-deadline.js';
+import type { WorkflowCallRunner } from '../core/workflow/engine/WorkflowCallRunner.js';
+import { reviewerOperationOrigin } from '../core/workflow/engine/fallback-operation.js';
+import { decrementStepIteration } from '../core/workflow/engine/state-manager.js';
+import type { RuntimeStepResolution, StepRunResult } from '../core/workflow/types.js';
+import type { LiveInterventionChannel } from '../core/workflow/live-intervention/types.js';
+import { MachineCheckAttemptTracker } from '../core/workflow/machine-checks/attempts.js';
 import { runQualityGates as runRealQualityGates } from '../core/workflow/quality-gates/qualityGateRunner.js';
-import { makeRule, makeStep } from './test-helpers.js';
+import { buildRunPaths } from '../core/workflow/run/run-paths.js';
+import { makeRule, makeStep, makeWorkflowResumePointEntry } from './test-helpers.js';
 import { collectMetricPoints, metricPoint } from './observability-metrics-test-helpers.js';
 import {
   createProviderStreamParseError,
@@ -78,6 +100,23 @@ function makeReviewStep(name: string): WorkflowStep {
       makeRule('needs_fix', 'fix'),
     ],
   });
+}
+
+function makeRequiredMachineCheck(): ResolvedMachineCheck {
+  return {
+    uses: 'ai-antipattern/redundant-optional-call',
+    enforcement: 'required',
+    maxAttempts: 1,
+    onExhausted: 'abort',
+    definition: {
+      name: 'ai-antipattern/redundant-optional-call',
+      source: 'builtin',
+      sourcePath: 'builtins/checks/ai-antipattern/redundant-optional-call.yaml',
+      executor: { type: 'builtin', check: 'redundant_optional_call' },
+      applicability: {},
+      defaults: { scope: 'task_diff', enforcement: 'required', maxAttempts: 1, onExhausted: 'abort' },
+    },
+  };
 }
 
 function makeParallelStep(): WorkflowStep {
@@ -152,13 +191,15 @@ function makeRunner(options: {
   observabilityEnabled?: boolean;
   observabilityRunId?: string;
   runQualityGates?: ParallelRunnerDeps['runQualityGates'];
-} = {}): { runner: ParallelRunner; deps: ParallelRunnerDeps } {
+} = {}): { runner: ParallelRunner; deps: ParallelRunnerDeps; reportDir: string } {
   const projectDir = options.projectDir ?? '/tmp/project';
+  const reportDir = join(projectDir, '.takt', 'runs', 'test', 'reports');
   const deps: ParallelRunnerDeps = {
     optionsBuilder: {
       buildProgressNotesRequest: vi.fn(),
       buildAgentOptions: vi.fn().mockReturnValue({}),
-      buildPhaseRunnerContext: vi.fn().mockReturnValue({}),
+      buildPhaseRunnerContext: vi.fn().mockReturnValue({ reportDir }),
+      buildProviderStream: vi.fn((_step: WorkflowStep, _provider: unknown, _model: unknown, onStream: StreamCallback) => onStream),
       resolveStepProviderModelBeforeAutoRouting: vi.fn().mockReturnValue({ provider: 'claude', model: 'claude-sonnet' }),
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'claude', model: 'claude-sonnet' }),
     } as unknown as ParallelRunnerDeps['optionsBuilder'],
@@ -166,6 +207,7 @@ function makeRunner(options: {
       prepareDynamicFacetStep: vi.fn(async (step: AgentWorkflowStep) => step),
       prepareInstruction: vi.fn((step: WorkflowStep) => ({ text: `instruction:${step.name}`, injectedReports: [] })),
       emitStepReports: vi.fn(),
+      recordMissingReportGenerations: vi.fn<ParallelRunnerDeps['stepExecutor']['recordMissingReportGenerations']>(),
       savePhase1ExecutionLog: vi.fn(async (_executionLog, stepName: string, stepIteration: number) => ({
         path: `${projectDir}/.takt/runs/test/logs/phase1-execution/security-review.json`,
         byteSize: 2,
@@ -197,7 +239,7 @@ function makeRunner(options: {
     updateMaxSteps: vi.fn(),
     setActiveResumePoint: vi.fn(),
   };
-  return { runner: new ParallelRunner(deps), deps };
+  return { runner: new ParallelRunner(deps), deps, reportDir };
 }
 
 function queueAgentResponse(response: AgentResponse): void {
@@ -220,7 +262,83 @@ function queueAgentRejection(error: Error): void {
   });
 }
 
+const RATE_LIMITED_REVIEW = 'ai-antipattern-review-2nd';
+const CONCLUDED_REVIEW = 'security-review';
+
+/** The first call of the rate-limited reviewer hits the limit. Every other call approves. */
+function mockRateLimitOnFirstReviewCall(): void {
+  const callsByPersona = new Map<string, number>();
+  vi.mocked(executeAgent).mockImplementation(async (persona, instruction, options) => {
+    options.onPromptResolved?.({
+      systemPrompt: 'system prompt',
+      userInstruction: instruction,
+    });
+    const name = String(persona);
+    const call = (callsByPersona.get(name) ?? 0) + 1;
+    callsByPersona.set(name, call);
+    if (name === RATE_LIMITED_REVIEW && call === 1) {
+      return makeAgentResponse({
+        persona: name,
+        status: 'rate_limited',
+        content: '',
+        error: 'Rate limit exceeded. Please try again later.',
+        errorKind: 'rate_limit',
+        rateLimitInfo: {
+          provider: 'claude',
+          detectedAt: new Date('2026-05-29T00:00:00.000Z'),
+          source: 'stream_marker',
+        },
+      });
+    }
+    return makeAgentResponse({ persona: name, content: `[STEP:1] approved on call ${call}` });
+  });
+}
+
+function agentCallCount(persona: string): number {
+  return vi.mocked(executeAgent).mock.calls.filter(([calledPersona]) => calledPersona === persona).length;
+}
+
+function makeRateLimitFallbackRuntime(originalIteration: number): RuntimeStepResolution {
+  return {
+    fallback: {
+      reason: 'rate_limited',
+      reasonDetail: 'Rate limit exceeded. Please try again later.',
+      originalIteration,
+      previousProvider: 'claude',
+      previousModel: 'claude-sonnet',
+      currentProvider: 'codex',
+      currentModel: 'gpt-5',
+      stepName: 'reviewers',
+      reportDir: 'test-report-dir',
+      origin: reviewerOperationOrigin(RATE_LIMITED_REVIEW),
+    },
+  };
+}
+
+/** The run loop gives back the step iterations of a rate-limited attempt before it retries the step. */
+function giveBackConsumedStepIterations(state: WorkflowState, step: WorkflowStep, result: StepRunResult): void {
+  for (const stepName of new Set(result.consumedStepIterations ?? [step.name])) {
+    decrementStepIteration(state, stepName);
+  }
+}
+
 describe('ParallelRunner terminal sub-step statuses', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([false, true])('releases each sub-step display after execution (provider throws=%s)', async (throws) => {
+    const { runner, deps } = makeRunner();
+    deps.engineOptions.onStream = vi.fn();
+    const flush = vi.spyOn(ParallelLogger.prototype, 'flushSubStep');
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    if (throws) queueAgentRejection(new Error('provider rejected'));
+    else queueAgentResponse(makeAgentResponse({}));
+    queueAgentResponse(makeAgentResponse({}));
+
+    await runner.runParallelStep(makeParallelStep(), makeState(), 'task', 5, vi.fn());
+
+    expect(flush.mock.calls.map(([name]) => name).sort()).toEqual(['ai-antipattern-review-2nd', 'security-review']);
+    write.mockRestore();
+  });
   beforeEach(() => {
     vi.resetAllMocks();
     vi.mocked(mockRuleEvaluation).mockImplementation((step) => {
@@ -230,13 +348,380 @@ describe('ParallelRunner terminal sub-step statuses', () => {
     });
   });
 
-  it.each(['credential_binding_changed', 'session_continuation_unsupported'] as const)(
-    'preserves terminal report failure %s in the parent without retry or judgment', async (failureCategory) => {
-      const { runner } = makeRunner();
+  it.each([
+    { features: 'machine check', abortSource: 'sub-step deadline' },
+    { features: 'workflow_call', abortSource: 'sub-step deadline' },
+    { features: 'machine check', abortSource: 'workflow signal' },
+  ])('aborts a running provider with the $abortSource in a parallel with a $features', async ({
+    features,
+    abortSource,
+  }) => {
+    const timeoutMs = 60_000;
+    const providerInfo = {
+      provider: 'opencode' as const,
+      model: 'opencode/test-model',
+      providerOptions: { opencode: { guards: { callTimeoutMs: timeoutMs } } },
+    };
+    const { deps } = makeRunner();
+    const workflow = new AbortController();
+    const subStepSignalContext = createWorkflowStepAbortSignalContext(workflow.signal);
+    const deadlines = new Map<string, ReturnType<typeof createWorkflowStepDeadline>>();
+    const deadlineContext: WorkflowStepExecutionDeadlineContext = {
+      begin: (key, { provider, providerOptions }) => {
+        const deadline = createWorkflowStepDeadline(provider, providerOptions, undefined);
+        deadlines.set(key, deadline);
+        return deadline;
+      },
+      finish: (key) => {
+        deadlines.get(key)?.dispose();
+        deadlines.delete(key);
+      },
+      runWith: subStepSignalContext.runWith,
+    };
+    vi.mocked(deps.optionsBuilder.resolveStepProviderModel).mockReturnValue(providerInfo);
+    vi.mocked(deps.optionsBuilder.resolveStepProviderModelBeforeAutoRouting).mockReturnValue(providerInfo);
+    vi.mocked(deps.optionsBuilder.buildAgentOptions).mockImplementation(() => ({
+      cwd: deps.getCwd(),
+      resolvedProvider: providerInfo.provider,
+      resolvedModel: providerInfo.model,
+      resolvedProviderOptions: providerInfo.providerOptions,
+      abortSignal: subStepSignalContext.getAbortSignal(),
+    }));
+    const step = makeParallelStep();
+    const worker = makeReviewStep('worker');
+    const state = makeState();
+    state.stepIterations.set(step.name, 1);
+    const resumeStack = [makeWorkflowResumePointEntry({ step: step.name, kind: 'parallel' })];
+    const workflowCallRunner = {
+      activateInvocation: vi.fn<WorkflowCallRunner['activateInvocation']>((call, _iteration, occurrence, resumeStackPrefix) => ({
+        stepName: call.name, occurrence, resumeStackPrefix, fail: vi.fn(), cancel: vi.fn(),
+      })),
+      resolveRuntime: vi.fn<WorkflowCallRunner['resolveRuntime']>(),
+      runIsolated: vi.fn<WorkflowCallRunner['runIsolated']>().mockResolvedValue({
+        result: { response: makeAgentResponse({ persona: 'child' }), instruction: '' },
+        sessionUpdates: new Map(),
+        stateSync: { iteration: state.iteration },
+      }),
+    };
+    if (features === 'machine check') {
+      worker.machineChecks = [makeRequiredMachineCheck()];
+      step.parallel = [worker];
+    } else {
+      step.parallel = [worker, makeStep({ kind: 'workflow_call', name: 'delegate', call: 'child' })];
+    }
+    const runner = new ParallelRunner({
+      ...deps,
+      engineOptions: { ...deps.engineOptions, abortSignal: workflow.signal },
+      getAbortSignal: abortSource === 'workflow signal'
+        ? subStepSignalContext.getAbortSignal
+        : () => workflow.signal,
+      getCurrentWorkflowStack: () => resumeStack,
+      getWorkflowCallRunner: () => workflowCallRunner as unknown as WorkflowCallRunner,
+    });
+    const cleanup = new AbortController();
+    const onProviderAbort = vi.fn();
+    vi.mocked(executeAgent).mockImplementation(async (_persona, instruction, options) => {
+      options.onPromptResolved?.({ systemPrompt: 'system prompt', userInstruction: instruction });
+      const signal = options.abortSignal;
+      if (signal === undefined) throw new Error('The provider must receive an abort signal');
+      signal.throwIfAborted();
+      await once(signal, 'abort', { signal: cleanup.signal });
+      onProviderAbort(signal.reason);
+      return makeAgentResponse({ status: 'error' });
+    });
+
+    vi.useFakeTimers();
+    const execution = runner.runParallelStep(step, state, 'task', 5, vi.fn(), undefined, 1, deadlineContext);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executeAgent).toHaveBeenCalledOnce();
+      const deadlineSignal = vi.mocked(deps.optionsBuilder.buildAgentOptions).mock.results[0]?.value.abortSignal;
+      expect(deadlineSignal?.aborted).toBe(false);
+      expect(onProviderAbort).not.toHaveBeenCalled();
+
+      if (abortSource === 'workflow signal') {
+        workflow.abort(new Error('workflow cancelled'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(onProviderAbort).toHaveBeenCalledExactlyOnceWith(workflow.signal.reason);
+        expect(deadlineSignal?.aborted).toBe(false);
+      } else {
+        await vi.advanceTimersByTimeAsync(timeoutMs);
+        expect(deadlineSignal?.aborted).toBe(true);
+        expect(workflow.signal.aborted).toBe(false);
+        expect(onProviderAbort).toHaveBeenCalledExactlyOnceWith(deadlineSignal?.reason);
+      }
+
+      expect((await execution).response.status).toBe('error');
+      expect(deadlines.size).toBe(0);
+    } finally {
+      cleanup.abort();
+      try {
+        await execution;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it.each(['distinct', 'shared'] as const)('expires only the checked step deadline with %s providers', async (providers) => {
+    const { deps } = makeRunner();
+    if (providers === 'distinct') configureDistinctProviderInfo(deps);
+    const checked = makeReviewStep('ai-antipattern-review-2nd');
+    checked.machineChecks = [makeRequiredMachineCheck()];
+    const sibling = makeReviewStep('security-review');
+    const step = makeStep({ name: 'reviewers', parallel: [checked, sibling] });
+    const state = makeState();
+    const workflow = new AbortController();
+    const checkedTimeoutMs = 60_000;
+    const signalContext = createWorkflowStepAbortSignalContext(workflow.signal);
+    const activeDeadlines = new Map<string, ReturnType<typeof createWorkflowStepDeadline>>();
+    const begin = vi.fn<WorkflowStepExecutionDeadlineContext['begin']>((key, { provider, providerOptions }) => {
+      const options = key === `parallel:${checked.name}`
+        ? { claude: { guards: { callTimeoutMs: checkedTimeoutMs } } }
+        : providerOptions;
+      const deadline = createWorkflowStepDeadline(provider, options, workflow.signal);
+      activeDeadlines.set(key, deadline);
+      return deadline;
+    });
+    const deadlineContext: WorkflowStepExecutionDeadlineContext = {
+      begin,
+      finish: (key) => {
+        activeDeadlines.get(key)?.dispose();
+        activeDeadlines.delete(key);
+      },
+      runWith: signalContext.runWith,
+    };
+    vi.mocked(deps.optionsBuilder.buildAgentOptions).mockImplementation(() => ({
+      cwd: deps.getCwd(),
+      abortSignal: signalContext.getAbortSignal(),
+    }));
+    const runner = new ParallelRunner({ ...deps, getAbortSignal: signalContext.getAbortSignal });
+    const providerAborted = vi.fn();
+    const siblingEvents = new EventEmitter();
+    const cleanup = new AbortController();
+    vi.mocked(executeAgent).mockImplementation(async (persona, instruction, options) => {
+      options.onPromptResolved?.({ systemPrompt: 'system prompt', userInstruction: instruction });
+      const signal = options.abortSignal;
+      if (signal === undefined) throw new Error('The provider must receive an abort signal');
+      signal.throwIfAborted();
+      const aborted = once(signal, 'abort', { signal: cleanup.signal }).then(() => {
+        providerAborted(persona, signal.reason);
+        return makeAgentResponse({ persona, status: 'error', failureCategory: 'external_abort' });
+      });
+      return persona === sibling.persona
+        ? Promise.race([
+          aborted,
+          once(siblingEvents, 'finish', { signal: cleanup.signal }).then(() => makeAgentResponse({ persona })),
+        ])
+        : aborted;
+    });
+
+    vi.useFakeTimers();
+    const execution = runner.runParallelStep(step, state, 'task', 5, vi.fn(), undefined, 1, deadlineContext);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(executeAgent).toHaveBeenCalledTimes(2);
+      expect(begin).toHaveBeenCalledWith(`parallel:${checked.name}`, expect.objectContaining({ provider: 'claude' }));
+      expect(begin).toHaveBeenCalledWith(`parallel:${sibling.name}`, expect.objectContaining({
+        provider: providers === 'shared' ? 'claude' : SECURITY_PROVIDER_INFO.provider,
+      }));
+      const calls = vi.mocked(executeAgent).mock.calls;
+      const checkedSignal = calls.find(([persona]) => persona === checked.persona)?.[2].abortSignal;
+      const siblingSignal = calls.find(([persona]) => persona === sibling.persona)?.[2].abortSignal;
+      expect(checkedSignal?.aborted).toBe(false);
+      expect(siblingSignal?.aborted).toBe(false);
+      expect(providerAborted).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(checkedTimeoutMs);
+
+      expect(checkedSignal?.aborted).toBe(true);
+      expect(providerAborted).toHaveBeenCalledExactlyOnceWith(checked.persona, checkedSignal?.reason);
+      expect(siblingSignal?.aborted).toBe(false);
+      expect(workflow.signal.aborted).toBe(false);
+      siblingEvents.emit('finish');
+      await execution;
+      expect(state.stepOutputs.get(sibling.name)?.status).toBe('done');
+      expect(activeDeadlines.size).toBe(0);
+    } finally {
+      cleanup.abort();
+      try {
+        await execution;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it('cancels the running sibling and never starts the queued sibling after check exhaustion', async ({ onTestFinished }) => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'takt-parallel-machine-check-'));
+    const cleanup = new AbortController();
+    let execution: ReturnType<ParallelRunner['runParallelStep']> | undefined;
+    onTestFinished(async () => {
+      cleanup.abort();
+      try {
+        await execution;
+      } finally {
+        rmSync(projectDir, { recursive: true, force: true });
+      }
+    });
+
+    const changedFile = 'changed.ts';
+    writeFileSync(join(projectDir, changedFile), 'if (format) run({ format }); else run();\n');
+    const check = makeRequiredMachineCheck();
+    const checked = makeReviewStep('checked');
+    checked.machineChecks = [check];
+    const sibling = makeReviewStep('sibling');
+    const queued = makeReviewStep('queued');
+    const step = makeStep({ name: 'reviewers', concurrency: 2, parallel: [checked, sibling, queued] });
+    const state = makeState();
+    const workflow = new AbortController();
+    const subStepDeadline = new AbortController();
+    const machineCheckAttempts = new MachineCheckAttemptTracker();
+    const machineCheckEvidence: MachineCheckEvidence[] = [];
+    const runPaths = buildRunPaths(projectDir, 'run-1');
+    const { deps } = makeRunner({ projectDir });
+    vi.mocked(deps.optionsBuilder.buildAgentOptions).mockReturnValue({
+      cwd: projectDir,
+      abortSignal: subStepDeadline.signal,
+    });
+    const runner = new ParallelRunner({
+      ...deps,
+      engineOptions: { ...deps.engineOptions, abortSignal: workflow.signal },
+      getRunPaths: () => runPaths,
+      getCurrentWorkflowStack: () => [{
+        workflow: 'test', workflow_ref: 'test', step: step.name, kind: 'parallel', occurrence: 1,
+      }],
+      getReviewScope: () => ({
+        kind: 'collected',
+        repositoryRoot: projectDir,
+        paths: [changedFile],
+        source: { kind: 'working_tree', baseRange: { kind: 'base_branch_head' } },
+      }),
+      machineCheckAttempts,
+      machineCheckEvidence,
+    });
+    const siblingEvents = new EventEmitter();
+    const siblingStarted = once(siblingEvents, 'started', { signal: cleanup.signal });
+    const onSiblingAbort = vi.fn();
+    vi.mocked(executeAgent).mockImplementation(async (persona, instruction, options) => {
+      options.onPromptResolved?.({ systemPrompt: 'system prompt', userInstruction: instruction });
+      if (persona === checked.persona) {
+        await siblingStarted;
+        return makeAgentResponse({ persona });
+      }
+      if (persona !== sibling.persona) throw new Error(`Unexpected provider persona: ${persona}`);
+      const signal = options.abortSignal;
+      if (signal === undefined) throw new Error('The sibling provider must receive an abort signal');
+      signal.throwIfAborted();
+      const aborted = once(signal, 'abort', { signal: cleanup.signal });
+      const captureEvidence = () => onSiblingAbort([...machineCheckEvidence]);
+      signal.addEventListener('abort', captureEvidence, { once: true });
+      siblingEvents.emit('started');
+      try {
+        await aborted;
+      } finally {
+        signal.removeEventListener('abort', captureEvidence);
+      }
+      return makeAgentResponse({
+        persona,
+        status: 'error',
+        content: '',
+        error: 'Provider cancelled',
+        failureCategory: 'external_abort',
+      });
+    });
+
+    execution = runner.runParallelStep(
+      step, state, 'task', 5, vi.fn(), undefined, undefined, undefined,
+      machineCheckAttempts.beginStep(step.name, step.name),
+    );
+    const [result] = await Promise.all([execution, siblingStarted]);
+
+    expect(vi.mocked(executeAgent).mock.calls.map(([persona]) => persona).sort()).toEqual([checked.persona, sibling.persona].sort());
+    expect(onSiblingAbort).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining([
+      expect.objectContaining({ stepName: checked.name, status: 'FAIL', exhausted: true }),
+    ]));
+    expect(workflow.signal.aborted).toBe(false);
+    expect(subStepDeadline.signal.aborted).toBe(false);
+    expect(state.stepOutputs.get(sibling.name)?.status).toBe('error');
+    expect(result.response).toMatchObject({
+      status: 'error',
+      machineCheckAbort: true,
+      machineCheckEvidence: {
+        uses: check.uses,
+        stepName: checked.name,
+        status: 'FAIL',
+        attempt: 1,
+        maxAttempts: 1,
+        exhausted: true,
+      },
+    });
+  });
+
+  it('records an error for the sibling waiting for the only slot after required check exhaustion', async ({ onTestFinished }) => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'takt-parallel-machine-check-'));
+    onTestFinished(() => rmSync(projectDir, { recursive: true, force: true }));
+
+    const changedFile = 'changed.ts';
+    writeFileSync(join(projectDir, changedFile), 'if (format) run({ format }); else run();\n');
+    const checked = makeReviewStep('checked');
+    checked.machineChecks = [makeRequiredMachineCheck()];
+    const sibling = makeReviewStep('sibling');
+    const step = makeStep({ name: 'reviewers', concurrency: 1, parallel: [checked, sibling] });
+    const state = makeState();
+    const machineCheckAttempts = new MachineCheckAttemptTracker();
+    const runPaths = buildRunPaths(projectDir, 'run-1');
+    const { deps } = makeRunner({ projectDir });
+    const runner = new ParallelRunner({
+      ...deps,
+      getRunPaths: () => runPaths,
+      getCurrentWorkflowStack: () => [{
+        workflow: 'test', workflow_ref: 'test', step: step.name, kind: 'parallel', occurrence: 1,
+      }],
+      getReviewScope: () => ({
+        kind: 'collected',
+        repositoryRoot: projectDir,
+        paths: [changedFile],
+        source: { kind: 'working_tree', baseRange: { kind: 'base_branch_head' } },
+      }),
+      machineCheckAttempts,
+      machineCheckEvidence: [],
+    });
+    mockResponsesByPersona({
+      [checked.name]: makeAgentResponse({ persona: checked.name }),
+      [sibling.name]: makeAgentResponse({ persona: sibling.name }),
+    });
+
+    const result = await runner.runParallelStep(
+      step, state, 'task', 5, vi.fn(), undefined, undefined, undefined,
+      machineCheckAttempts.beginStep(step.name, step.name),
+    );
+
+    expect(vi.mocked(executeAgent).mock.calls.map(([persona]) => persona)).toEqual([checked.name]);
+    expect(state.stepOutputs.get(sibling.name)?.status).toBe('error');
+    expect(result.response).toMatchObject({
+      status: 'error',
+      machineCheckAbort: true,
+      machineCheckEvidence: { stepName: checked.name, status: 'FAIL', exhausted: true },
+    });
+  });
+
+  it.each([
+    { failureCategory: 'credential_binding_changed', recordsMissingReports: false },
+    { failureCategory: 'session_continuation_unsupported', recordsMissingReports: false },
+    { failureCategory: 'session_verification_failed', recordsMissingReports: true },
+  ] as const)(
+    'preserves terminal report failure $failureCategory in the parent without retry or judgment', async ({
+      failureCategory, recordsMissingReports,
+    }) => {
+      const { runner, deps, reportDir } = makeRunner();
       const step = makeErrorAwareParallelStep();
       const reportChild = makeReviewStep('ai-antipattern-review-2nd');
-      reportChild.outputContracts = [{ name: 'review.md', format: 'markdown' }];
+      const reportName = 'review.md';
+      reportChild.outputContracts = [{ name: reportName, format: 'markdown' }];
       step.parallel = [reportChild, makeReviewStep('security-review')];
+      const recordMissingReports = vi.mocked(deps.stepExecutor.recordMissingReportGenerations);
+      recordMissingReports.mockReturnValue([reportName]);
       queueAgentResponse(makeAgentResponse({ sessionId: 'first-session' }));
       queueAgentResponse(makeAgentResponse({ sessionId: 'second-session' }));
       vi.mocked(runReportPhase).mockRejectedValueOnce(new ReportPhaseGenerationError(
@@ -246,6 +731,9 @@ describe('ParallelRunner terminal sub-step statuses', () => {
       const result = await runner.runParallelStep(step, makeState(), 'task', 5, vi.fn());
       expect(result.response).toMatchObject({ status: 'error', failureCategory });
       expect(result.workflowCallFailure).toMatchObject({ failureCategory });
+      expect(recordMissingReports.mock.calls).toStrictEqual(
+        recordsMissingReports ? [[reportChild, reportDir, new Set()]] : [],
+      );
       expect(executeAgent).toHaveBeenCalledTimes(2);
       // The report-failing child must not reach Phase 3; the other child may.
       expect(vi.mocked(runStatusJudgmentPhase).mock.calls.every(([child]) => child.name !== reportChild.name)).toBe(true);
@@ -566,6 +1054,38 @@ describe('ParallelRunner terminal sub-step statuses', () => {
       step: expect.objectContaining({ name: 'security-review' }),
     }));
     expect(deps.stepExecutor.completeReviewerResponse).not.toHaveBeenCalled();
+  });
+
+  it('preserves the OptionsBuilder abort signal for providers and command gates in an ordinary parallel', async () => {
+    const { runner, deps } = makeRunner();
+    const workflowSignal = new AbortController().signal;
+    deps.engineOptions.abortSignal = workflowSignal;
+    const step = makeParallelStep();
+    if (!Array.isArray(step.parallel)) {
+      throw new Error('parallel sub-steps are required for this test');
+    }
+    const subStepSignals = new Map<string, AbortSignal>();
+    for (const subStep of step.parallel) {
+      subStepSignals.set(subStep.name, new AbortController().signal);
+      subStep.qualityGates = [{ type: 'command', name: 'verify', command: 'node --version' }];
+    }
+    vi.mocked(deps.optionsBuilder.buildAgentOptions).mockImplementation((subStep) => ({
+      cwd: deps.getCwd(),
+      abortSignal: subStepSignals.get(subStep.name),
+    }));
+    queueAgentResponse(makeAgentResponse({ persona: 'ai-antipattern-review-2nd' }));
+    queueAgentResponse(makeAgentResponse({ persona: 'security-review' }));
+
+    await runner.runParallelStep(step, makeState(), 'test task', 5, vi.fn());
+
+    expect(executeAgent).toHaveBeenCalledTimes(2);
+    expect(deps.runQualityGates).toHaveBeenCalledTimes(2);
+    for (const [name, signal] of subStepSignals) {
+      const providerCall = vi.mocked(executeAgent).mock.calls.find(([, instruction]) => instruction === `instruction:${name}`);
+      const gateCall = vi.mocked(deps.runQualityGates).mock.calls.find(([options]) => options.step.name === name);
+      expect(providerCall?.[2].abortSignal, name).toBe(signal);
+      expect(gateCall?.[0].signal, name).toBe(signal);
+    }
   });
 
   it('records command quality gate metrics from parallel sub-steps when observability is enabled', async () => {
@@ -1383,5 +1903,185 @@ describe('ParallelRunner terminal sub-step statuses', () => {
       expect(value).not.toContain(secretAssignment);
       expect(value).toContain('api_key=[REDACTED]');
     }
+  });
+
+  it('同じ周回・同じ試行の fallback では、結論済みの sub-step を実行せず1回目の結果で集約する', async () => {
+    // Given: 1回目の試行で片方が rate_limited、もう片方が done
+    const { runner } = makeRunner();
+    const step = makeParallelStep();
+    const state = makeState();
+    vi.mocked(mockRuleEvaluation).mockReturnValue({ index: 0, method: 'phase3_tag' });
+    mockRateLimitOnFirstReviewCall();
+    const rateLimited = await runner.runParallelStep(step, state, 'test task', 5, vi.fn(), undefined, 1);
+    expect(rateLimited.response.status).toBe('rate_limited');
+    giveBackConsumedStepIterations(state, step, rateLimited);
+
+    // When: 同じ周回（stepIteration）・同じ試行（iteration）の fallback でやり直す
+    const retried = await runner.runParallelStep(
+      step, state, 'test task', 5, vi.fn(), makeRateLimitFallbackRuntime(state.iteration), 1,
+    );
+
+    // Then
+    expect(agentCallCount(RATE_LIMITED_REVIEW)).toBe(2);
+    expect(agentCallCount(CONCLUDED_REVIEW)).toBe(1);
+    expect(retried.response.status).toBe('done');
+    expect(retried.response.matchedRuleIndex).toBe(0);
+    expect(retried.response.content).toMatch(
+      new RegExp(`## ${RATE_LIMITED_REVIEW}\\n\\[STEP:1\\] approved on call 2[\\s\\S]*## ${CONCLUDED_REVIEW}\\n\\[STEP:1\\] approved on call 1`),
+    );
+    expect(state.stepOutputs.get(CONCLUDED_REVIEW)?.content).toBe('[STEP:1] approved on call 1');
+  });
+
+  it('live intervention の指示が届いている fallback では、結論済みだった sub-step も指示つきで実行し直す', async () => {
+    // Given: 1回目の試行で片方が rate_limited、もう片方が done。やり直しの前に指示が1件届いている
+    const { runner, deps } = makeRunner();
+    const step = makeParallelStep();
+    const state = makeState();
+    vi.mocked(mockRuleEvaluation).mockReturnValue({ index: 0, method: 'phase3_tag' });
+    mockRateLimitOnFirstReviewCall();
+    const rateLimited = await runner.runParallelStep(step, state, 'test task', 5, vi.fn(), undefined, 1);
+    expect(rateLimited.response.status).toBe('rate_limited');
+    giveBackConsumedStepIterations(state, step, rateLimited);
+    const livePrompt = 'LIVE INSTRUCTION: also check X';
+    const liveIntervention: LiveInterventionChannel = {
+      read: () => ({
+        instructions: [{
+          instructionId: 1,
+          issuedAt: '2026-05-29T00:00:01.000Z',
+          content: 'also check X',
+          state: 'pending',
+        }],
+        pending: 1,
+        issuedTotal: 1,
+        deliveredSameSession: 0,
+        deliveredNextStep: 0,
+        unconsumedWarned: 0,
+        warned: false,
+      }),
+      prepareDelivery: async (context) => ({ instructionIds: [1], prompt: livePrompt, context }),
+      commitDelivery: async () => undefined,
+      recordTerminal: async () => 0,
+    };
+    (deps.engineOptions as { liveIntervention?: LiveInterventionChannel }).liveIntervention = liveIntervention;
+
+    // When: 同じ周回・同じ試行の fallback でやり直す
+    const retried = await runner.runParallelStep(
+      step, state, 'test task', 5, vi.fn(), makeRateLimitFallbackRuntime(state.iteration), 1,
+    );
+
+    // Then
+    expect(agentCallCount(RATE_LIMITED_REVIEW)).toBe(2);
+    expect(agentCallCount(CONCLUDED_REVIEW)).toBe(2);
+    const concludedInstructions = vi.mocked(executeAgent).mock.calls
+      .filter(([persona]) => persona === CONCLUDED_REVIEW)
+      .map(([, instruction]) => String(instruction));
+    expect(concludedInstructions[0]).not.toContain(livePrompt);
+    expect(concludedInstructions[1]).toContain(livePrompt);
+    expect(retried.response.status).toBe('done');
+    expect(state.stepOutputs.get(CONCLUDED_REVIEW)?.content).toBe('[STEP:1] approved on call 2');
+  });
+
+  it('結論を再利用した fallback の途中で live intervention の指示が届いたら、やり直しで結論済みだった sub-step も指示つきで実行する', async () => {
+    // Given: 1回目の試行で片方が rate_limited、もう片方が done。fallback の開始時点では指示が届いていない
+    const { runner, deps } = makeRunner();
+    deps.stepExecutor.drainReportFiles = vi.fn(() => []);
+    const step = makeParallelStep();
+    const state = makeState();
+    vi.mocked(mockRuleEvaluation).mockReturnValue({ index: 0, method: 'phase3_tag' });
+    mockRateLimitOnFirstReviewCall();
+    const rateLimited = await runner.runParallelStep(step, state, 'test task', 5, vi.fn(), undefined, 1);
+    expect(rateLimited.response.status).toBe('rate_limited');
+    giveBackConsumedStepIterations(state, step, rateLimited);
+    const livePrompt = 'LIVE INSTRUCTION: also check X';
+    // fallback で rate_limited だった sub-step が Phase 1 を終えた時点から、指示が1件届いている
+    const isInstructionIssued = (): boolean => agentCallCount(RATE_LIMITED_REVIEW) >= 2;
+    const liveIntervention: LiveInterventionChannel = {
+      read: () => {
+        const issued = isInstructionIssued();
+        return {
+          instructions: issued
+            ? [{
+                instructionId: 1,
+                issuedAt: '2026-05-29T00:00:01.000Z',
+                content: 'also check X',
+                state: 'pending',
+              }]
+            : [],
+          pending: issued ? 1 : 0,
+          issuedTotal: issued ? 1 : 0,
+          deliveredSameSession: 0,
+          deliveredNextStep: 0,
+          unconsumedWarned: 0,
+          warned: false,
+        };
+      },
+      prepareDelivery: async (context) => ({ instructionIds: [1], prompt: livePrompt, context }),
+      commitDelivery: async () => undefined,
+      recordTerminal: async () => 0,
+    };
+    (deps.engineOptions as { liveIntervention?: LiveInterventionChannel }).liveIntervention = liveIntervention;
+
+    // When: 同じ周回・同じ試行の fallback でやり直す
+    const retried = await runner.runParallelStep(
+      step, state, 'test task', 5, vi.fn(), makeRateLimitFallbackRuntime(state.iteration), 1,
+    );
+
+    // Then: 指示なしの試行では結論を再利用し、指示が届いた後のやり直しでは両方の sub-step を指示つきで実行する
+    const instructionsOf = (persona: string): string[] => vi.mocked(executeAgent).mock.calls
+      .filter(([calledPersona]) => calledPersona === persona)
+      .map(([, instruction]) => String(instruction));
+    const rateLimitedInstructions = instructionsOf(RATE_LIMITED_REVIEW);
+    expect(rateLimitedInstructions).toHaveLength(3);
+    expect(rateLimitedInstructions[1]).not.toContain(livePrompt);
+    expect(rateLimitedInstructions[2]).toContain(livePrompt);
+    const concludedInstructions = instructionsOf(CONCLUDED_REVIEW);
+    expect(concludedInstructions).toHaveLength(2);
+    expect(concludedInstructions[0]).not.toContain(livePrompt);
+    expect(concludedInstructions[1]).toContain(livePrompt);
+    expect(retried.response.status).toBe('done');
+    expect(retried.response.content).toMatch(
+      new RegExp(`## ${RATE_LIMITED_REVIEW}\\n\\[STEP:1\\] approved on call 3[\\s\\S]*## ${CONCLUDED_REVIEW}\\n\\[STEP:1\\] approved on call 2`),
+    );
+    expect(state.stepOutputs.get(CONCLUDED_REVIEW)?.content).toBe('[STEP:1] approved on call 2');
+  });
+
+  it.each([
+    {
+      difference: 'fallback がない',
+      retryStepIteration: 1,
+      buildRuntime: (_iteration: number): RuntimeStepResolution | undefined => undefined,
+    },
+    {
+      difference: '周回（親の step iteration）が違う',
+      retryStepIteration: 2,
+      buildRuntime: (iteration: number): RuntimeStepResolution | undefined => makeRateLimitFallbackRuntime(iteration),
+    },
+    {
+      difference: '試行（fallback の originalIteration）が違う',
+      retryStepIteration: 1,
+      buildRuntime: (iteration: number): RuntimeStepResolution | undefined => makeRateLimitFallbackRuntime(iteration + 1),
+    },
+  ])('$difference 再実行では、結論済みだった sub-step も実行し直す', async ({ retryStepIteration, buildRuntime }) => {
+    // Given: 1回目の試行で片方が rate_limited、もう片方が done
+    const { runner } = makeRunner();
+    const step = makeParallelStep();
+    const state = makeState();
+    vi.mocked(mockRuleEvaluation).mockReturnValue({ index: 0, method: 'phase3_tag' });
+    mockRateLimitOnFirstReviewCall();
+    const rateLimited = await runner.runParallelStep(step, state, 'test task', 5, vi.fn(), undefined, 1);
+    expect(rateLimited.response.status).toBe('rate_limited');
+    giveBackConsumedStepIterations(state, step, rateLimited);
+
+    // When
+    const rerun = await runner.runParallelStep(
+      step, state, 'test task', 5, vi.fn(), buildRuntime(state.iteration), retryStepIteration,
+    );
+
+    // Then
+    expect(agentCallCount(RATE_LIMITED_REVIEW)).toBe(2);
+    expect(agentCallCount(CONCLUDED_REVIEW)).toBe(2);
+    expect(rerun.response.status).toBe('done');
+    expect(rerun.response.content).toContain(`## ${CONCLUDED_REVIEW}\n[STEP:1] approved on call 2`);
+    expect(state.stepOutputs.get(CONCLUDED_REVIEW)?.content).toBe('[STEP:1] approved on call 2');
   });
 });

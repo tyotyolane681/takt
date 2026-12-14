@@ -1,8 +1,15 @@
+import { DIRECTOR_COMMAND_BYTE_LIMIT, DIRECTOR_IMAGE_REQUEST_BYTE_LIMIT } from '../../shared/types/director-command-limits.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isAbsolute } from 'node:path';
+import type { SettingsYamlTarget } from '../../infra/config/settingsYaml.js';
+import { DashboardSettingsError, SETTINGS_YAML_REQUEST_BYTE_LIMIT, readDashboardSettings, readDashboardSettingsYaml,
+  restartDashboardDaemon, saveDashboardSettings, saveDashboardSettingsYaml } from './dashboard-settings.js';
+import { DirectorDashboard, DirectorDashboardError } from './director-dashboard.js';
+import { settingsFields } from './settings-fields.js';
+import { sanitizeSensitiveText } from '../../shared/utils/sensitive-text.js';
 import {
   readProjectRegistry,
   registerProject,
@@ -70,10 +77,11 @@ class HttpError extends Error {
   }
 }
 
-function setSecurityHeaders(response: ServerResponse): void {
+function setSecurityHeaders(response: ServerResponse, directorPage = false): void {
   response.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+      + (directorPage ? "; img-src 'self' blob:" : ''),
   );
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -191,8 +199,9 @@ async function streamChatReply(
 function sendStatic(
   response: ServerResponse,
   asset: StaticAsset,
+  directorPage: boolean,
 ): void {
-  setSecurityHeaders(response);
+  setSecurityHeaders(response, directorPage);
   response.writeHead(200, {
     'Cache-Control': 'no-cache',
     'Content-Type': asset.contentType,
@@ -200,17 +209,22 @@ function sendStatic(
   response.end(asset.content);
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, maxBytes = MAX_REQUEST_BYTES): Promise<unknown> {
   const contentType = request.headers['content-type'];
   if (typeof contentType !== 'string' || !contentType.startsWith('application/json')) {
     throw new HttpError(415, 'Content-Type must be application/json');
   }
+  if (Number(request.headers['content-length']) > maxBytes) {
+    request.resume();
+    throw new HttpError(413, 'Request body is too large');
+  }
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of request) {
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > MAX_REQUEST_BYTES) {
+    if (size > maxBytes) {
+      request.resume();
       throw new HttpError(413, 'Request body is too large');
     }
     chunks.push(buffer);
@@ -282,8 +296,14 @@ function requireLoopbackOrigin(request: IncomingMessage): void {
 }
 
 async function loadAssets() {
+  const directorPage = '../../../web-ui/public/director.html';
   const definitions = [
-    ['/', '../../../web-ui/public/index.html', 'text/html; charset=utf-8'],
+    ['/', directorPage, 'text/html; charset=utf-8'],
+    ['/director', directorPage, 'text/html; charset=utf-8'],
+    ['/viewer', '../../../web-ui/public/index.html', 'text/html; charset=utf-8'],
+    ['/director/logo-light.svg', '../../../docs/assets/takt-logo.svg', 'image/svg+xml'],
+    ['/director.css', '../../../web-ui/public/director.css', 'text/css; charset=utf-8'],
+    ['/director.js', '../../../dist/web-ui/director.js', 'text/javascript; charset=utf-8'],
     ['/app.js', '../../../web-ui/public/app.js', 'text/javascript; charset=utf-8'],
     ['/i18n.js', '../../../web-ui/public/i18n.js', 'text/javascript; charset=utf-8'],
     ['/api.js', '../../../web-ui/public/api.js', 'text/javascript; charset=utf-8'],
@@ -769,6 +789,7 @@ export async function createWebUiServer(options: {
   const chat = options.chat ?? createWebChatService();
   const pickNativeDirectory = options.pickNativeDirectory ?? pickNativeDirectoryOnHost;
   const actionInFlight = new Map<string, Promise<unknown>>();
+  const director = new DirectorDashboard(options.globalConfigDirectory);
 
   const server = createServer(async (request, response) => {
     try {
@@ -779,7 +800,7 @@ export async function createWebUiServer(options: {
       const url = new URL(requestUrl, 'http://127.0.0.1');
       const asset = method === 'GET' ? assets.get(url.pathname) : undefined;
       if (asset !== undefined) {
-        sendStatic(response, asset);
+        sendStatic(response, asset, url.pathname === '/' || url.pathname === '/director');
         return;
       }
       if (method === 'POST' && url.pathname === '/api/control/stop' && options.control !== undefined) {
@@ -793,6 +814,70 @@ export async function createWebUiServer(options: {
           token: sessionToken,
           capabilities: { nativeDirectoryPicker: process.platform === 'darwin' },
         });
+        return;
+      }
+      if (url.pathname.startsWith('/api/settings/')) {
+        requireSessionToken(request, sessionToken);
+        try {
+          const directory = options.globalConfigDirectory;
+          if (method === 'GET' && url.pathname === '/api/settings/projects') {
+            const { projects } = await readProjectRegistry(directory);
+            sendJson(response, 200, { projects: projects.filter(({ available }) => available)
+              .map(({ id, displayName }) => ({ id, name: displayName })) });
+          } else if ((method === 'GET' || method === 'POST') && url.pathname === '/api/settings/concurrency') {
+            const project = await resolveProject(directory, projectIdFromQuery(url));
+            const result = method === 'GET' ? await readDashboardSettings(directory, project.canonicalDirectory)
+              : await saveDashboardSettings(directory, project.canonicalDirectory, await readJsonBody(request, 512));
+            sendJson(response, 200, result);
+          } else if ((method === 'GET' && url.pathname === '/api/settings/fields') ||
+            ((method === 'GET' || method === 'POST') && url.pathname === '/api/settings/yaml')) {
+            const scope = url.searchParams.get('scope');
+            const file = url.searchParams.get('file');
+            if (scope !== 'global' && scope !== 'project') throw new HttpError(400, '設定の保存先を選択してください。');
+            if (file !== 'config.yaml' && file !== 'runtime.yaml') throw new HttpError(400, '編集する YAML を選択してください。');
+            const target: SettingsYamlTarget = { scope, file, directory: scope === 'global'
+              ? directory : (await resolveProject(directory, projectIdFromQuery(url))).canonicalDirectory };
+            const result = url.pathname === '/api/settings/fields' ? settingsFields(target.file, target.scope)
+              : method === 'GET' ? await readDashboardSettingsYaml(target)
+              : await saveDashboardSettingsYaml(directory, target, await readJsonBody(request, SETTINGS_YAML_REQUEST_BYTE_LIMIT));
+            sendJson(response, 200, result);
+          } else if (method === 'POST' && url.pathname === '/api/settings/daemon/restart') {
+            await readJsonBody(request, 512);
+            sendJson(response, 200, await restartDashboardDaemon(directory));
+          } else {
+            sendJson(response, 404, { error: 'Not found' });
+          }
+        } catch (error) {
+          if (error instanceof DashboardSettingsError) throw new HttpError(error.status, error.message);
+          throw error;
+        }
+        return;
+      }
+      if (url.pathname.startsWith('/api/director/')) {
+        requireSessionToken(request, sessionToken);
+        try {
+          if (method === 'GET' && url.pathname === '/api/director/state') {
+            sendJson(response, 200, await director.read(url.searchParams));
+          } else if (method === 'GET' && url.pathname === '/api/director/workers') {
+            sendJson(response, 200, await director.workers());
+          } else if (method === 'GET' && url.pathname === '/api/director/log') {
+            sendJson(response, 200, await director.log(url.searchParams));
+          } else if (method === 'GET' && url.pathname === '/api/director/operation') {
+            sendJson(response, 200, await director.operation(url.searchParams));
+          } else if (method === 'GET' && url.pathname === '/api/director/acceptance') {
+            sendJson(response, 200, await director.acceptance(url.searchParams));
+          } else if (method === 'POST' && url.pathname === '/api/director/commands') {
+            sendJson(response, 202, await director.send(await readJsonBody(request, DIRECTOR_COMMAND_BYTE_LIMIT)));
+          } else if (method === 'POST' && url.pathname === '/api/director/image-message') {
+            sendJson(response, 202, await director.sendImageMessage(await readJsonBody(request, DIRECTOR_IMAGE_REQUEST_BYTE_LIMIT)));
+          } else {
+            sendJson(response, 404, { error: 'Not found' });
+          }
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          const status = error instanceof DirectorDashboardError ? error.status : 503;
+          sendJson(response, status, { error: sanitizeSensitiveText(errorMessage(error)) });
+        }
         return;
       }
       if (method === 'GET' && url.pathname === '/api/projects') {
@@ -1158,6 +1243,7 @@ export async function createWebUiServer(options: {
       sendJson(response, httpError.status, { error: httpError.message });
     }
   });
+  server.once('close', () => director.close());
   return server;
 }
 

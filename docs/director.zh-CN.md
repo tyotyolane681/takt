@@ -1,8 +1,21 @@
-# director 使用指南（实验性）
+# director 使用指南
 
 [English](./director.md) | [日本語](./director.ja.md) | [简体中文](./director.zh-CN.md)
 
 director 将请求交给负责的 manager，检查目标进展，并回答约定范围内的问题。manager 推进其负责仓库中的工作。每个请求只交给一个 manager。
+
+## 修改已登记的目标
+
+与director讨论新的目的、范围外事项、验收条件、约束和规格，并明确manager、仓库及目标。内容确定后，在TUI使用 `/make-goal`、在Slack发送 `make-goal`，或在Web UI点击「ゴール案を作成」，即可创建修改提案。现有登记提案会保留。
+
+通过TUI的 `Ctrl+P`、Slack中该提案的消息或Web UI的 **Goals** 确认目标、基础版本、理由和修改前后的约定。只有人的批准操作才会应用修改。撤回、会话或转述消息不会改变约定。提案的版本与目标约定的版本不同。
+
+仅支持 `created` 和 `awaiting_merge` 状态的独立目标。已完成、已中止的目标和Epic子目标会说明理由并拒绝。批准时若基础版本已过期，也会拒绝；请读取当前约定并创建新提案。修改等待合并的目标会使其回到 `created`，保留已保存的PR。
+
+批准后，同一目标的约定版本递增。历史保留旧约定、修改理由、批准时间和旧完成证据，可通过 `takt_get_goal` 的 `path: definitionHistory` 读取。目标ID、分支、工作记录和已集成成果不变。
+
+Manager会收到变更字段的前后比较和理由。较长内容会附带预览及历史记录路径，可从历史读取全文。通知失败后会重试通知，不回滚或重复应用修改。运行中和中断任务的继续、停止或重新安排由Manager判断，TAKT不会自动停止任务。后续任务、完成检查和评审使用新约定及规格，已有run的资料不会被重写。
+
 
 ## 开始对话
 
@@ -14,7 +27,19 @@ takt director
 
 需要时会启动 daemon，由 daemon 持有对话。关闭并重新打开 TUI 后会继续同一个对话，从另一个负责的仓库启动也一样。之前的发言和回复不会重新显示。
 
-director 是实验性功能，行为、配置和保存的数据格式可能随时更改，恕不另行通知。人工对话和事件处理都会产生 provider 费用。
+人工对话和事件处理都会产生 provider 费用。
+
+## 粘贴图片进行讨论
+
+对话输入框中的剪贴板图片 `Ctrl+V` 粘贴仅支持 macOS。在支持的终端中也可以直接粘贴图片。正文会包含 `[Image #1]` 等引用。按 `Enter` 发送正文和图片；如果图片仍在准备中，会等待准备完成。与 director 讨论面向人的询问时也可使用图片。
+
+图片默认保存在 `~/.takt/director` 下。关闭 TUI 后会回收未发送的图片。已发送的图片在未处理消息、中断消息或持续会话仍引用它时保留。执行 `/clear` 等操作后，没有引用的图片可由 daemon 清理。中断的消息在下一轮继续时使用相同图片。
+
+支持原生图片输入的 Claude provider 直接接收图片，其他 provider 在 prompt 中接收图片路径。目前 OpenCode director 只能使用专用 MCP 工具，因此即使收到路径也无法读取图片文件。图片支持不会增加文件、写入或 shell 权限。
+
+是否将图片交给 manager 由 director 的 AI 判断。它可以在 `takt_tell_manager` 的可选字段 `imageAttachmentIds` 中指定对话图片信息里的 ID。只能指定当前 Director 对话已经收到的图片，不能使用未发送的草稿或其他对话的图片。只要有一个 ID 未知、图片已清理或无法使用，整条消息就会被拒绝。省略该字段时只发送文本，不会自动附加已有图片。
+
+选中的图片会复制到目标 manager 的图片存储，并在 `director_message` 轮次交给 manager 的 AI。现有 manager 图片保持不变。Director 原图清理后，副本仍可使用；未处理消息引用的副本不会被提前清理。引用结束后，副本进入 manager 现有的 release / cleanup 流程。Slack 图片输入仍不支持。
 
 ## 选择负责的 manager
 
@@ -32,13 +57,23 @@ director 是实验性功能，行为、配置和保存的数据格式可能随�
 
 `takt_add_manager` 等名称是 director 使用的工具。用户通过对话提出请求即可。
 
-## 确认一次即可注册
+需要指定 GitHub 账号时，可告诉 Director“这个 manager 使用 gh 用户 nrslib”。Director 可在 `takt_add_manager` 中传入 `githubAccount`。已有 manager 使用 `takt_set_manager_github_account` 的 `managerId` 和 `githubAccount` 修改，传入 `null` 解除。编辑配置文件也使用同一存储：`TAKT_CONFIG_DIR`（默认 `~/.takt`）下 `config.yaml` 的 `daemon.manager_github_accounts`。workspace 共用一个账号。修改从后续操作开始生效；未指定时保持 daemon 原有认证。获取令牌失败会停止操作，并返回用户名及 gh 登录步骤。详见[配置指南](./configuration.zh-CN.md#manager-的-github-账号)。
 
-确定负责的 manager 后，director 会提出包含 manager、仓库、目的、范围外事项、验收条件和约束的注册方案。请检查内容，如需更改，在对话中说明并确认修改后的方案。
+## 确认方案并交给 manager
 
-在 TUI 中清空输入框，用 `↑↓` 选择“Register goal”，然后按 `Enter`。默认选项是“Dismiss proposal”。选择该项或按 `Esc` 可撤回方案。讨论其他请求时，待确认的方案会保留。`/clear` 会重置会话并保留方案。日语界面中的这两个选项分别是“登録する”和“登録案を取り下げる”。当前界面不提供中文按钮名。
+确定负责人和工作内容后，director 会提示如何创建注册方案。你可以在 TUI 对话中单独输入 `/make-goal`，在 Slack 对话线程中单独发送 `make-goal`，或点击 Web UI 中的方案创建按钮。注册方案包含 manager、仓库、目的、范围外事项、验收条件、Gherkin 和约束，对话中会显示方案 ID 和版本。可以同时保留多个待批准的方案，为其他请求创建方案不会覆盖已有方案。修改时请指定方案 ID 和修改内容。更新后 ID 保持不变，版本递增。无法确定目标方案时，director 会询问。
 
-人确认一次后，目标就会注册到选定的 manager，无需在 manager 中再次确认。目标会保存创建来源 `director` 和已确认方案的版本。没有人工确认，AI 发言或发送给 manager 的消息都不能完成注册。
+要一次准备多个方案，请在命令同一行追加指示，例如 `/make-goal 为每个推荐的 Issue 创建一个方案`。Slack 消息中的斜线可省略。每个已确认的事项会成为单独的待批准方案，注册和是否创建跟踪 Issue 也分别选择。
+
+在 TUI 中按 `Ctrl+P` 打开“Goal proposals”（日语界面为“ゴール案一覧”）。列表显示所有待批准方案的 ID、版本和目的。用 `↑↓` 或 `PageUp` / `PageDown` 选择方案，按 `Enter` 查看详情。内容较长时可用 `PageUp` / `PageDown` 翻页。在详情中用 `↑↓` 选择“Register goal”“Verify with Quint”或“Dismiss proposal”，然后按 `Enter` 确认。验证进行中按 `Esc` 可中断。其他时候按 `Esc` 可从详情返回列表，或从列表返回对话。编辑消息时也能打开列表。当前界面不提供中文按钮名。
+
+列表以 daemon 保存的待批准方案为准。注册、验证和撤回只影响选中的方案，其他方案继续保留。Quint 验证成功会更新该方案的版本。请先查看已验证的规范，再注册。受理与处理完成是两回事，请检查显示的结果。操作旧版本或已处理的方案时会显示拒绝原因。讨论修改或用 `/clear` 重置会话后，待批准方案仍会保留。
+
+点击注册按钮后，约定的原方案会被持久化并交给选定的 manager。交接完成与注册完成是两回事。manager 判断一个仓库即可完成时注册单个目标；需要修改多个仓库时注册 Epic 和各仓库的子目标。无需在 manager 中再次批准同一方案。
+
+目的、验收条件、Gherkin、约束和范围外事项保持约定的内容。Epic 的创建历史保留原方案，所有验收条件都分配给子目标。如需更改约定，manager 使用 `decision: { kind: 'return', reason }` 调用 `takt_register_director_goal`，不创建面向人的询问、目标或 Epic，而是将已批准的原方案和无法注册的理由返回给 Director。Director 的 AI 读取保存的原方案和理由，在 Director 对话中与人讨论修改。返回即结束此次交接，回答或重启后都不会恢复原方案的注册。人再次点击注册按钮批准修改后的方案时，会开始新的交接。目标保留 `creationOrigin: director`、初始 `questionRoute: director` 和已确认的方案版本。AI 发言和普通转达消息不构成批准。
+
+注册方式及创建的目标和 Epic ID 会保存在记录中并通知人。交接或注册失败时，原方案和已创建的部分结果仍会保留，并通知人。不会自动重试；daemon 或 manager 重启后，也不会从同一方案重复创建目标或 Epic。
 
 ## 通过 Slack 确认
 
@@ -53,11 +88,13 @@ director:
 
 使用与 manager 相同的 Slack App，并将机器人邀请到 director 频道。在启动 daemon 的 shell 中设置 `TAKT_SLACK_APP_TOKEN` 和 `TAKT_SLACK_BOT_TOKEN`，不要把令牌写进配置文件。修改 Slack 配置后重新启动 daemon。详细步骤参阅[配置指南](./configuration.zh-CN.md#通过-slack-与-director-对话)。
 
-注册方案也会显示在配置的频道中。点击“Register goal”注册，或点击“Dismiss proposal”撤回方案。日语显示分别为“登録する”和“登録案を取り下げる”。请确认当前方案，不要使用更改前的旧版本。
+注册方案也会显示在配置的频道中。点击“Register goal”将方案交给 manager，点击“Verify with Quint”验证当前版本，或点击“Dismiss proposal”撤回方案。请确认当前方案，不要使用更改前的旧版本。
+
+在对话中说“登録案出して”等请求，可以重新显示待批准方案。Slack 会为每个方案发送带注册按钮的新消息，不会修改之前的消息。点击过期按钮时会核对方案 ID 和版本并拒绝操作。TUI 中的同一对话也会显示列表摘要。
 
 `director.slack.allowed_user_ids` 适用于发言、director 的注册按钮和询问按钮。不在列表中的人点击注册按钮也不会注册目标。配置 Slack 时此项必填，空数组表示不接受任何人的发言或操作。manager 的询问操作使用独立的 `manager.slack.allowed_user_ids`。
 
-对获准用户的回复发送到原消息列，新通知按轮次汇总。接受操作与处理完成是两回事，请确认注册结果。未配置 `director.slack` 时，director 不通过 Slack 收发消息。
+对于获准用户的发言，director 在原线程中发送受理通知。回复正文作为新消息发布到配置的频道，不附加原发言的链接或对发言者的提及。在已有线程中发言时也一样。面向人的询问仍在对应线程中交互。新通知仍按轮次汇总并发布到频道。接受操作与处理完成是两回事，请确认注册结果。未配置 `director.slack` 时，director 不通过 Slack 收发消息。
 
 ## 谁来回答问题
 

@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { conversationId } from '../../infra/conversations/identity.js';
 import { expect, it } from 'vitest';
 import stringWidth from 'string-width';
-import { ManagerClientDouble, mount, showProposal, waitFor, summaryA, managerConversationId, approveSummary, promptFrame } from './manager-tui-fixtures.js';
+import { ManagerClientDouble, mount, showProposal, waitFor, summaryA, managerConversationId, approveSummary, promptFrame, ENTER, UP } from './manager-tui-fixtures.js';
 import { getLabel } from '../../shared/i18n/index.js';
 
 it.each(['ja', 'en'] as const)('shows the status line and assignment without sending a provider request in %s', async (lang) => {
   const context = mount(lang);
   await waitFor(() => {
     expect(context.app.lastFrame()).toContain('manager-repository');
-    expect(context.app.lastFrame()!.split('\n').at(-1)).not.toMatch(/実験的|experimental/iu);
+    expect(context.app.lastFrame()!.split('\n').at(-1)).toContain(getLabel('manager.counts', lang, { goals: '0', awaiting: '0', questions: '0' }));
   });
   expect(context.client.submit).not.toHaveBeenCalled();
 });
@@ -143,17 +143,25 @@ it('hides /make-goal, /verify and /clear with Escape and restores /make-goal aft
   expect(context.client.submit).not.toHaveBeenCalled();
 });
 
+async function confirmVisibleProposal(context: ReturnType<typeof mount>): Promise<void> {
+  context.app.stdin.write(UP);
+  context.app.stdin.write(ENTER);
+  await waitFor(() => expect(context.app.lastFrame()).toContain(getLabel('manager.summary.issueQuestion', 'en')));
+  context.app.stdin.write(ENTER);
+}
+
 it.each(['reading', 'incomplete'] as const)('never approves a displayed proposal while the same read is %s', async (readStatus) => {
   const context = mount();
   await showProposal(context);
   context.client.change({ readStatus });
   approveSummary(context);
   await waitFor(() => expect(context.app.lastFrame()).toContain(getLabel('manager.conversation.' + readStatus, 'en')));
+  expect(context.app.lastFrame()).not.toContain(getLabel('manager.summary.issueQuestion', 'en'));
   expect(context.client.submit).not.toHaveBeenCalled();
   context.client.change({ readStatus: 'complete' });
   await waitFor(() => expect(context.app.lastFrame()).not.toContain(getLabel('manager.conversation.' + readStatus, 'en')));
-  approveSummary(context);
-  await waitFor(() => expect(context.client.commands()).toEqual([{ kind: 'approve_summary', revision: 4, conversationId: managerConversationId }]));
+  await confirmVisibleProposal(context);
+  await waitFor(() => expect(context.client.commands()).toEqual([{ kind: 'approve_summary', createIssue: false, proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 4, conversationId: managerConversationId }]));
 });
 
 it('keeps the same screen and proposal while disconnected, then enables approval only after the new complete read', async () => {
@@ -162,6 +170,7 @@ it('keeps the same screen and proposal while disconnected, then enables approval
   context.client.change({ connection: 'disconnected', readStatus: 'incomplete' });
   approveSummary(context);
   await waitFor(() => expect(context.app.lastFrame()).toContain(getLabel('manager.conversation.disconnected', 'en')));
+  expect(context.app.lastFrame()).not.toContain(getLabel('manager.summary.issueQuestion', 'en'));
   expect(context.client.submit).not.toHaveBeenCalled();
   context.client.change({ connection: 'connected', readStatus: 'reading' });
   approveSummary(context);
@@ -171,8 +180,8 @@ it('keeps the same screen and proposal while disconnected, then enables approval
     expect(context.app.lastFrame()).not.toContain(getLabel('manager.conversation.reading', 'en'));
     expect(context.app.lastFrame()).not.toContain(getLabel('manager.conversation.incomplete', 'en'));
   });
-  approveSummary(context);
-  await waitFor(() => expect(context.client.commands()).toEqual([{ kind: 'approve_summary', revision: 4, conversationId: managerConversationId }]));
+  await confirmVisibleProposal(context);
+  await waitFor(() => expect(context.client.commands()).toEqual([{ kind: 'approve_summary', createIssue: false, proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 4, conversationId: managerConversationId }]));
 });
 
 it('displays the interruption state and preserves the conversation identity while accepting a new message', async () => {
@@ -213,7 +222,7 @@ it('shows a failed read without replacing the prior complete data with an empty 
     expect(context.app.lastFrame()).toContain('manager-repository');
   });
   context.client.change({ error: null, readStatus: 'complete' });
-  expect(context.client.getSnapshot().state?.pending?.summary).toEqual(summaryA);
+  expect((context.client.getSnapshot().state?.proposals[0] ?? null)?.summary).toEqual(summaryA);
 });
 
 it('follows a replacement assignment in the same mounted screen', async () => {

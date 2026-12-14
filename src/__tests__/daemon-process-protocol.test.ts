@@ -9,6 +9,8 @@ import { AcceptedEventSchema, EventRecordSchema, EventRecordWriteSchema, StoredR
 import { conversationId } from '../infra/conversations/identity.js';
 import { ManagerEventSchema } from '../infra/goals/events.js';
 import { managerInboxTurnEvent } from '../features/daemon/inboxEvent.js';
+import { goalRecord } from './helpers/goal-fixtures.js';
+import { goalAgreement, goalAgreementChanges } from '../infra/goals/revision.js';
 
 const common = { protocolVersion: TURN_PROTOCOL_VERSION, launchId: 'launch-1' } as const;
 const turn = { conversationId: 'conversation', operationId: 'operation', generation: 1 };
@@ -17,6 +19,48 @@ const change = { operationId: 'save-1', expectedVersion: 0, session: turnState()
 const request: TurnProcessMessage = { ...common, kind: 'daemon_request', turn, requestId: 'rpc-1', request: { kind: 'save_conversation', change } };
 
 describe('daemon turn process protocol', () => {
+  it('preserves goal revision comparisons through durable events and child turn IPC', () => {
+    const previous = goalAgreement(goalRecord());
+    const event = { ...acceptedEvent, lane: 'other', source: 'director', event: {
+      kind: 'goal_revised', repositoryDirectory: '/repo', goalId: goalRecord().id, previousVersion: 1, version: 2,
+      changes: goalAgreementChanges(previous, { ...previous, objective: 'Changed objective', specifications: { gherkin: 'Feature: Changed' } }),
+      historyPath: 'definitionHistory.0',
+      reason: 'Changed requirements', approvedAt: '2026-12-09T00:00:00.000Z',
+    } };
+    const record = { state: 'queued', event };
+    expect(EventRecordWriteSchema.parse(JSON.parse(JSON.stringify(record)))).toEqual(record);
+    expect(EventRecordSchema.parse(JSON.parse(JSON.stringify(record)))).toEqual(record);
+    const start = { ...common, kind: 'start_turn', input: { event, turn, state: turnState() } };
+    expect(parseDaemonProcessMessage(JSON.parse(JSON.stringify(start)), common.launchId)).toEqual(start);
+    const approval = { ...request, request: { kind: 'approve_goal_revision', proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 1 } };
+    expect(parseTurnProcessMessage(JSON.parse(JSON.stringify(approval)), common.launchId)).toEqual(approval);
+    expect(() => parseTurnProcessMessage({ ...approval, request: { ...approval.request, agreement: previous } }, common.launchId)).toThrow();
+    const reply = { ...common, kind: 'daemon_reply', turn, requestId: 'rpc-1', reply: {
+      kind: 'goal_revised', goalId: goalRecord().id, version: 2, notificationPending: true,
+    } };
+    expect(parseDaemonProcessMessage(JSON.parse(JSON.stringify(reply)), common.launchId)).toEqual(reply);
+  });
+  it('roundtrips internal registration recovery and its explicit clearing without relaxing new approvals', () => {
+    const registrationRecovery = { goalId: '11111111-1111-4111-8111-111111111111', revision: 4, repositoryDirectory: '/repo',
+      summary: { objective: 'Reserved', outOfScope: [], acceptanceCriteria: ['Ready'], constraints: [] } };
+    const start = { ...common, kind: 'start_turn', input: { event: acceptedEvent, turn, state: { ...turnState(), registrationRecovery } } };
+    expect(parseDaemonProcessMessage(JSON.parse(JSON.stringify(start)), common.launchId)).toEqual(start);
+    for (const value of [registrationRecovery, null]) {
+      const save = { ...request, request: { kind: 'save_conversation', change: { operationId: 'recovery', expectedVersion: 0, registrationRecovery: value } } };
+      expect(parseTurnProcessMessage(JSON.parse(JSON.stringify(save)), common.launchId)).toEqual(save);
+    }
+  });
+  it('roundtrips optional director image IDs in the admission request', () => {
+    const admission = { kind: 'accept_director_message', eventId: 'image-event', requestId: 'image-request',
+      conversationId: 'manager', occurredAt: '2026-12-04T00:00:00Z', text: 'Inspect', origin: 'director',
+      imageAttachmentIds: ['11111111-1111-4111-8111-111111111111'] };
+    const frame = { ...request, request: admission };
+    expect(parseTurnProcessMessage(JSON.parse(JSON.stringify(frame)), common.launchId)).toEqual(frame);
+    for (const imageAttachmentIds of [['unknown'], '../image.png', [null]]) {
+      expect(() => parseTurnProcessMessage({ ...frame, request: { ...admission, imageAttachmentIds } }, common.launchId)).toThrow();
+    }
+  });
+
   it('roundtrips request cancellation using the existing launch, turn and request identity', () => {
     const cancellation = { ...common, kind: 'cancel_daemon_request', turn, requestId: 'rpc-1' };
     expect(parseTurnProcessMessage(JSON.parse(JSON.stringify(cancellation)), common.launchId)).toEqual(cancellation);
@@ -58,6 +102,23 @@ describe('daemon turn process protocol', () => {
     const message = { ...common, kind: 'start_turn', input: { event, turn, state: turnState() } };
     expect(parseDaemonProcessMessage(JSON.parse(JSON.stringify(message)), common.launchId)).toEqual(message);
   });
+
+  it.each([undefined, { goalId: '22222222-2222-4222-8222-222222222222', repositoryDirectory: '/repository' }])(
+    'preserves a Director inquiry reminder through event storage and child process delivery (%j)',
+    (goal) => {
+      const directorTurn = { ...turn, conversationId: conversationId({ kind: 'daemon' }) };
+      const event = { ...acceptedEvent, conversationId: directorTurn.conversationId, lane: 'other', source: 'watcher', event: {
+        kind: 'director_inquiry_reminder', managerId: 'manager', questionId: '11111111-1111-4111-8111-111111111111',
+        ...(goal === undefined ? {} : { goal }),
+      } };
+      const record = { state: 'queued', event };
+      const restored = EventRecordSchema.parse(JSON.parse(JSON.stringify(record)));
+      expect(restored).toEqual(record);
+      const message = { ...common, kind: 'start_turn', input: { event: restored.event, turn: directorTurn,
+        state: { ...turnState(), assignment: { kind: 'daemon' } } } };
+      expect(parseDaemonProcessMessage(JSON.parse(JSON.stringify(message)), common.launchId)).toEqual(message);
+    },
+  );
 
   it('requires a known origin for a new director state request', () => {
     const value = { kind: 'accept_director_message', eventId: 'new', requestId: 'new', conversationId: 'target',
@@ -221,6 +282,39 @@ describe('daemon turn process protocol', () => {
     expect(StoredResultSchema.parse(JSON.parse(JSON.stringify(stored)))).toEqual(stored);
   });
 
+  it('preserves a created goal proposal through IPC send and receive validation and storage', () => {
+    const outcome = { kind: 'completed', result: { kind: 'proposal_created',
+      proposal: { revision: 7, repositoryDirectory: '/repository' }, message: 'ゴール案を作成しました' } };
+    const message = { ...common, kind: 'turn_finished', turn, outcome };
+    const sent = parseTurnProcessMessage(message, common.launchId);
+    expect(parseTurnProcessMessage(JSON.parse(JSON.stringify(sent)), common.launchId)).toEqual(message);
+    const stored = { ...turn, event: acceptedEvent, outcome };
+    expect(StoredResultSchema.parse(JSON.parse(JSON.stringify(stored)))).toEqual(stored);
+  });
+
+  it.each([
+    { proposal: null },
+    { proposal: { revision: 0, repositoryDirectory: '/repository' } },
+    { proposal: { revision: -1, repositoryDirectory: '/repository' } },
+    { proposal: { revision: 1.5, repositoryDirectory: '/repository' } },
+    { proposal: { revision: Number.MAX_SAFE_INTEGER + 1, repositoryDirectory: '/repository' } },
+    { proposal: { repositoryDirectory: '/repository' } },
+    { proposal: { revision: 7 } },
+    { proposal: { revision: 7, repositoryDirectory: 42 } },
+    { proposal: { revision: 7, repositoryDirectory: '' } },
+    { proposal: { revision: 7, repositoryDirectory: 'relative/repository' } },
+    { proposal: { revision: 7, repositoryDirectory: '/repository', extra: true } },
+    { message: null },
+    { extra: true },
+  ])('rejects malformed created goal proposal results at the IPC and storage boundaries: %#', (invalid) => {
+    const result = { kind: 'proposal_created', proposal: { revision: 7, repositoryDirectory: '/repository' },
+      message: 'ゴール案を作成しました', ...invalid };
+    expect(() => parseTurnProcessMessage({ ...common, kind: 'turn_finished', turn,
+      outcome: { kind: 'completed', result } }, common.launchId)).toThrow();
+    expect(() => StoredResultSchema.parse({ ...turn, event: acceptedEvent,
+      outcome: { kind: 'completed', result } })).toThrow();
+  });
+
   it.each<DaemonProcessMessage>([
     { ...common, kind: 'initialize', conversationId: turn.conversationId, assignment: turnState().assignment, configDirectory: '/config' },
     { ...common, kind: 'start_turn', input: { event: acceptedEvent, turn, state: turnState() } },
@@ -267,7 +361,7 @@ describe('daemon turn process protocol', () => {
 
   it.each([
     { ...common, kind: 'daemon_reply', turn, requestId: 'rpc', reply: { kind: 'event_accepted', admission: { kind: 'accepted', eventId: 'event', operationId: 'operation', acceptedSequence: 1 } } },
-    { ...common, kind: 'daemon_reply', turn, requestId: 'rpc', reply: { kind: 'notification_saved', notificationId: 'notice' } },
+    { ...common, kind: 'daemon_reply', turn, requestId: 'rpc', reply: { kind: 'notification_saved', notificationId: 'notice', saved: true } },
     { ...common, kind: 'daemon_reply', turn, requestId: 'rpc', reply: { kind: 'delivery', conversationId: 'conversation', assignment: turnState().assignment, connectedPorts: ['tui'] } },
     { ...common, kind: 'daemon_reply', turn, requestId: 'rpc', reply: { kind: 'error', code: 'version_conflict', message: 'conflict' } },
   ])('validates reply $reply.kind', (value) => {

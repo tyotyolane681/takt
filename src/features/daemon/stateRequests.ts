@@ -1,4 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
+import { handoffDirectorGoal } from '../director/goalRegistration.js';
+import { approveGoalRevision } from '../director/goalRevision.js';
 import { DaemonEpicFiles } from '../../infra/daemon/epicFiles.js';
 import { publishEpicEvents } from './epicEvents.js';
 import { WaitCommandInputSchema } from '../../core/daemon/waitCommand.js';
@@ -16,6 +18,11 @@ import { DirectorManagerStateStore } from '../../infra/director/managerState.js'
 import { addDirectorManager, fireDirectorManager } from '../director/managerLifecycle.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
 import { sanitizeSensitiveText } from '../../shared/utils/sensitiveText.js';
+import { ManagerImageAttachments, managerImageDirectory } from '../manager/imageAttachments.js';
+import { FileEventStore } from '../../infra/daemon/eventStore.js';
+import { saveManagerGithubAccount } from '../../infra/config/global/managerGithubAccounts.js';
+import { withManagerLifecycleLock } from '../../infra/conversations/managerLifecycleLock.js';
+import { withManagerGithubAccount } from './githubAccount.js';
 
 export function createDaemonStateRequests(options: {
   conversations: DaemonConversations;
@@ -66,7 +73,8 @@ export function createDaemonStateRequests(options: {
       }
       if (repositoryDirectory === undefined) return forbidden();
       if (!(await stat(cwd)).isDirectory()) throw new Error('cwd must be a directory');
-      const id = await options.waitCommands.register(turn.conversationId, repositoryDirectory, { ...input, cwd }, signal);
+      const id = await withManagerGithubAccount(conversations.routing.directory, turn.conversationId,
+        () => options.waitCommands!.register(turn.conversationId, repositoryDirectory, { ...input, cwd }, signal), signal);
       return { kind: 'wait_command_registered', id };
     }
     if (request.kind === 'publish_workspace_inquiry_answer') {
@@ -83,6 +91,16 @@ export function createDaemonStateRequests(options: {
       return { kind: 'event_accepted', admission };
     }
     if (source?.state.assignment.kind !== 'daemon' || turn.conversationId !== conversationId({ kind: 'daemon' })) return forbidden();
+    if (request.kind === 'approve_goal_revision') {
+      if (context?.kind !== 'human_approval' || context.proposalId !== request.proposalId
+        || context.revision !== request.revision || context.occurredAt === undefined) return forbidden();
+      return { kind: 'goal_revised', ...await approveGoalRevision(conversations, options.ingress, turn,
+        request.proposalId, request.revision, context.occurredAt, signal) };
+    }
+    if (request.kind === 'handoff_director_goal') {
+      if (context?.kind !== 'human_approval' || context.proposalId !== request.proposalId || context.revision !== request.revision) return forbidden();
+      return { kind: 'event_accepted', admission: await handoffDirectorGoal(conversations, options.ingress, turn, request.proposalId, request.revision, signal, context.createIssue) };
+    }
     if (request.kind === 'notify_director') {
       const managerResult = context?.kind === 'manager_result' ? context : undefined;
       const notificationId = managerResult === undefined ? request.notificationId : managerResultNotificationId(managerResult.operationId);
@@ -90,9 +108,9 @@ export function createDaemonStateRequests(options: {
       const subject = managerResult === undefined || request.subject === undefined ? request.subject
         : { ...request.subject, key: notificationId };
       try {
-        await conversations.notification(turn.conversationId, { id: notificationId, message: request.message,
+        const saved = await conversations.notification(turn.conversationId, { id: notificationId, message: request.message,
           subject, turnOperationId: turn.operationId }, signal, managerResult === undefined ? undefined : 'match_content');
-        return { kind: 'notification_saved', notificationId };
+        return { kind: 'notification_saved', notificationId, saved };
       } catch (error) {
         if (!(error instanceof ManagerResultNotificationConflictError)) throw error;
         return { kind: 'error', code: 'forbidden', message: error.message };
@@ -100,11 +118,19 @@ export function createDaemonStateRequests(options: {
     }
     return ordered(async (): Promise<DaemonStateReply> => {
       signal.throwIfAborted();
-      if (request.kind === 'add_director_manager' || request.kind === 'fire_director_manager') {
+      if (request.kind === 'add_director_manager' || request.kind === 'fire_director_manager' || request.kind === 'set_manager_github_account') {
         try {
           if (request.kind === 'add_director_manager') {
-            return { kind: 'director_manager_added', ...await addDirectorManager(conversations, request.repositoryDirectories, signal) };
+            return { kind: 'director_manager_added', ...await addDirectorManager(conversations, request.repositoryDirectories, signal,
+              ...(request.githubAccount === undefined ? [] : [request.githubAccount])) };
           }
+          if (request.kind === 'set_manager_github_account') return await withManagerLifecycleLock(conversations.routing.directory, request.managerId, signal, async () => {
+            const assignment = (await conversations.routing.assignments()).find((item) => conversationId(item) === request.managerId);
+            if (assignment === undefined || assignment.kind === 'daemon'
+              || await new DirectorManagerStateStore(conversations.routing.directory).isFired(request.managerId)) return forbidden();
+            await saveManagerGithubAccount(conversations.routing.directory, request.managerId, request.githubAccount, signal);
+            return { kind: 'manager_github_account_set', managerId: request.managerId, githubAccount: request.githubAccount };
+          });
           return { kind: 'director_manager_fired', ...await fireDirectorManager(conversations.routing, request.managerId, signal) };
         } catch (error) {
           signal.throwIfAborted();
@@ -123,10 +149,17 @@ export function createDaemonStateRequests(options: {
         if (!assignment.repositoryDirectories.includes(request.repositoryDirectory)) return forbidden();
       }
       signal.throwIfAborted();
-      const admission = await options.ingress.accept({ eventId: request.eventId, requestId: request.requestId, conversationId: request.conversationId,
-        occurredAt: request.occurredAt, source: 'director', event: { kind: 'director_message', directorConversationId: turn.conversationId, text: request.text, origin: request.origin,
+      const accept = (text: string, imageAttachmentIds?: string[]) => options.ingress.accept({ eventId: request.eventId, requestId: request.requestId, conversationId: request.conversationId,
+        occurredAt: request.occurredAt, source: 'director', event: { kind: 'director_message', directorConversationId: turn.conversationId, text, origin: request.origin,
+          ...(imageAttachmentIds === undefined ? {} : { imageAttachmentIds }),
           ...(context?.kind === 'human_instruction' ? { humanInstructionAt: context.occurredAt } : {}),
           ...(request.repositoryDirectory === undefined ? {} : { repositoryDirectory: request.repositoryDirectory }) } });
+      const ids = request.imageAttachmentIds;
+      const admission = ids === undefined || ids.length === 0 ? await accept(request.text)
+        : await new ManagerImageAttachments(new FileEventStore(conversations.routing.directory)).acceptTransfer(
+          { cwd: await managerImageDirectory({ kind: 'daemon' }, conversations.routing.directory), conversationId: turn.conversationId },
+          { cwd: await managerImageDirectory(target.state.assignment, conversations.routing.directory), conversationId: request.conversationId },
+          request.text, ids, signal, accept);
       return { kind: 'event_accepted', admission };
     });
   } };

@@ -2,16 +2,16 @@ import { Client } from './helpers/conversation-ipc-client.js';
 import { snapshotItemKey } from '../features/manager/snapshotChanges.js';
 import type { SnapshotItem } from '../features/manager/conversationPort.js';
 import { createTuiConversationPort } from '../features/manager/tuiConversationPort.js';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { access, appendFile, cp, mkdir, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { readDaemonOwner, isDaemonOwnerRunning, writeDaemonOwner } from '../infra/daemon/owner.js';
 import { readDaemonIpcState } from '../infra/daemon/ipcEndpoint.js';
-import { isConversationIpcReady } from '../features/daemon/conversationReadiness.js';
+import { connectConversationIpc, isConversationIpcReady } from '../features/daemon/conversationReadiness.js';
 import { packageVersion } from '../shared/package-info.js';
 import { expectDaemonSurvivesIdle, managerDaemonFixture, submitManagerText, waitForManager } from './helpers/manager-daemon-tui.js';
 import { createWorkspace } from '../infra/config/global/workspaceRegistry.js';
@@ -24,10 +24,218 @@ import { EpicSchema } from '../infra/epics/schema.js';
 import { completedEpicGoal, epicRecord, verificationResultFor, verificationRunId, verificationStartedAt } from './helpers/epic-fixtures.js';
 import { captureOwnedChild, terminateOwnedProcess } from './helpers/owned-process.js';
 import { UPDATE_NOTIFIER_DISABLED_ARG } from '../shared/utils/updateNotifierProcess.js';
+import { conversationId } from '../infra/conversations/identity.js';
+import { registerFixtureGoal } from './helpers/registered-goal.js';
+import { TaskRunner } from '../infra/task/runner.js';
+import { firstTextContent } from './helpers/mcp-content.js';
 
 const lifecycle = await import(pathToFileURL(join(process.cwd(), 'dist/features/daemon/lifecycle.js')).href) as typeof import('../features/daemon/lifecycle.js');
+const webUi = await import(pathToFileURL(join(process.cwd(), 'dist/features/web-ui/index.js')).href) as typeof import('../features/web-ui/index.js');
 const io = () => ({ signal: new AbortController().signal, timeoutMs: 5000 });
 afterEach(async () => { await lifecycle.stopDaemon(); });
+
+async function directorApi(origin: string) {
+  const { token } = await (await fetch(`${origin}/api/session`)).json() as { token: string };
+  return (path: string, command?: object) => fetch(`${origin}/api/director/${path}`, {
+    headers: { 'X-TAKT-Web-Token': token, 'Content-Type': 'application/json' },
+    ...(command === undefined ? {} : { method: 'POST', body: JSON.stringify(command) }),
+  });
+}
+
+it('starts one independent resident daemon on the first Director requests and keeps it running after Web UI stops', async () => {
+  const directory = getGlobalConfigDir();
+  await writeFile(join(directory, 'config.yaml'), 'provider: mock\nmanager:\n  auto_run: false\n');
+  const web = await webUi.startWebUi({ port: 0 });
+  try {
+    expect(await readDaemonOwner(directory)).toBeUndefined();
+    const api = await directorApi(web.origin);
+    const [state, workers] = await Promise.all([api('state?target=director'), api('workers')]);
+    expect(state.status, await state.clone().text()).toBe(200);
+    expect(workers.status, await workers.clone().text()).toBe(200);
+    const owner = await readDaemonOwner(directory);
+    expect(owner).toMatchObject({ resident: true, cliPath: lifecycle.daemonEntryPath() });
+    expect((await readdir(join(directory, 'logs'))).filter((name) => /^daemon-start-.+\.log$/u.test(name))).toHaveLength(1);
+
+    await expect(webUi.stopWebUi()).resolves.toMatchObject({ disposition: 'stopped' });
+    expect(await readDaemonOwner(directory)).toEqual(owner);
+    expect(await isConversationIpcReady(directory, owner!)).toBe(true);
+    await expectDaemonSurvivesIdle(directory, owner!);
+  } finally {
+    if (web.server.listening) await webUi.stopWebUi();
+  }
+});
+
+it('attaches Director Web to a daemon from another installation without replacing it', async () => {
+  const directory = getGlobalConfigDir();
+  await writeFile(join(directory, 'config.yaml'), 'provider: mock\nmanager:\n  auto_run: false\n');
+  const installation = join(directory, 'daemon-installation');
+  await mkdir(installation);
+  await cp(join(process.cwd(), 'dist'), join(installation, 'dist'), { recursive: true });
+  await cp(join(process.cwd(), 'package.json'), join(installation, 'package.json'));
+  for (const asset of ['node_modules', 'builtins']) {
+    await symlink(join(process.cwd(), asset), join(installation, asset), 'junction');
+  }
+  const cliPath = join(installation, 'dist/app/daemon/index.js');
+  // The direct IPC channel can request self-termination even when the OS identity probe fails.
+  const disconnectHandler = 'const stop = () => process.kill(process.pid, "SIGTERM"); if (process.connected) process.once("disconnect", stop); else stop();';
+  const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(disconnectHandler)}`, cliPath], {
+    cwd: directory, env: { ...process.env, TAKT_CONFIG_DIR: directory, NODE_OPTIONS: '' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+  const closed = new Promise<Error | undefined>((resolve) => {
+    child.once('error', resolve);
+    child.once('close', () => resolve(undefined));
+  });
+  let owned: Awaited<ReturnType<typeof captureOwnedChild>>;
+  let attached: Client | undefined;
+  try {
+    owned = await captureOwnedChild(child);
+    const { owner, socket } = await vi.waitFor(async () => {
+      const owner = await readDaemonOwner(directory);
+      if (owner === undefined || owner.pid !== child.pid) throw new Error(`Waiting for the alternate daemon: ${output}`);
+      const socket = await connectConversationIpc(directory, owner);
+      if (socket === undefined) throw new Error('Waiting for authenticated daemon IPC');
+      return { owner, socket };
+    }, { timeout: 30_000 });
+    attached = new Client(socket);
+    const conversation = await createTuiConversationPort(directory, { async deliver() { return { kind: 'delivered' }; } }).resolve({ kind: 'daemon' });
+    const opened = (await attached.request('open', conversation)).result!;
+    await attached.items(opened.read.transferId);
+    expect(owner.resident).not.toBe(true);
+    expect(await realpath(owner.cliPath)).toBe(await realpath(cliPath));
+    expect(await realpath(owner.cliPath)).not.toBe(await realpath(lifecycle.daemonEntryPath()));
+
+    const web = await webUi.startWebUi({ port: 0 });
+    try {
+      const api = await directorApi(web.origin);
+      const state = await api('state?target=director');
+      expect(state.status, await state.clone().text()).toBe(200);
+      const delivery = await api('commands', { kind: 'message', target: 'director', text: 'Check the independent connection' });
+      expect(delivery.status, await delivery.clone().text()).toBe(202);
+      await expect(webUi.stopWebUi()).resolves.toMatchObject({ disposition: 'stopped' });
+      expect(await readDaemonOwner(directory)).toEqual(owner);
+      const refreshed = (await attached.request('snapshot', { attachmentId: opened.attachmentId })).result!;
+      expect(await attached.items(refreshed.read.transferId)).toContainEqual(expect.objectContaining({ kind: 'state' }));
+    } finally {
+      if (web.server.listening) await webUi.stopWebUi();
+    }
+  } finally {
+    attached?.socket.destroy();
+    if (owned !== undefined) await terminateOwnedProcess(owned, () => child.exitCode !== null || child.signalCode !== null);
+    else if (child.connected) child.disconnect();
+    const error = await closed;
+    if (error !== undefined) throw error;
+  }
+});
+
+it.each([true, false].flatMap((ambient) => [false, true].map((assigned) => ({ ambient, assigned }))))(
+  'keeps unassigned manager authentication after MCP auto-start (ambient=$ambient, assigned=$assigned)', async ({ ambient, assigned }) => {
+    const fixture = managerDaemonFixture('en', ['Authentication checked']);
+    fixture.release();
+    const built = (path: string) => pathToFileURL(join(process.cwd(), 'dist', path)).href;
+    const bin = join(fixture.directory, 'bin');
+    const observations = join(fixture.directory, 'github-accounts.jsonl');
+    const preload = join(fixture.directory, 'observe.mjs');
+    const baseAccount = ambient ? 'base-token-account' : 'base-keyring-account';
+    const git = (args: string[], input?: string) => execFileSync('git', args, {
+      cwd: fixture.repository, input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+    let connection: Awaited<ReturnType<typeof import('../features/manager/managerMcp.js').connectManagerMcp>> | undefined;
+    let scope: import('../features/daemonTurn/toolScope.js').TurnToolScope | undefined;
+    const controller = new AbortController();
+    try {
+      await mkdir(bin);
+      await writeFile(observations, '');
+      await writeFile(join(bin, 'gh'), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'token') {
+  if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) process.exit(90);
+  process.stdout.write('fixture-account-a-value');
+} else {
+  const account = process.env.GH_TOKEN === 'fixture-account-a-value' ? 'account-a'
+    : process.env.GH_TOKEN === 'fixture-base-value' ? 'base-token-account' : 'base-keyring-account';
+  const { appendFileSync } = require('node:fs');
+  appendFileSync(${JSON.stringify(observations)}, JSON.stringify({ command: args.slice(0, 2), account, pid: process.pid }) + '\\n');
+  if (args[0] === 'api') process.stdout.write(account);
+  else if (args[0] === 'pr' && args[1] === 'list') process.stdout.write('[]');
+  else if (args[0] === 'pr' && args[1] === 'create') process.stdout.write('https://github.com/owner/repo/pull/9');
+  else if (args[0] !== 'auth') process.exit(91);
+}
+`, { mode: 0o700 });
+      await appendFile(preload, `
+import { execFileSync } from 'node:child_process';
+import { buildChildProcessEnv } from ${JSON.stringify(built('shared/utils/child-process-env.js'))};
+const observedSetup = MockProvider.prototype.setup;
+MockProvider.prototype.setup = function(config) {
+  const agent = observedSetup.call(this, config);
+  return { ...agent, call: async (...args) => {
+    if (config.name === 'manager' && args[0].includes('Check authentication')) {
+      const account = execFileSync('gh', ['api', 'user', '--jq', '.login'], { env: buildChildProcessEnv(), encoding: 'utf8' });
+      record({ event: 'github_account', account, parentPid: process.ppid });
+    }
+    return agent.call(...args);
+  } };
+};
+`);
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+      vi.stubEnv('HOME', join(fixture.directory, 'home'));
+      vi.stubEnv('GH_CONFIG_DIR', join(fixture.directory, 'gh'));
+      vi.stubEnv('GH_TOKEN', ambient ? 'fixture-base-value' : undefined);
+      vi.stubEnv('GITHUB_TOKEN', undefined);
+      vi.stubEnv('NODE_OPTIONS', `--import=${pathToFileURL(preload).href}`);
+      vi.stubEnv('TAKT_MOCK_SCENARIO', join(fixture.directory, 'scenario.json'));
+      await mkdir(join(fixture.repository, '.takt'));
+      await writeFile(join(fixture.repository, '.takt', 'config.yaml'), 'provider: mock\nvcs_provider: github\nbranch_name_strategy: romaji\nmanager:\n  main_merge: approve\n  auto_run: true\n');
+      const remote = join(fixture.directory, 'origin.git');
+      git(['init', '--bare', '--quiet', remote]);
+      git(['remote', 'add', 'origin', remote]);
+      git(['push', 'origin', 'main']);
+      const goal = await registerFixtureGoal(fixture.repository);
+      const blob = git(['hash-object', '-w', '--stdin'], 'Result\n');
+      const tree = git(['mktree'], `100644 blob ${blob}\tresult.txt\n`);
+      const sha = git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit-tree', tree,
+        '-p', git(['rev-parse', 'main']), '-m', 'Result']);
+      git(['update-ref', `refs/heads/${goal.branch}`, sha]);
+      new TaskRunner(fixture.repository).addTask('Pending work', { goal_id: goal.id, workflow: 'default', slug: 'pending-work' });
+      const id = conversationId({ kind: 'repository', repositoryDirectory: fixture.repository });
+      await writeFile(join(fixture.directory, 'config.yaml'), `provider: mock\nlanguage: en\nmanager:\n  auto_run: true\ndaemon:\n  builtin_worker:\n    concurrency: 0\n${assigned ? `  manager_github_accounts:\n    ${id}: account-a\n` : ''}`);
+      expect(await readDaemonOwner(fixture.directory)).toBeUndefined();
+      const { connectManagerMcp } = await import(built('features/manager/managerMcp.js')) as typeof import('../features/manager/managerMcp.js');
+      const { TurnToolScope } = await import(built('features/daemonTurn/toolScope.js')) as typeof import('../features/daemonTurn/toolScope.js');
+      scope = new TurnToolScope();
+      scope.begin(controller.signal);
+      connection = await connectManagerMcp(fixture.repository, { kind: 'repository', repositoryDirectory: fixture.repository }, undefined, { turnScope: scope });
+      const result = await connection.client.callTool({ name: 'takt_complete_goal', arguments: {
+        cwd: fixture.repository, goalId: goal.id, expectedSha: sha, summary: 'Result', humanChecks: 'Inspect result.txt',
+      } });
+      expect(result.isError, firstTextContent(result.content)).not.toBe(true);
+      const owner = (await readDaemonOwner(fixture.directory))!;
+      expect(owner).toBeDefined();
+      const other = fixture.createRepository(join(fixture.directory, 'team-b', 'repository'));
+      const tui = await fixture.start(other, undefined);
+      await waitForManager(tui, 'Discuss your goal');
+      await submitManagerText(tui, 'Check authentication');
+      await waitForManager(tui, 'Authentication checked');
+      const records = (await readFile(observations, 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { command: string[]; account: string });
+      expect(records.filter(({ command }) => command.join(' ') === 'pr create').map(({ account }) => account))
+        .toEqual([assigned ? 'account-a' : baseAccount]);
+      const providerRecords = (await readFile(join(fixture.directory, 'observations.jsonl'), 'utf8')).trim().split('\n')
+        .map((line) => JSON.parse(line) as { event: string; account?: string; parentPid?: number });
+      expect(providerRecords.filter(({ event }) => event === 'github_account')).toEqual([
+        expect.objectContaining({ account: baseAccount, parentPid: owner.pid }),
+      ]);
+      expect(await readDaemonOwner(fixture.directory)).toEqual(owner);
+      await tui.exit();
+    } finally {
+      controller.abort();
+      await scope?.end();
+      await connection?.dispose();
+      await fixture.cleanup();
+      vi.unstubAllEnvs();
+    }
+  },
+);
 
 async function daemonStartupLog(directory: string, pid: number): Promise<string> {
   const root = join(directory, 'daemon-logs');
@@ -183,7 +391,7 @@ it.each([true, false])('preserves the running daemon and TUI after duplicate sta
     expect(await readDaemonIpcState(fixture.directory)).toEqual(ipc);
     await submitManagerText(tui, 'Continue using this daemon after the duplicate startup');
     await waitForManager(tui, 'The existing daemon still responds');
-    await vi.waitFor(async () => expect(await fixture.state()).toMatchObject({ pending: null, running: null, turn: null }), { timeout: 30000 });
+    await vi.waitFor(async () => expect(await fixture.state()).toMatchObject({ proposals: [], running: null, turn: null }), { timeout: 30000 });
     expect(await readDaemonOwner(fixture.directory)).toEqual(owner);
 
     await tui.exit();

@@ -1,7 +1,10 @@
+import { conflictsWithWebOperation, eventRequestKey, WebOperationConflictError } from '../../core/daemon/webOperation.js';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isDirectorDelegation, type ManagerDelegationRef, type ManagerResultEvent } from '../../core/daemon/managerResult.js';
 import { assertDirectorManagerHumanMessage, isDirectorHumanInstruction } from '../../core/daemon/directorAuthorization.js';
 import { getErrorMessage } from '../../shared/utils/error.js';
+import { currentIpcTiming } from '../../shared/utils/ipc-request-timing.js';
 import type { AcceptedEvent, Admission, ControlEvent, ControlReceipt, EventInput } from '../../core/daemon/events.js';
 import type { ConversationSnapshot, RuntimeMessage, TurnIdentity, TurnOutcome, TurnResult } from '../../core/daemon/messages.js';
 import type {
@@ -12,6 +15,7 @@ import type { DaemonStateRequest, DaemonStateReply } from '../../core/daemon/pro
 import { effect, reply, type DispatcherEffect, type DispatcherNotice, type Reply } from './dispatcherMailbox.js';
 import { createTurnQueues } from './turnQueues.js';
 import { conversationId } from '../../infra/conversations/identity.js';
+import { isLegacyDirectorRegistration } from '../../infra/daemon/eventRecord.js';
 import type { ConversationProgress } from '../../shared/types/conversation-activity.js';
 
 export interface DispatcherDependencies {
@@ -30,6 +34,12 @@ interface PendingAdmission {
   phase: 'saving' | 'accepted';
 }
 
+interface RestoredTurn {
+  turn: TurnIdentity;
+  outcome: TurnOutcome;
+  preserveOutcome: boolean;
+}
+
 interface ActiveTurn {
   event: AcceptedEvent;
   turn: TurnIdentity;
@@ -37,12 +47,14 @@ interface ActiveTurn {
   requestAbort: AbortController;
   interruption: 'requested' | 'shutdown' | 'restart' | undefined;
   launchPending: boolean;
+  directorNotificationSaved: boolean;
   requests: Map<number, Reply<DaemonStateReply>>;
   progress: Map<number, { reply: Reply<void>; message: ConversationProgress }>;
   phase: 'starting' | 'reading' | 'running' | 'settling';
   result?: TurnResult;
   save: 'waiting' | 'saving' | 'failed';
   saveAttempt: number;
+  resultDeliveryStarted?: true;
   finishReply?: Reply<void>;
 }
 
@@ -68,6 +80,8 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
   }
   private readonly queues = createTurnQueues();
   private readonly active = new Map<string, ActiveTurn>();
+  private readonly restoredTurns = new Map<string, RestoredTurn>();
+  private readonly restoringConversations = new Set<string>();
   private readonly admissions = new Map<string, PendingAdmission>();
   private readonly eventAdmissions = new Map<string, PendingAdmission>();
   private readonly idleReplies: Reply<void>[] = [];
@@ -116,7 +130,13 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
 
   snapshot(conversationId: string, request?: { toolHistory: boolean; capture?: (snapshot: ConversationSnapshot) => void }): Promise<ConversationSnapshot> {
     const response = reply<ConversationSnapshot>();
-    this.send({ kind: 'snapshot', conversationId, toolHistory: request?.toolHistory === true, capture: request?.capture, reply: response });
+    const timing = currentIpcTiming();
+    timing?.mark('dispatcherQueued');
+    const notice: DispatcherNotice = { kind: 'snapshot', conversationId, toolHistory: request?.toolHistory === true,
+      capture: request?.capture, reply: response, timing };
+    // Mailbox processing can launch unrelated effects. Restore timing only for this notice's read.
+    if (timing === undefined) this.send(notice);
+    else timing.runWithoutTracking(() => this.send(notice));
     return response.promise;
   }
 
@@ -164,7 +184,7 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     const effects: DispatcherEffect[] = [];
     switch (notice.kind) {
       case 'restore_sequence': this.sequence = notice.sequence; break;
-      case 'restore_event': this.restoreEvent(notice.stored, effects); break;
+      case 'restore_event': this.restoreEvent(notice.stored); break;
       case 'restore_complete': this.restoring = false; notice.reply.resolve(); break;
       case 'accept': this.admit(notice, effects); break;
       case 'admission_saved': this.admissionSaved(notice, effects); break;
@@ -191,8 +211,11 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
         const response = active?.requests.get(notice.id);
         if (active === undefined || response === undefined) break;
         active.requests.delete(notice.id);
-        if (notice.result.ok) response.resolve(notice.result.value);
-        else response.reject(notice.result.error);
+        if (notice.result.ok) {
+          const receipt = notice.result.value;
+          if (receipt.kind === 'notification_saved' && receipt.saved === true) active.directorNotificationSaved = true;
+          response.resolve(receipt);
+        } else response.reject(notice.result.error);
         break;
       }
       case 'result_saved':
@@ -200,13 +223,17 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       case 'result_settled':
       case 'result_committed': this.resultCompleted(notice, effects); break;
       case 'snapshot': {
-        const { conversationId, reply: response } = notice;
+        const { conversationId, reply: response, timing } = notice;
         const id = ++this.nextId;
         this.ancillaryEffects.add(id);
-        effects.push(effect(() => this.dependencies.conversations.snapshot(conversationId, { toolHistory: notice.toolHistory, capture: (snapshot) => {
+        const read = () => this.dependencies.conversations.snapshot(conversationId, { toolHistory: notice.toolHistory, capture: (snapshot) => {
           snapshot.queuedMessageCount = this.queues.pending(conversationId).filter((event) => event.lane === 'human' && event.operationId !== snapshot.operationId).length;
           notice.capture?.(snapshot);
-        } }), (result) => ({ kind: 'snapshot_read', id, conversationId, reply: response, result })));
+        } });
+        effects.push(effect(() => {
+          timing?.mark('dispatcherReadStarted');
+          return timing === undefined ? read() : timing.run(read);
+        }, (result) => ({ kind: 'snapshot_read', id, conversationId, reply: response, result })));
         break;
       }
       case 'snapshot_read': {
@@ -281,7 +308,10 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
       ...(count === 0 ? {} : { queuedMessageCount: count }) };
   }
 
-  private requestKey(input: EventInput): string { return JSON.stringify([input.conversationId, input.requestId]); }
+  private terminalQuintReplay(event: AcceptedEvent): Extract<Admission, { kind: 'accepted' }> | undefined {
+    if (event.source !== 'slack' || event.event.kind !== 'human_command' || event.event.command.kind !== 'verify_summary_quint') return;
+    return { ...this.receipt(event), terminalReplay: true };
+  }
 
   private current(turn: TurnIdentity): ActiveTurn | undefined {
     const active = this.active.get(turn.conversationId);
@@ -289,31 +319,47 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
   }
 
   private indexAdmission(admission: PendingAdmission): void {
-    this.admissions.set(this.requestKey(admission.event), admission);
+    this.admissions.set(eventRequestKey(admission.event), admission);
     this.eventAdmissions.set(admission.event.eventId, admission);
   }
 
   private forgetAdmission(event: AcceptedEvent): void {
-    this.admissions.delete(this.requestKey(event));
+    this.admissions.delete(eventRequestKey(event));
     this.eventAdmissions.delete(event.eventId);
   }
 
-  private restoreEvent(stored: StoredEvent, effects: DispatcherEffect[]): void {
+  private restoreEvent(stored: StoredEvent): void {
     const { event } = stored;
     this.queues.add(event);
     this.queues.confirm(event.eventId);
     const response = reply<Admission>();
     response.resolve(this.receipt(event));
     this.indexAdmission({ event, reply: response, phase: 'accepted' });
-    if (stored.state === 'queued') return;
-    const turn = stored.state === 'running' ? stored.turn : stored.result;
+    const legacy = isLegacyDirectorRegistration(event);
+    if (stored.state === 'queued' && !legacy) return;
+    const turn = stored.state === 'queued'
+      ? { conversationId: event.conversationId, operationId: event.operationId, generation: ++this.generation }
+      : stored.state === 'running' ? stored.turn : stored.result;
     this.generation = Math.max(this.generation, turn.generation);
-    this.queues.markStarted(event.eventId);
-    const active = this.newTurn(event, turn);
-    active.interruption = 'restart';
-    this.active.set(event.conversationId, active);
-    this.finish(active, stored.state === 'settling' ? stored.result.outcome : { kind: 'interrupted' }, effects,
-      stored.state === 'settling');
+    this.restoredTurns.set(event.eventId, {
+      turn,
+      outcome: stored.state === 'settling' ? stored.result.outcome : legacy
+        ? { kind: 'failed', message: 'Saved director registration uses a retired proposal format; automatic registration is disabled' }
+        : { kind: 'interrupted' },
+      preserveOutcome: stored.state === 'settling',
+    });
+    this.restoringConversations.add(event.conversationId);
+  }
+
+  private hasPendingQuintVerification(input: EventInput): boolean {
+    const { conversationId, event } = input;
+    if (event.kind !== 'human_command' || event.command.kind !== 'verify_summary_quint'
+      || event.command.conversationId !== conversationId || event.speaker.namespace === 'agent') return false;
+    const { proposalId, revision } = event.command;
+    return this.queues.pending(conversationId).some(({ event: candidate }) =>
+      candidate.kind === 'human_command' && candidate.command.kind === 'verify_summary_quint'
+      && candidate.command.conversationId === conversationId && candidate.command.proposalId === proposalId && candidate.command.revision === revision
+      && candidate.speaker.namespace !== 'agent');
   }
 
   private admit(notice: Extract<DispatcherNotice, { kind: 'accept' }>, effects: DispatcherEffect[]): void {
@@ -321,8 +367,28 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     const settlementEvent = input.event.kind === 'manager_result';
     // A delegation result is part of settling an already accepted request, including at shutdown.
     if (this.shutdown !== undefined && !settlementEvent) { response.reply.resolve({ kind: 'rejected', reason: 'stopping' }); return; }
-    const duplicate = this.admissions.get(this.requestKey(input)) ?? this.eventAdmissions.get(input.eventId);
-    if (duplicate !== undefined) { response.reply = duplicate.reply; return; }
+    const duplicate = this.admissions.get(eventRequestKey(input)) ?? this.eventAdmissions.get(input.eventId);
+    if (duplicate !== undefined) {
+      if (conflictsWithWebOperation(duplicate.event, input)) {
+        response.reply.resolve({ kind: 'rejected', reason: 'request_conflict' });
+        return;
+      }
+      if (input.event.kind === 'director_message' && input.event.registration !== undefined
+        && !isDeepStrictEqual(duplicate.event.event, input.event)) {
+        response.reply.resolve({ kind: 'rejected', reason: 'storage' });
+        return;
+      }
+      const active = this.active.get(duplicate.event.conversationId);
+      const replay = active?.event.eventId === duplicate.event.eventId && active.resultDeliveryStarted
+        ? this.terminalQuintReplay(duplicate.event) : undefined;
+      if (replay === undefined) response.reply = duplicate.reply;
+      else response.reply.resolve(replay);
+      return;
+    }
+    if (this.hasPendingQuintVerification(input)) {
+      response.reply.resolve({ kind: 'rejected', reason: 'verification_pending' });
+      return;
+    }
     const event: AcceptedEvent = {
       ...input, operationId: notice.operationId, acceptedSequence: ++this.sequence,
       lane: input.event.kind === 'human_command' || input.event.kind === 'inquiry_answer' ? 'human' : 'other',
@@ -348,6 +414,10 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     if (!notice.result.ok) {
       this.queues.remove(admission.event.eventId);
       this.forgetAdmission(admission.event);
+      if (notice.result.error instanceof WebOperationConflictError) {
+        admission.reply.resolve({ kind: 'rejected', reason: 'request_conflict' });
+        return;
+      }
       admission.reply.resolve({ kind: 'rejected', reason: 'storage' });
       this.failure('accept', admission.event, notice.result.error, effects);
       if (this.shutdown !== undefined) this.shutdown.errors.push(notice.result.error);
@@ -377,24 +447,51 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     if (observed.kind === 'watch_observation' && observed.observation.kind === 'director_state_changed' && observed.observation.goalId !== null) {
       this.queues.resumeGoal({ repositoryDirectory: observed.observation.repositoryDirectory, goalId: observed.observation.goalId });
     }
-    admission.reply.resolve(this.receipt(accepted));
+    const replay = saved.kind === 'duplicate' && (saved.state === 'settling' || saved.state === 'settled')
+      ? this.terminalQuintReplay(accepted) : undefined;
+    admission.reply.resolve(replay ?? this.receipt(accepted));
   }
 
   private newTurn(event: AcceptedEvent, turn: TurnIdentity): ActiveTurn {
     return { event, turn, abort: new AbortController(), requestAbort: new AbortController(), interruption: undefined, launchPending: false,
-      requests: new Map(), progress: new Map(), phase: 'starting', save: 'waiting', saveAttempt: 0 };
+      directorNotificationSaved: false, requests: new Map(), progress: new Map(), phase: 'starting', save: 'waiting', saveAttempt: 0 };
   }
 
   private schedule(effects: DispatcherEffect[]): void {
     if (this.shutdown !== undefined || this.restoring) return;
     while (true) {
-      const event = this.queues.peekNext((id) => !this.active.has(id));
+      const event = this.nextRestoredEvent() ?? this.queues.peekNext((id) => !this.active.has(id));
       if (event === undefined) return;
+      const restored = this.restoredTurns.get(event.eventId);
+      if (restored !== undefined) {
+        this.restoredTurns.delete(event.eventId);
+        this.queues.markStarted(event.eventId);
+        const active = this.newTurn(event, restored.turn);
+        active.interruption = 'restart';
+        this.active.set(event.conversationId, active);
+        this.finish(active, restored.outcome, effects, restored.preserveOutcome);
+        continue;
+      }
       const turn = { conversationId: event.conversationId, operationId: event.operationId, generation: ++this.generation };
       this.active.set(event.conversationId, this.newTurn(event, turn));
       this.queues.markStarted(event.eventId);
-      effects.push(effect(async () => { await this.dependencies.conversations.begin(turn); await this.dependencies.store.markStarted(event.eventId, turn); }, (result) => ({ kind: 'start_saved', turn, result })));
+      effects.push(effect(async () => { await this.dependencies.conversations.begin(turn, event.event); await this.dependencies.store.markStarted(event.eventId, turn); }, (result) => ({ kind: 'start_saved', turn, result })));
     }
+  }
+
+  private nextRestoredEvent(): AcceptedEvent | undefined {
+    const candidates: AcceptedEvent[] = [];
+    for (const conversationId of this.restoringConversations) {
+      if (this.active.has(conversationId)) continue;
+      const pending = [...this.queues.pending(conversationId)].sort((left, right) => left.acceptedSequence - right.acceptedSequence);
+      const next = pending.find((event) => this.restoredTurns.has(event.eventId));
+      if (next === undefined) {
+        this.restoringConversations.delete(conversationId);
+        continue;
+      }
+      candidates.push(next);
+    }
+    return candidates.sort((left, right) => left.acceptedSequence - right.acceptedSequence)[0];
   }
 
   private startCompleted(notice: Extract<DispatcherNotice, { kind: 'start_saved' | 'turn_state_read' | 'process_started' }>, effects: DispatcherEffect[]): void {
@@ -502,7 +599,12 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     const id = ++this.nextId;
     active.requests.set(id, response);
     const requestSignal = AbortSignal.any([signal, active.abort.signal, active.requestAbort.signal]);
-    const context = event.kind === 'manager_result' && request.kind === 'notify_director' ? [event] as const
+    const context = (request.kind === 'handoff_director_goal' || request.kind === 'approve_goal_revision')
+      && event.kind === 'human_command' && event.command.kind === 'approve_summary'
+      ? [{ kind: 'human_approval', proposalId: event.command.proposalId, revision: event.command.revision,
+        ...(request.kind === 'approve_goal_revision' ? { occurredAt: active.event.occurredAt } : {}),
+        ...(request.kind === 'handoff_director_goal' && event.command.createIssue === true ? { createIssue: true as const } : {}) }] as const
+      : event.kind === 'manager_result' && request.kind === 'notify_director' ? [event] as const
       : request.kind === 'accept_director_message' && request.origin === 'human' && isDirectorHumanInstruction(active.event)
         ? [{ kind: 'human_instruction', occurredAt: active.event.occurredAt }] as const : [];
     effects.push(effect(() => this.dependencies.stateRequests.handle(turn, request, requestSignal, ...context),
@@ -511,8 +613,13 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
 
   private finish(active: ActiveTurn, outcome: TurnOutcome, effects: DispatcherEffect[], preserveOutcome = false): void {
     const event = active.event.event;
+    if (active.directorNotificationSaved && active.event.lane === 'other' && event.kind !== 'manager_result'
+      && outcome.kind === 'completed' && outcome.result.kind === 'reply' && outcome.result.message === '') {
+      outcome = { ...outcome, result: { kind: 'notice', message: '' } };
+    }
     if (!preserveOutcome && outcome.kind === 'interrupted' && active.event.lane === 'other'
-      && (active.interruption === 'shutdown' || active.interruption === 'restart')) {
+      && (active.interruption === 'shutdown' || active.interruption === 'restart')
+      && !(event.kind === 'director_message' && event.registration !== undefined)) {
       outcome = { kind: 'deferred' };
     }
     if (!preserveOutcome && outcome.kind === 'interrupted' && outcome.change?.interruptedMessage === undefined
@@ -560,6 +667,7 @@ export class DaemonDispatcher implements DaemonIngress, DaemonBus {
     const { attempt } = notice;
     switch (notice.kind) {
       case 'result_saved':
+        active.resultDeliveryStarted = true;
         effects.push(effect(async () => {
           await this.dependencies.conversations.apply(result);
           await this.publishManagerResult(result);

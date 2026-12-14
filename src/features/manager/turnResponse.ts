@@ -1,28 +1,36 @@
 import { z } from 'zod/v4';
-import { GoalSummarySchema } from '../../infra/goals/schema.js';
+import { GoalSummaryInputSchema, GoalSummarySchema } from '../../infra/goals/schema.js';
 import type { ProviderType } from '../../infra/providers/index.js';
 import { toDisplayText } from '../tui/displayText.js';
 import { toManagerOutputSchema, toStrictManagerOutputSchema } from './outputSchema.js';
 import type { AgentResponse } from '../../core/models/response.js';
 
-const summarySchema = GoalSummarySchema.extend({ repositoryDirectory: z.string().min(1).optional() })
-  .refine((summary) => [
+const repositoryDirectory = z.string().min(1).optional();
+const storedSummary = GoalSummarySchema.extend({ repositoryDirectory });
+function hasSafeSummaryDisplay(summary: z.infer<typeof storedSummary>): boolean {
+  return [
     summary.objective, ...summary.outOfScope, ...summary.acceptanceCriteria, ...summary.constraints,
-    ...Object.values(summary.specifications ?? {}),
-    ...(summary.repositoryDirectory === undefined ? [] : [summary.repositoryDirectory]),
-    ...(summary.startBranch === undefined ? [] : [summary.startBranch]),
-    ...(summary.integrationBranch === undefined ? [] : [summary.integrationBranch]),
-  ].every((value) => toDisplayText(value) === value), 'Summary contains unsafe display characters');
-const responseSchema = z.object({ message: z.string().min(1), summary: summarySchema.nullable() }).strict();
+    summary.specifications?.gherkin, summary.specifications?.quint, summary.specifications?.alloy,
+    summary.title, summary.repositoryDirectory, summary.startBranch, summary.integrationBranch,
+  ].every((value) => value === undefined || toDisplayText(value) === value);
+}
+const summarySchema = storedSummary.refine(hasSafeSummaryDisplay, 'Summary contains unsafe display characters');
+const inputSummarySchema = GoalSummaryInputSchema.extend({ repositoryDirectory })
+  .refine(hasSafeSummaryDisplay, 'Summary contains unsafe display characters');
+const responseSchema = z.object({ message: z.string().min(1), summary: inputSummarySchema.nullable() }).strict();
 
 export function validateManagerSummary(value: unknown) {
   return summarySchema.parse(value);
+}
+export function validateManagerProposal(value: unknown) {
+  return inputSummarySchema.parse(value);
 }
 export const managerOutputSchema = toManagerOutputSchema(responseSchema);
 const codexOutputSchema = toStrictManagerOutputSchema(z.object({
   message: z.string(),
   summary: z.object({
     repositoryDirectory: z.string().nullable(),
+    title: z.string().nullable(),
     objective: z.string(),
     outOfScope: z.array(z.string()),
     acceptanceCriteria: z.array(z.string()),
@@ -43,10 +51,11 @@ const codexResponseSchema = responseSchema.extend({
       summary.specifications = Object.fromEntries(Object.entries(summary.specifications).filter(([, text]) => text !== null));
     }
     if (summary.repositoryDirectory === null) delete summary.repositoryDirectory;
+    if (summary.title === null) delete summary.title;
     if (summary.startBranch === null) delete summary.startBranch;
     if (summary.integrationBranch === null) delete summary.integrationBranch;
     return summary;
-  }, summarySchema.nullable()),
+  }, inputSummarySchema.nullable()),
 });
 
 export function getManagerOutputSchema(providerType: ProviderType): Record<string, unknown> {

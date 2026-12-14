@@ -48,6 +48,7 @@ import { getWorkflowReference, workflowEntriesMatch } from '../workflow-referenc
 import type { WorkflowCallChildEngine } from '../types.js';
 import type { StructuredOutputNormalizerRegistry } from './structured-output-normalizer.js';
 import { runQualityGates } from '../quality-gates/qualityGateRunner.js';
+import { MachineCheckAttemptTracker } from '../machine-checks/attempts.js';
 import { createTaskReviewScopeResolver } from '../review-scope.js';
 import { matchesResumeStackPrefix, requireWorkflowResumeStackSnapshot } from '../run/resume-point.js';
 import {
@@ -159,6 +160,8 @@ export function createSharedRuntime(
   return {
     startedAtMs: resumePoint ? now - resumePoint.elapsed_ms : now,
     maxSteps,
+    machineCheckAttempts: new MachineCheckAttemptTracker(),
+    machineCheckEvidence: [],
     dynamicParallelSelectionStore: new DynamicParallelSelectionStore(new Map()),
     dynamicFacetSelectionStore: new DynamicFacetSelectionStore(new Map()),
     workflowCallInvocationEvidence: restoreWorkflowCallInvocationEvidence(resumePoint),
@@ -363,6 +366,7 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
   const stepExecutor = new StepExecutor({
     goalSpecificationPaths: params.options.goalSpecificationPaths,
     knowledgeContext: params.options.knowledgeContext,
+    stagedQuintReplay: params.options.stagedQuintReplay,
     reportReferenceObserver: {
       resolved: (step, currentStep, reports) => {
         params.emitEvent('report:resolved', {
@@ -412,6 +416,8 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     getRetryNote: () => params.options.retryNote,
     getPrContext: () => params.options.prContext,
     getReviewScope,
+    machineCheckAttempts: params.sharedRuntime.machineCheckAttempts,
+    machineCheckEvidence: params.sharedRuntime.machineCheckEvidence ??= [],
     getObservabilityRunId: () => params.options.observabilityRunId,
     observabilityEnabled: () => params.options.observability?.enabled === true,
     sanitizeObservabilityText: params.options.sanitizeObservabilityText,
@@ -461,6 +467,15 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     createEngine: params.createEngine,
   });
 
+  const buildParallelSubStepReportIdentity = (subStep: WorkflowStep, parallelParentStepName: string): string => (
+    buildWorkflowStepParticipationIdentity(
+      getWorkflowReference(params.config),
+      subStep.name,
+      params.resumeStackPrefix,
+      parallelParentStepName,
+    )
+  );
+
   const dynamicParallelSelector = new DynamicParallelSelectorCoordinator({
     engineOptions: params.options,
     getWorkflowMeta: (step) => optionsBuilder.buildWorkflowMeta(step),
@@ -507,6 +522,10 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     getAbortSignal: stepAbortSignalContext.getAbortSignal,
     runWithoutInactivityTimeout: stepAbortSignalContext.runWithoutInactivityTimeout,
     getCwd: params.getCwd,
+    getReviewScope,
+    machineCheckAttempts: params.sharedRuntime.machineCheckAttempts,
+    machineCheckEvidence: params.sharedRuntime.machineCheckEvidence ??= [],
+    getRunPaths: params.getRunPaths,
     dynamicParallelSelector,
     getWorkflowName: () => params.config.name,
     getTask: () => params.task,
@@ -521,18 +540,34 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
       const reportNames = getReportFiles(subStep.outputContracts);
       if (reportNames.length === 0) return undefined;
       return params.sharedRuntime.reportExecutions!.begin(
-        buildWorkflowStepParticipationIdentity(
-          getWorkflowReference(params.config),
-          subStep.name,
-          params.resumeStackPrefix,
-          parallelParentStepName,
-        ),
+        buildParallelSubStepReportIdentity(subStep, parallelParentStepName),
         subStep.name,
         params.runPaths.reportsAbs,
         reportNames,
       );
     },
     finishReportExecution: (id, completed) => params.sharedRuntime.reportExecutions!.finish(id, completed),
+    carryReportsIntoActiveExecution: (subStep, parallelParentStepName, reportNames) => {
+      const reportExecutions = params.sharedRuntime.reportExecutions!;
+      const identity = buildParallelSubStepReportIdentity(subStep, parallelParentStepName);
+      for (const reportName of reportNames) {
+        const report = reportExecutions.current(identity, reportName);
+        if (report === undefined) {
+          throw new Error(`Reused parallel sub-step "${subStep.name}" has no report execution for "${reportName}"`);
+        }
+        reportExecutions.capture(params.runPaths.reportsAbs, reportName, report.content);
+      }
+    },
+    carryWorkflowCallReportsIntoActiveExecution: (subStep, parallelParentStepName) => {
+      params.sharedRuntime.reportExecutions!.carryWorkflowCallReports(
+        buildWorkflowStepParticipationIdentity(
+          getWorkflowReference(params.config),
+          parallelParentStepName,
+          params.resumeStackPrefix,
+        ),
+        subStep.name,
+      );
+    },
     claimStepOccurrence: params.claimStepOccurrence,
     updateMaxSteps: params.updateMaxSteps,
     setActiveResumePoint: (step, iteration, occurrence) => params.setActiveResumePoint(
@@ -580,6 +615,9 @@ export function createWorkflowEngineServices(params: WorkflowEngineSetupParams):
     companionFixPolicy,
     getAbortSignal: stepAbortSignalContext.getAbortSignal,
     getCwd: params.getCwd,
+    getReviewScope,
+    machineCheckAttempts: params.sharedRuntime.machineCheckAttempts,
+    machineCheckEvidence: params.sharedRuntime.machineCheckEvidence ??= [],
     getTask: () => params.task,
     getState: () => params.state,
     getWorkflowName: () => params.config.name,
