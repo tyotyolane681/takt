@@ -25,6 +25,8 @@ import { TaskRecordSchema } from '../infra/task/schema.js';
 import { RemoteAssignmentSchema, executionIdentity } from '../core/worker-pool/remoteProtocol.js';
 import { RemoteTaskLifecycle } from '../infra/task/remoteTaskLifecycle.js';
 import { TaskStore } from '../infra/task/store.js';
+import { GoalStore } from '../infra/goals/store.js';
+import { goalAgreement } from '../infra/goals/revision.js';
 import { LiveInterventionFileStore } from '../infra/workflow/live-intervention-store.js';
 import * as spawn from '../shared/utils/spawn.js';
 import { setExecutionSecrets } from '../shared/utils/execution-secrets.js';
@@ -32,6 +34,8 @@ import { StepExecutor, type StepExecutorDeps } from '../core/workflow/engine/Ste
 import { buildRunPaths } from '../core/workflow/run/run-paths.js';
 import { createInitialState } from '../core/workflow/engine/state-manager.js';
 import { writeReportFile } from '../core/workflow/report-writer.js';
+import { stageGoalSpecificationsForExecution } from '../features/tasks/execute/goalSpecificationContext.js';
+import { goalRecord } from './helpers/goal-fixtures.js';
 
 const sourceReadProbe = vi.hoisted(() => ({ paths: new Set<string>(), bytesRead: 0 }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -110,6 +114,7 @@ it.each([
   { type: 'http', url: 'https://example.test/mcp', headers: { 'X-Key': '${env:MCP_ACCESS}:literal-token' } },
 ])('rejects fixed MCP credentials before creating input files: %j', async (server) => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   rmSync(join(f.directory, 'input-manifest.json'));
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
@@ -119,7 +124,7 @@ it.each([
   let diagnostic = '';
   try {
     prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work',
-      workflow: 'root', created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
+      workflow: 'root', goal_id: goal.id, created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   } catch (error) { diagnostic = String(error); }
   expect(diagnostic).toMatch(/MCP/);
   expect(diagnostic).not.toContain('literal-token');
@@ -134,6 +139,7 @@ it.each([
 
 it('transfers unexpanded MCP references and resolves only worker credentials, including header reference metadata', async () => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
   writeFileSync(join(f.cwd, '.takt/workflows/root.yaml'), 'name: root\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n');
@@ -151,7 +157,7 @@ it('transfers unexpanded MCP references and resolves only worker credentials, in
   vi.stubEnv('MCP_TOKEN', 'daemon-secret'); vi.stubEnv('DD_ACCESS_TOKEN', 'daemon-header-secret');
   writeFileSync(join(f.cwd, '.takt/runtime.yaml'), JSON.stringify({ version: 1, mcp: { servers } }));
   invalidateGlobalConfigCache();
-  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root',
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root', goal_id: goal.id,
     created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   const chunk = Buffer.from(await f.store.inputChunk('execution.json', 0), 'base64').toString();
   expect(chunk).not.toContain('daemon-secret'); expect(chunk).not.toContain('daemon-header-secret');
@@ -186,12 +192,13 @@ it('transfers unexpanded MCP references and resolves only worker credentials, in
 
 it.each([{}, { path: '/daemon/opencode' }])('transfers daemon OpenCode selection without probing the CLI: %j', async (openCode) => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
   writeFileSync(join(f.cwd, '.takt/workflows/root.yaml'), 'name: root\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n');
   vi.stubEnv('TAKT_OPENCODE_PATH', 'path' in openCode ? openCode.path : undefined);
   invalidateGlobalConfigCache();
-  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root',
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root', goal_id: goal.id,
     created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   const input = RemoteExecutionInputSchema.parse(JSON.parse(Buffer.from(await f.store.inputChunk('execution.json', 0), 'base64').toString()));
   expect(input).toMatchObject({ openCode });
@@ -215,12 +222,13 @@ it.each(executionLimitCases.flatMap(([field, variable, value]) => [
   { field, variable, value }, { field, variable, value: undefined },
 ]))('transfers daemon OpenCode execution setting $field=$value', async ({ field, variable, value }) => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
   writeFileSync(join(f.cwd, '.takt/workflows/root.yaml'), 'name: root\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n');
   vi.stubEnv(variable, value);
   invalidateGlobalConfigCache();
-  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root',
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root', goal_id: goal.id,
     created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   const input = RemoteExecutionInputSchema.parse(JSON.parse(Buffer.from(await f.store.inputChunk('execution.json', 0), 'base64').toString()));
   expect(Reflect.get(input.openCode, field)).toBe(value);
@@ -233,6 +241,7 @@ it.each([
   { name: 'Authorization', header: '${MCP_SCHEME} ${env:MCP_ACCESS}', scheme: 'Bearer' },
 ])('transfers authentication scheme references and preserves provider-specific results: %j', async ({ name, header, scheme }) => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
   writeFileSync(join(f.cwd, '.takt/workflows/root.yaml'), 'name: root\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n');
@@ -244,7 +253,7 @@ it.each([
   vi.stubEnv('MCP_ACCESS', 'daemon-secret');
   writeFileSync(join(f.cwd, '.takt/runtime.yaml'), JSON.stringify({ version: 1, mcp: { servers } }));
   invalidateGlobalConfigCache();
-  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root',
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root', goal_id: goal.id,
     created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   const chunk = Buffer.from(await f.store.inputChunk('execution.json', 0), 'base64').toString();
   const input = RemoteExecutionInputSchema.parse(JSON.parse(chunk));
@@ -312,6 +321,7 @@ it.each([
   { name: 'X-Key', value: '${env:MCP_HEADER_ACCESS}:${env:MCP_HEADER_KEY}', variables: ['MCP_HEADER_ACCESS', 'MCP_HEADER_KEY'], delimiter: ':' },
 ])('transfers credential header references without changing their positions: %j', async ({ name, value, variables, delimiter }) => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
   writeFileSync(join(f.cwd, '.takt/workflows/root.yaml'), 'name: root\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n');
@@ -322,7 +332,7 @@ it.each([
   for (const variable of variables) vi.stubEnv(variable, `daemon-secret-${variable}`);
   writeFileSync(join(f.cwd, '.takt/runtime.yaml'), JSON.stringify({ version: 1, mcp: { servers } }));
   invalidateGlobalConfigCache();
-  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root',
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'work', workflow: 'root', goal_id: goal.id,
     created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   const chunk = Buffer.from(await f.store.inputChunk('execution.json', 0), 'base64').toString();
   expect(chunk).not.toContain('daemon-secret');
@@ -389,6 +399,52 @@ function fixture() {
   const destination = join(cwd, '.takt/runs/test-run');
   return { cwd, executionId, directory, source, destination, store: new RemoteExecutionStore(cwd, executionId) };
 }
+
+async function createTestGoal(cwd: string) {
+  const goal = goalRecord();
+  await new GoalStore(cwd).create(goal);
+  return goal;
+}
+
+it('transfers and stages the complete goal agreement for a remote task', async () => {
+  const f = fixture();
+  const goal = { ...goalRecord(), specifications: { gherkin: 'Feature: Remote agreement', quint: 'module remote {}', alloy: 'sig Remote {}' } };
+  await new GoalStore(f.cwd).create(goal);
+  mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
+  writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\n');
+  writeFileSync(join(f.cwd, '.takt/workflows/root.yaml'), 'name: root\nsteps:\n  - name: work\n    instruction: Work\n    rules:\n      - condition: when(true)\n        next: COMPLETE\n');
+  invalidateGlobalConfigCache();
+
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', content: 'Work from task body',
+    workflow: 'root', goal_id: goal.id, created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
+  const input = RemoteExecutionInputSchema.parse(JSON.parse(Buffer.from(await f.store.inputChunk('execution.json', 0), 'base64').toString()));
+  const agreementSnapshot = input.goalAgreementSnapshot;
+  if (agreementSnapshot === undefined) throw new Error('Expected the remote goal agreement snapshot');
+  expect(input.taskConfig.goal_id).toBe(goal.id);
+  expect(input.goalSpecifications).toEqual(goal.specifications);
+  expect(agreementSnapshot).toEqual({ goalId: goal.id, acceptanceCriteriaVersion: goal.acceptanceCriteriaVersion,
+    agreement: goalAgreement(goal) });
+
+  const controlDirectory = join(f.cwd, 'remote-control');
+  const remotePaths = buildRunPaths(controlDirectory, input.runSlug);
+  stageGoalSpecificationsForExecution(controlDirectory, agreementSnapshot.goalId, remotePaths,
+    input.goalSpecifications, agreementSnapshot);
+  expect(JSON.parse(readFileSync(join(remotePaths.contextTaskAbs, 'goal-agreement.json'), 'utf8')))
+    .toEqual({ goalId: goal.id, acceptanceCriteriaVersion: goal.acceptanceCriteriaVersion, ...goalAgreement(goal) });
+  expect(readFileSync(join(remotePaths.contextTaskAbs, 'specifications', 'gherkin.feature'), 'utf8'))
+    .toBe(goal.specifications.gherkin);
+
+  const agreementWithoutSpecifications = { objective: agreementSnapshot.agreement.objective,
+    outOfScope: agreementSnapshot.agreement.outOfScope, acceptanceCriteria: agreementSnapshot.agreement.acceptanceCriteria,
+    constraints: agreementSnapshot.agreement.constraints };
+  const noSpecificationsSnapshot = { ...agreementSnapshot, agreement: agreementWithoutSpecifications };
+  const noSpecificationsPaths = buildRunPaths(controlDirectory, `${input.runSlug}-without-specifications`);
+  stageGoalSpecificationsForExecution(controlDirectory, goal.id, noSpecificationsPaths, undefined, noSpecificationsSnapshot);
+  expect(JSON.parse(readFileSync(join(noSpecificationsPaths.contextTaskAbs, 'goal-agreement.json'), 'utf8')))
+    .toEqual({ goalId: goal.id, acceptanceCriteriaVersion: goal.acceptanceCriteriaVersion, ...agreementWithoutSpecifications });
+  expect(existsSync(join(noSpecificationsPaths.contextTaskAbs, 'specifications'))).toBe(false);
+});
+
 function record(sequence: number, data: string, extra: Partial<RemoteRecord> = {}): RemoteRecord {
   return { sequence, runSlug: 'test-run', path: 'logs/session.jsonl', offset: 0, mode: 'append', final: true,
     data: Buffer.from(data).toString('base64'), sha256: createHash('sha256').update(data).digest('hex'), ...extra };
@@ -420,6 +476,32 @@ it('continues the same sender after a lost acknowledgement without duplicating t
   resume(); expect(await continuing).toBe(2);
   expect(received).toEqual([1, 2, 2]);
   expect(readFileSync(join(f.destination, 'logs/session.jsonl'), 'utf8')).toBe('first\nsecond\n');
+});
+
+it('replicates an inherited report only after the staged directory is published', async () => {
+  const f = fixture();
+  const staged = join(f.source, '.reports-inherit-tmp-123-prepared');
+  mkdirSync(staged);
+  writeFileSync(join(staged, 'phase-2.md'), 'Inherited content');
+  const publicReport = 'reports/.reports-inherit-tmp-example.md';
+  writeFileSync(join(staged, '.reports-inherit-tmp-example.md'), 'Public report');
+  const records: RemoteRecord[] = [];
+  const sender = new RemoteRunSender(f.source, 'test-run', { async request(command) {
+    if (command.kind !== 'record') throw new Error('Unexpected request');
+    records.push(command.record);
+    return { kind: 'record', acknowledgedSequence: await f.store.receiveRecord(command.record) };
+  } });
+
+  expect(await sender.flush()).toBe(0);
+  expect(records).toEqual([]);
+  renameSync(staged, join(f.source, 'reports'));
+  expect(await sender.flush()).toBe(2);
+  expect(records).toEqual(expect.arrayContaining([
+    expect.objectContaining({ path: 'reports/phase-2.md', final: true }),
+    expect.objectContaining({ path: publicReport, final: true }),
+  ]));
+  expect(readFileSync(join(f.destination, 'reports/phase-2.md'), 'utf8')).toBe('Inherited content');
+  expect(readFileSync(join(f.destination, publicReport), 'utf8')).toBe('Public report');
 });
 
 it('reads only new log bytes and replaces a growing report', async () => {
@@ -629,6 +711,7 @@ it('transfers report versions through three nested workflow namespaces', async (
 
 it('prepares daemon settings, a child workflow and binary attachments without forwarding credentials or dropping empty directories', async () => {
   const f = fixture();
+  const goal = await createTestGoal(f.cwd);
   mkdirSync(join(f.cwd, '.takt/workflows'), { recursive: true });
   mkdirSync(join(f.cwd, '.takt/tasks/input/attachments/empty'), { recursive: true });
   writeFileSync(join(getGlobalConfigDir(), 'config.yaml'), 'provider: mock\nopenai_api_key: daemon-secret\n');
@@ -638,7 +721,7 @@ it('prepares daemon settings, a child workflow and binary attachments without fo
   writeFileSync(join(f.cwd, '.takt/tasks/input/order.md'), '# Daemon order\nRead `attachments/input.bin`.\n');
   const data = Buffer.from([0, 255, 128, 10]); writeFileSync(join(f.cwd, '.takt/tasks/input/attachments/input.bin'), data);
   invalidateGlobalConfigCache();
-  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', task_dir: '.takt/tasks/input',
+  prepareRemoteExecutionInput(f.cwd, TaskRecordSchema.parse({ name: 'T', status: 'pending', task_dir: '.takt/tasks/input', goal_id: goal.id,
     workflow: 'root', created_at: new Date().toISOString(), started_at: null, completed_at: null }), f.executionId);
   const manifest = await f.store.inputManifest();
   expect(manifest.directories.some((path) => path.endsWith('/attachments/empty'))).toBe(true);
@@ -740,6 +823,106 @@ it('classifies raw child authentication errors before redacting the network resu
   }
 });
 
+it('preserves a multibyte child stderr character split across chunk boundaries', async () => {
+  vi.spyOn(spawn, 'spawnManagedProcess').mockImplementation(() => {
+    const child = Object.assign(new EventEmitter(), {
+      connected: true,
+      stderr: new EventEmitter(),
+      send(message: { kind: string }) {
+        queueMicrotask(() => {
+          if (message.kind === 'start') {
+            const detail = 'fatal: ファイルを書く\n';
+            const bytes = Buffer.from(detail, 'utf8');
+            const index = bytes.indexOf(Buffer.from('書', 'utf8'));
+            child.stderr.emit('data', bytes.subarray(0, index + 1));
+            child.stderr.emit('data', bytes.subarray(index + 1));
+            child.stderr.emit('end');
+            child.emit('exit', 1, null);
+            child.emit('close', 1, null);
+          } else if (message.kind === 'stop') {
+            child.connected = false;
+          }
+        });
+      },
+      kill: vi.fn(),
+    });
+    return { child, terminate: vi.fn().mockResolvedValue(undefined) } as unknown as ReturnType<typeof spawn.spawnManagedProcess>;
+  });
+  const f = fixture();
+  directories.push(join(getGlobalConfigDir(), 'worker-executions', f.executionId));
+  const assignment = RemoteAssignmentSchema.parse({ workerId: 'w1', workerName: 'w1', registrationGeneration: randomUUID(),
+    projectId: f.cwd, taskName: 'T', executionId: f.executionId, assignmentGeneration: 1, requestId: 'claim',
+    originalSha: 'a'.repeat(40), origin: '/unused-origin', branch: 'result', leaseExpiresAt: Date.now() + 60_000,
+    lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation: null, retryReservation: false });
+  const bytes = Buffer.from(JSON.stringify({ version: 1, runSlug: `remote-${f.executionId}`, task: 'Work',
+    taskConfig: { workflow: 'root' }, hasTaskSpec: false, openCode: {}, project: {}, global: {}, projectTrace: {}, globalTrace: {},
+    runtime: { profileOrigins: [], assignmentOrigins: {} } }));
+  const port: RemoteExecutionPort = { async request(command) {
+    if (command.kind === 'credentials') return { kind: 'credentials', environment: {} };
+    if (command.kind === 'input-manifest') return { kind: 'input-manifest', manifest: { version: 1,
+      runSlug: `remote-${f.executionId}`, directories: [], files: [{ path: 'execution.json', size: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex') }] } };
+    if (command.kind === 'input-chunk') return { kind: 'input-chunk', data: bytes.toString('base64') };
+    if (command.kind === 'controls') return { kind: 'controls', controls: [] };
+    throw new Error('Unexpected execution command');
+  } };
+
+  await expect(createRemoteTaskExecutor({}).execute(assignment, new AbortController().signal, port))
+    .rejects.toThrow('ファイルを書く');
+});
+
+it('uses only stderr decoded before exit in the exit error without flushing a split character', async () => {
+  vi.spyOn(spawn, 'spawnManagedProcess').mockImplementation(() => {
+    const child = Object.assign(new EventEmitter(), {
+      connected: true,
+      stderr: new EventEmitter(),
+      send(message: { kind: string }) {
+        queueMicrotask(() => {
+          if (message.kind === 'start') {
+            const detail = 'fatal: ファイルを書く\n';
+            const bytes = Buffer.from(detail, 'utf8');
+            const index = bytes.indexOf(Buffer.from('書', 'utf8'));
+            child.stderr.emit('data', bytes.subarray(0, index + 1));
+            child.emit('exit', 1, null);
+            child.stderr.emit('data', bytes.subarray(index + 1));
+            child.stderr.emit('end');
+            child.emit('close', 1, null);
+          } else if (message.kind === 'stop') {
+            child.connected = false;
+          }
+        });
+      },
+      kill: vi.fn(),
+    });
+    return { child, terminate: vi.fn().mockResolvedValue(undefined) } as unknown as ReturnType<typeof spawn.spawnManagedProcess>;
+  });
+  const f = fixture();
+  directories.push(join(getGlobalConfigDir(), 'worker-executions', f.executionId));
+  const assignment = RemoteAssignmentSchema.parse({ workerId: 'w1', workerName: 'w1', registrationGeneration: randomUUID(),
+    projectId: f.cwd, taskName: 'T', executionId: f.executionId, assignmentGeneration: 1, requestId: 'claim',
+    originalSha: 'a'.repeat(40), origin: '/unused-origin', branch: 'result', leaseExpiresAt: Date.now() + 60_000,
+    lastAcknowledgedLogSequence: 0, controlSequence: 0, workLocation: null, retryReservation: false });
+  const bytes = Buffer.from(JSON.stringify({ version: 1, runSlug: `remote-${f.executionId}`, task: 'Work',
+    taskConfig: { workflow: 'root' }, hasTaskSpec: false, openCode: {}, project: {}, global: {}, projectTrace: {}, globalTrace: {},
+    runtime: { profileOrigins: [], assignmentOrigins: {} } }));
+  const port: RemoteExecutionPort = { async request(command) {
+    if (command.kind === 'credentials') return { kind: 'credentials', environment: {} };
+    if (command.kind === 'input-manifest') return { kind: 'input-manifest', manifest: { version: 1,
+      runSlug: `remote-${f.executionId}`, directories: [], files: [{ path: 'execution.json', size: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex') }] } };
+    if (command.kind === 'input-chunk') return { kind: 'input-chunk', data: bytes.toString('base64') };
+    if (command.kind === 'controls') return { kind: 'controls', controls: [] };
+    throw new Error('Unexpected execution command');
+  } };
+
+  const execution = createRemoteTaskExecutor({}).execute(assignment, new AbortController().signal, port);
+  const error = await execution.then(() => undefined, (reason: unknown) => reason);
+
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toContain('fatal: ファイルを');
+  expect((error as Error).message).not.toContain('\uFFFD');
+});
+
 it('inspects and removes only the assignment workspace, including its nested retry attempts', async () => {
   const f = fixture();
   const assignment = RemoteAssignmentSchema.parse({ workerId: 'w1', workerName: 'w1', registrationGeneration: randomUUID(),
@@ -783,7 +966,7 @@ function runningRemoteTask(f: ReturnType<typeof fixture>) {
   store.update(() => ({ tasks: [TaskRecordSchema.parse({ name: 'T', content: 'work', status: 'running',
     created_at: new Date().toISOString(), started_at: new Date().toISOString(), completed_at: null,
     remote_assignment: assignment, execution_id: f.executionId, run_slug: 'test-run' })] }));
-  return { lifecycle: new RemoteTaskLifecycle(f.cwd, store, vi.fn()), tasksPath: store.getTasksFilePath(),
+  return { lifecycle: new RemoteTaskLifecycle(f.cwd, store, vi.fn(() => 1), (push) => push()), tasksPath: store.getTasksFilePath(),
     execution: { kind: 'execution' as const, assignment: executionIdentity(assignment), now: Date.now() } };
 }
 
@@ -792,15 +975,15 @@ it('acknowledges records and delivers controls without replacing the tasks file'
   const { lifecycle, tasksPath, execution } = runningRemoteTask(f);
   const tasksInode = statSync(tasksPath).ino;
   const log = record(1, 'first\n');
-  expect(await lifecycle.request({ ...execution, command: { kind: 'record', record: log } }, 1))
+  expect(await lifecycle.request({ ...execution, command: { kind: 'record', record: log } }, () => 1))
     .toEqual({ kind: 'execution', response: { kind: 'record', acknowledgedSequence: 1 } });
   expect(statSync(tasksPath).ino).toBe(tasksInode);
 
   await new LiveInterventionFileStore(f.cwd, 'test-run').issue('first instruction');
-  expect(await lifecycle.request({ ...execution, command: { kind: 'controls', acknowledgedSequence: 0 } }, 1))
+  expect(await lifecycle.request({ ...execution, command: { kind: 'controls', acknowledgedSequence: 0 } }, () => 1))
     .toMatchObject({ kind: 'execution', response: { kind: 'controls', controls: [{ sequence: 1, content: 'first instruction' }] } });
   expect(statSync(tasksPath).ino).toBe(tasksInode);
-  expect(await lifecycle.request({ ...execution, command: { kind: 'controls', acknowledgedSequence: 1 } }, 1))
+  expect(await lifecycle.request({ ...execution, command: { kind: 'controls', acknowledgedSequence: 1 } }, () => 1))
     .toEqual({ kind: 'execution', response: { kind: 'controls', controls: [] } });
   expect(statSync(tasksPath).ino).toBe(tasksInode);
 });
@@ -812,10 +995,10 @@ it('records a remote delivery without overwriting a later pending daemon instruc
   await instructions.issue('first'); await instructions.issue('later pending instruction');
   const delivery = { ...execution,
     command: { kind: 'intervention-delivery' as const, instructionIds: [1], context: { mode: 'next_step' as const, step: 'work', phase: 1 as const } } };
-  expect(await lifecycle.request(delivery, 1)).toEqual({ kind: 'execution', response: { kind: 'intervention-delivery' } });
+  expect(await lifecycle.request(delivery, () => 1)).toEqual({ kind: 'execution', response: { kind: 'intervention-delivery' } });
   expect(instructions.read()).toMatchObject({ pending: 1, issuedTotal: 2, deliveredNextStep: 1,
     instructions: [{ instructionId: 1, state: 'deliveredNextStep' }, { instructionId: 2, content: 'later pending instruction', state: 'pending' }] });
-  await lifecycle.request(delivery, 1);
+  await lifecycle.request(delivery, () => 1);
   expect(instructions.read()).toMatchObject({ pending: 1, deliveredNextStep: 1 });
 });
 

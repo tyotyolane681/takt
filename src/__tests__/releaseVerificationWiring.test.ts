@@ -15,6 +15,7 @@ import { basename, dirname, join, relative } from 'node:path';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
 import { loadProjectConfig } from '../infra/config/project/projectConfig.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { JsonTestResults } from 'vitest/reporters';
@@ -100,6 +101,15 @@ function hasIntegrationFileName(filePath: string): boolean {
 
 const wiringTestPath = 'src/__tests__/releaseVerificationWiring.test.ts';
 
+// Windows env keys are case-insensitive and Node keeps the lexicographically first duplicate, so an inherited NPM_EXECPATH would shadow an overridden npm_execpath; set both.
+function withNpmExecutable(env: NodeJS.ProcessEnv, npmExecPath: string): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    npm_execpath: npmExecPath,
+    NPM_EXECPATH: npmExecPath,
+  };
+}
+
 function withChangedInputFixture(
   files: Record<string, string>,
   exercise: (fixture: {
@@ -161,14 +171,14 @@ if (reportArg !== undefined && !['empty', 'fail'].includes(mode)) {
       run(script, args = [], npmBehavior = 'pass') {
         const result = spawnSync(process.execPath, [join(process.cwd(), 'scripts', script), ...args], {
           cwd, encoding: 'utf8', timeout: 10_000,
-          env: { ...process.env, npm_execpath: npmExecPath, TAKT_FIXTURE_NPM_BEHAVIOR: npmBehavior },
+          env: withNpmExecutable({ ...process.env, TAKT_FIXTURE_NPM_BEHAVIOR: npmBehavior }, npmExecPath),
         });
         if (result.error !== undefined) throw result.error;
         return result;
       },
     });
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 }
 
@@ -222,13 +232,12 @@ if (command === process.env.TAKT_FAIL_COMMAND) {
     const result = spawnSync(process.execPath, [join(repositoryRoot, 'scripts/run-release-check.mjs')], {
       encoding: 'utf8',
       cwd: tempRoot,
-      env: {
+      env: withNpmExecutable({
         ...process.env,
         ...heavyItEnv,
-        npm_execpath: npmStubPath,
         TAKT_FAIL_COMMAND: failingCommand === undefined ? '' : failingCommand,
         TAKT_RELEASE_LOG: logPath,
-      },
+      }, npmStubPath),
       timeout: 10_000,
     });
     if (result.error !== undefined) {
@@ -238,7 +247,7 @@ if (command === process.env.TAKT_FAIL_COMMAND) {
     const log = readFileSync(releaseLogPath, 'utf8');
     return { commands, status: result.status, stdout: result.stdout, stderr: result.stderr, log };
   } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 }
 
@@ -296,13 +305,12 @@ writeFileSync(process.env.TAKT_PREPARATION_LOG, JSON.stringify(process.argv.slic
     ], {
       encoding: 'utf8',
       cwd,
-      env: {
+      env: withNpmExecutable({
         ...inheritedEnv,
         ...localHeavyItEnv,
         ...heavyItEnv,
-        npm_execpath: npmStub,
         TAKT_PREPARATION_LOG: preparationLog,
-      },
+      }, npmStub),
       timeout: 10_000,
     });
     if (result.error !== undefined) {
@@ -323,7 +331,7 @@ writeFileSync(process.env.TAKT_PREPARATION_LOG, JSON.stringify(process.argv.slic
       preparation: existsSync(preparationLog) ? readFileSync(preparationLog, 'utf8') : '',
     };
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
 }
 
@@ -679,6 +687,11 @@ describe('release verification wiring', () => {
     { check: 'lint', input: 'scripts/daemon-lint-rules.mjs', withBaseline: true },
     { check: 'build', input: 'src/shared/prompts/ja/perform_phase1_message.md', withBaseline: true },
     { check: 'lint', input: 'package-lock.json', withBaseline: false },
+    { check: 'build', input: 'web-ui/src/features/conversation/conversation.tsx', withBaseline: true },
+    { check: 'lint', input: 'web-ui/src/features/conversation/conversation.tsx', withBaseline: false },
+    { check: 'build', input: 'web-ui/public/markdown-view.js', withBaseline: true },
+    { check: 'lint', input: 'web-ui/public/markdown-view.js', withBaseline: true },
+    { check: 'build', input: 'web-ui/public/markdown-view.d.ts', withBaseline: true },
   ])('runs $check for the changed input $input', ({ check, input, withBaseline }) => {
     withChangedInputFixture({
       'docs/README.md': 'Baseline',
@@ -705,6 +718,11 @@ describe('release verification wiring', () => {
       input: 'vendor/faceted-prompting/package.json',
       original: '{"type":"module"}',
       updated: '{"type":"commonjs"}',
+    },
+    {
+      input: 'web-ui/public/api.js',
+      original: 'export function getSession() {}',
+      updated: 'export function getSession(signal) {}',
     },
   ])('builds without running lint when only $input changes', ({ input, original, updated }) => {
     withChangedInputFixture({ [input]: original }, ({ write, run }) => {
@@ -738,15 +756,15 @@ describe('release verification wiring', () => {
     });
   });
 
-  it('runs only the affected build and lint commands when manifest inputs change', () => {
+  it.each(['prebuild', 'build:director'])('runs only the affected build and lint commands when %s changes', (script) => {
     withChangedInputFixture({
-      'package.json': JSON.stringify({ scripts: { prebuild: 'npm run patch:dependencies' } }),
+      'package.json': JSON.stringify({ scripts: { [script]: 'node original-build.mjs' } }),
     }, ({ write, run }) => {
-      write('package.json', JSON.stringify({ scripts: { prebuild: 'node prepare-build.mjs' } }));
+      write('package.json', JSON.stringify({ scripts: { [script]: 'node prepare-build.mjs' } }));
       const build = run('check-changed-project.mjs', ['build']);
       expect(build.status, build.stderr).toBe(0);
       expect(readChangedInputRun(build.stdout)).toEqual({
-        record: expect.objectContaining({ packageChanges: ['scripts.prebuild'] }),
+        record: expect.objectContaining({ packageChanges: [`scripts.${script}`] }),
         invocation: ['run', 'build'],
       });
 
@@ -933,14 +951,15 @@ describe('release verification wiring', () => {
     ]);
   });
 
-  it('routes Epic filesystem storage to light IT and real Git lifecycle scenarios to heavy IT', () => {
+  it('routes Epic filesystem storage to light IT and locking and Git lifecycle scenarios to heavy IT', () => {
     const storage = 'src/__tests__/epic-storage.integration.test.ts';
+    const lock = 'src/__tests__/epic-lock.integration.test.ts';
     const lifecycle = 'src/__tests__/it-workspace-epics.test.ts';
     expect(lightIntegrationConfig.test?.include).toContain(storage);
     expect(heavyParallelIntegrationConfig.test?.exclude).toContain(storage);
-    expect(selectNpmTestRuns([storage, lifecycle])).toEqual([
+    expect(selectNpmTestRuns([storage, lock, lifecycle])).toEqual([
       { npmArgs: ['run', 'test:it:light', '--', storage] },
-      { npmArgs: ['run', 'test:it:heavy:parallel', '--ignore-scripts', '--', lifecycle] },
+      { npmArgs: ['run', 'test:it:heavy:parallel', '--ignore-scripts', '--', lock, lifecycle] },
     ]);
   });
 
@@ -955,6 +974,7 @@ describe('release verification wiring', () => {
 
     expect(listed.length).toBeGreaterThan(0);
     expect(listed).toContain('src/__tests__/epic-schema.test.ts');
+    expect(listed).toContain('src/__tests__/epic-lock.integration.test.ts');
     expect(listed).toContain('src/__tests__/epic-storage.integration.test.ts');
     expect(listed).toContain('src/__tests__/it-workspace-epics.test.ts');
     expect(listed).toContain('src/__tests__/initialization.test.ts');
@@ -974,6 +994,16 @@ describe('release verification wiring', () => {
     ) as { scripts: Record<string, string> };
     expect(packageJson.scripts['test:types']).toContain('tsconfig.tests.json');
     expect(packageJson.scripts.test).toContain('test:types');
+  });
+
+  it.each([
+    ['path boundary', ['canonical-path-boundary.test.ts', 'pathBoundary.test.ts']],
+    ['MCP path scope', ['mcp-path-scope.test.ts']],
+  ])('includes the %s regression suites in the test type check', (_area, files) => {
+    const configPath = fileURLToPath(new URL('../../tsconfig.tests.json', import.meta.url));
+    const { error, config } = ts.readConfigFile(configPath, ts.sys.readFile);
+    expect(error).toBeUndefined();
+    expect(config.include).toEqual(expect.arrayContaining(files.map((file) => `src/__tests__/${file}`)));
   });
 
   it.each(['new engine.WorkflowEngine(config)', 'engine.runAllTasks(tasks)'])(

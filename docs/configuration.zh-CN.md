@@ -189,12 +189,13 @@ assistant:
 | `language` | `"en"` \| `"ja"` | `"en"` | UI 语言 |
 | `director.slack.channel_id` | string | - | director 的 Slack 频道。仅限全局配置，参阅[通过 Slack 与 director 对话](#通过-slack-与-director-对话)。 |
 | `director.slack.allowed_user_ids` | string[] | - | 允许从 Slack 向 director 发言及操作其注册、询问按钮的用户。配置 `director.slack` 时必填；空数组表示不接受任何用户的发言或操作。 |
+| `manager.slack.allowed_user_ids` | string[] | - | 所有 manager 共用的全局 Slack 允许列表。未设置或为空时拒绝所有消息和按钮操作。`channel_id` 保留在仓库配置中。 |
 | `logging.level` | `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | 日志级别 |
 | `logging.trace` | boolean | `false` | 启用 trace 级日志 |
 | `logging.debug` | boolean | `false` | 启用 debug 日志（`debug.log` + `prompts.jsonl`） |
 | `logging.provider_events` | boolean | `false` | 持久化 provider stream event |
 | `logging.usage_events` | boolean | `false` | 持久化 usage event 日志 |
-| `provider` | `"claude"` \| `"claude-sdk"` \| `"claude-headless"` \| `"claude-terminal"` \| `"codex"` \| `"opencode"` \| `"deepseek-harness"` \| `"pi"` \| `"cursor"` \| `"copilot"` \| `"kiro"` \| `"devin"` \| `"mock"` | `"claude-sdk"` | 默认 AI provider（`claude` 是 `claude-sdk` 的别名，`claude-headless` 使用 headless CLI）；`deepseek-harness` 是官方 DeepSeek Harness TypeScript SDK/runtime `0.2.1-rc.5` |
+| `provider` | `"claude"` \| `"claude-sdk"` \| `"claude-headless"` \| `"claude-terminal"` \| `"codex"` \| `"opencode"` \| `"deepseek-harness"` \| `"pi"` \| `"cursor"` \| `"copilot"` \| `"kiro"` \| `"devin"` \| `"mock"` | `"claude-sdk"` | 默认 AI provider（`claude` 是 `claude-sdk` 的别名，`claude-headless` 使用 headless CLI）；`deepseek-harness` 是官方 DeepSeek Harness TypeScript SDK/runtime `0.3.0-rc.1` |
 | `model` | string | - | 默认 model 名称，原样传给 provider |
 | `branch_name_strategy` | `"romaji"` \| `"ai"` | `"romaji"` | 分支名生成策略 |
 | `prevent_sleep` | boolean | `false` | 阻止 macOS 空闲睡眠 |
@@ -203,7 +204,7 @@ assistant:
 | `concurrency` | number (1-10) | `1` | `takt run` / `takt watch` 并行任务数；也是 daemon 目标任务的项目级上限 |
 | `task_poll_interval_ms` | number (100-5000) | `500` | 新任务轮询间隔 (`takt run` / `takt watch`) |
 | `interactive_preview_steps` | number (0-10) | `3` | 交互模式中的 step 预览数 |
-| `assistant.formal_spec` | boolean \| `"Y/n"` \| `"y/N"` \| object | mode `"y/N"`，comments `true` | 添加 Alloy/Quint 指导，要求同时用两种记法表达。object 格式可独立设置 `mode`、`comments` 和 `model_check_timeout_seconds`；`comments: false` 仅移除自然语言含义注释指令，不减少形式规格数量、需求覆盖、语法或正确性指令。`model_check_timeout_seconds` 是 `/verify` 中 `quint verify` 与 Alloy Analyzer 的上限秒数（1～86,400 的整数，默认 900），`parse`/`typecheck`/`run` 的 60 秒不变。project 和 global 的 object 字段独立解析，project 优先。`true` 和 `false` 不提问；TTY 下 `"Y/n"`、`"y/N"` 每个会话提问一次并分别以 Yes、No 为默认值；非 TTY 不读取标准输入，直接采用默认答案。Gherkin 指导仅适用于开发和实现任务。 manager 也使用此设置且不会询问：`true`/`"Y/n"` 包含两种记法，`false`/`"y/N"` 则不包含。TUI 和 Slack 的 manager 对话也支持 `/verify`。 |
+| `assistant.formal_spec` | boolean \| `"Y/n"` \| `"y/N"` \| object | mode `"y/N"`，comments `true` | 添加 Alloy/Quint 指导，要求同时用两种记法表达。object 格式可独立设置 `mode`、`comments` 和 `model_check_timeout_seconds`；`comments: false` 仅移除自然语言含义注释指令，不减少形式规格数量、需求覆盖、语法或正确性指令。`model_check_timeout_seconds` 是 `/verify` 中 `quint verify` 与 Alloy Analyzer 的上限秒数（1～86,400 的整数，默认 900），`parse`/`typecheck`/`run` 的 60 秒不变。project 和 global 的 object 字段独立解析，project 优先。`true` 和 `false` 不提问；TTY 下 `"Y/n"`、`"y/N"` 每个会话提问一次并分别以 Yes、No 为默认值；非 TTY 不读取标准输入，直接采用默认答案。Gherkin 指导仅适用于开发和实现任务。 Manager 在 TUI 和 Slack 对话中执行 `/verify` 时，直接采用此设置的默认答案。要检查 Manager 或 Director 的注册提案，请选择 Verify with Quint。 |
 | `auto_requeue_max_attempts` | 非负整数 | `0` | 失败 workflow task 的自动 requeue 上限；`0` 禁用 (`takt run` / `takt watch`) |
 | `ignore_exceed` | boolean | `false` | 配置 `takt run` 和 `takt watch` 的迭代上限绕过 |
 | `sync_project_local_takt_on_retry` | boolean | `true` | 在选择重试位置或检查 SDK 之前，将根项目的 `.takt` 同步到现有 worktree。即使拒绝安装 SDK 或取消选择，已同步的文件也会保留。设为 `false` 时保留 worktree 中的副本。 |
@@ -280,6 +281,28 @@ jev:
 
 ## daemon worker pool
 
+### Manager 的 GitHub 账号
+
+`daemon.manager_github_accounts` 将 Manager ID 映射到 gh 用户名。通过 `takt_list_managers` 可查看 ID 和当前的 `githubAccount`。
+
+```yaml
+daemon:
+  manager_github_accounts:
+    manager-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: nrslib
+```
+
+请将键替换为实际的 Manager ID。
+
+`takt_add_manager` 的 `githubAccount: "nrslib"`、直接编辑配置文件，以及 Director 的 `takt_set_manager_github_account` 工具（`managerId`、`githubAccount`）使用同一存储。工具传入 `githubAccount: null` 或从映射中删除 ID 即可解除。workspace Manager 的所有仓库共用一个账号。
+
+修改和解除会作用于同一 daemon 后续执行的操作。未指定账号时，依次使用 daemon 的 `GH_TOKEN`、`GITHUB_TOKEN`；两者都未设置时，使用 gh keyring 当前选中的账号。指定后，TAKT 运行 `gh auth token --hostname github.com --user <name>`，只通过该操作的子进程环境传递令牌。获取失败会停止操作，不会切换到其他账号，并返回用户名及使用 `gh auth login --hostname github.com` 的处理方法。TAKT 不会代用户登录。
+
+指定账号后，执行环境还会将 github.com 的 SSH URL 转为 HTTPS，并通过 gh 的 credential helper 认证。已保存的 remote URL 保持不变。
+
+只保存用户名。令牌不会写入配置、仓库的 `.takt`、日志、通知或 `.takt/.runtime/env.sh`。此设置适用于 github.com 的本地执行；remote worker 的 `credentials.gh` 保持独立。
+
+### Worker 配置
+
 `daemon` 仅用于全局 `~/.takt/config.yaml`。指定 `TAKT_CONFIG_DIR` 时，使用该目录中的 `config.yaml`，不要放入项目配置。部署步骤见 [worker pool 指南](./worker-pool.zh-CN.md)。
 
 ```yaml
@@ -325,6 +348,8 @@ daemon:
 | `cursor` | `CURSOR_API_KEY` |
 
 分发值覆盖每个任务子进程的环境，并应用于对应的 TAKT provider 认证配置。明确分发的值优先于 worker 的既有认证，未分发的项目使用 worker 的既有认证。不修改 worker 本身或其他并发任务的环境。连接令牌与任务认证分离，不会传给任务子进程。Git 令牌不会嵌入 origin URL 或保存的 Git 配置；helper 仅用于与分配的 origin 的 protocol 和 host 匹配的请求。
+
+远程任务使用的 MCP 服务器应通过 `${MCP_TOKEN}` 等环境变量引用指定认证值，并在 worker 上设置所引用的变量。HTTP 和 SSE 认证请求头也支持 `${env:MCP_TOKEN}`。如果直接填写 MCP 认证值，daemon 会在保存远程任务的输入前拒绝该配置。
 
 daemon 配置在启动时读取。修改后通过 `takt daemon stop` 停止，再重新启动。修改引用的环境变量时，也要更新服务环境并重启。删除注册不会撤销已分发的 Git 令牌；必要时还需在 GitHub 上撤销。
 
@@ -393,6 +418,7 @@ ignore_exceed: false          # 对 takt run 和 takt watch 应用 --ignore-exce
 #   kiro:
 #     agent: my-default-agent
 #     effort: medium
+#     mode: spec          # Kiro CLI V3 代理模式：default 或 spec（像本例这样设置 agent 时会被忽略）
 #   pi:
 #     extensions: [npm:pi-fff]
 #     no_skills: true
@@ -494,7 +520,7 @@ TAKT 观察实际收到的 provider event，不会合成 keepalive。OpenCode �
 | `ignore_exceed` | boolean | `false` | `takt run` / `takt watch` 的迭代限制绕过 |
 | `base_branch` | string | - | 创建 clone 的基分支 |
 | `assistant.init_files` | string[] | - | 仅项目级的 assistant 初始上下文文件。路径必须相对于项目根；绝对路径、解析到项目根之外的路径，以及 `.env*`、`.npmrc`、`.pypirc`、`.netrc`、`*.pem`、`*.key` 和 `.git/**` 等敏感文件模式会被拒绝。路径不存在、指向目录或文件不可读时会明确报错。最多 16 个文件，每个最多 256 KiB，合计最多 1 MiB。未设置或为空时，TAKT 不会自动发现 `CLAUDE.md`、`AGENT.md`、`AGENTS.md`、`TAKT.md` 或其他文件。 |
-| `assistant.formal_spec` | boolean \| `"Y/n"` \| `"y/N"` \| object | mode `"y/N"`，comments `true`（来自全局/默认值） | 项目级覆盖，添加 Alloy/Quint 指导并要求同时用两种记法表达。object 格式可独立设置 `mode`、`comments` 和 `model_check_timeout_seconds`，未设置的字段回退到全局或默认值。`comments: false` 仅移除自然语言含义注释指令，不减少形式规格数量、需求覆盖、语法或正确性指令。项目值优先于全局值。提示回答仅在当前会话中生效，恢复会话时重新解析。ACP 和非 TTY 不提问，使用配置的默认答案。Gherkin 指导仅适用于开发和实现任务。已弃用的 `assistant.gherkin` 会警告后忽略，不转换、不持久化，也不修改配置文件。 manager 也使用此设置且不会询问：`true`/`"Y/n"` 包含两种记法，`false`/`"y/N"` 则不包含。TUI 和 Slack 的 manager 对话也支持 `/verify`。 |
+| `assistant.formal_spec` | boolean \| `"Y/n"` \| `"y/N"` \| object | mode `"y/N"`，comments `true`（来自全局/默认值） | 项目级覆盖，添加 Alloy/Quint 指导并要求同时用两种记法表达。object 格式可独立设置 `mode`、`comments` 和 `model_check_timeout_seconds`，未设置的字段回退到全局或默认值。`comments: false` 仅移除自然语言含义注释指令，不减少形式规格数量、需求覆盖、语法或正确性指令。项目值优先于全局值。提示回答仅在当前会话中生效，恢复会话时重新解析。ACP 和非 TTY 不提问，使用配置的默认答案。Gherkin 指导仅适用于开发和实现任务。已弃用的 `assistant.gherkin` 会警告后忽略，不转换、不持久化，也不修改配置文件。 Manager 在 TUI 和 Slack 对话中执行 `/verify` 时，直接采用此设置的默认答案。要检查 Manager 或 Director 的注册提案，请选择 Verify with Quint。 |
 | `provider_options` | object | - | provider 专属选项 |
 | `provider_profiles` | object | - | provider 专属权限 profile |
 | `vcs_provider` | `"github"` \| `"gitlab"` | 自动检测 | 覆盖全局 VCS provider 和自动检测 |
@@ -730,18 +756,26 @@ AI 拒绝的操作作为工具结果返回 manager。TAKT 不会自动将拒绝�
 
 ### 配置和启动
 
-在仓库的 `.takt/config.yaml` 中指定一个对话频道，以及允许发送消息和操作按钮的 Slack 用户：
+在仓库的 `.takt/config.yaml` 中指定一个用于对话和通知的频道：
 
 ```yaml
 manager:
   slack:
     channel_id: C0123ABCD
+```
+
+在本机的全局配置 `~/.takt/config.yaml` 中指定允许发送消息和操作按钮的 Slack 用户：
+
+```yaml
+# ~/.takt/config.yaml
+manager:
+  slack:
     allowed_user_ids: [U0AAAAAA]
 ```
 
-`manager.slack` 仅支持仓库配置，不能写入全局 `~/.takt/config.yaml`。不要在 `manager.slack` 中填写令牌；配置验证会拒绝令牌字段。
+所有 manager 共用一个允许列表，频道消息、线程回复、`thread_broadcast` 和询问按钮都使用该列表。未设置或为空数组时，拒绝所有用户的消息和按钮操作。该列表与 `director.slack.allowed_user_ids` 独立，仓库配置不能增加获准用户。
 
-仓库的 `.takt/config.yaml` 可能纳入版本控制并与他人共享。修改 `manager.slack.allowed_user_ids` 会改变哪些 Slack 用户可以向 manager 发送输入。启动 daemon 前，请检查仓库配置的变更，并仅使用你信任的配置。
+迁移旧配置时，请从仓库配置中删除 `manager.slack.allowed_user_ids`，并将相同的值移到全局 `~/.takt/config.yaml` 的 `manager.slack.allowed_user_ids`。仓库中保留旧键会导致配置错误，即使其值为空数组也一样。`manager.slack.channel_id` 仍保留在仓库配置中。全局 `manager.slack` 只接受 `allowed_user_ids`，配置验证会拒绝令牌字段。
 
 Slack 配置和已注册的仓库列表在 daemon 启动时读取。更改后，请运行 `takt daemon stop` 并重新启动 daemon，以应用包括移除允许用户在内的更改。
 
@@ -793,7 +827,7 @@ director:
 
 使用与 manager 相同的 Slack App 和环境变量 `TAKT_SLACK_APP_TOKEN` / `TAKT_SLACK_BOT_TOKEN`。按照[创建 Slack App](#创建-slack-app)的说明，将机器人邀请到 director 频道，并在启动 `takt daemon` 的 shell 中设置这两个变量。令牌只通过环境变量传递，不写入配置文件。修改 Slack 配置后，请重新启动 daemon。
 
-获准用户在 director 频道中的发言会进入 director 对话，不会进入 manager 对话。director 在原消息的消息列中回复。不在 `director.slack.allowed_user_ids` 中的用户发言会被忽略。即使 manager 使用同一频道，普通发言仍交给 director；manager 的询问按钮和对话框操作则使用 `manager.slack.allowed_user_ids`。
+获准用户在 director 频道中的发言会进入 director 对话，不会进入 manager 对话。director 在原消息的线程中发送受理通知，将回复正文作为新消息发布到配置的频道，不附加原发言的链接或对发言者的提及。在已有线程中发言时也一样。面向人的询问仍在对应线程中交互。不在 `director.slack.allowed_user_ids` 中的用户发言会被忽略。即使 manager 使用同一频道，普通发言仍交给 director；manager 的询问按钮和对话框操作则使用 `manager.slack.allowed_user_ids`。
 
 director 的注册和询问按钮也使用 `director.slack.allowed_user_ids`。不在列表中的人点击“Register goal”也不会注册。一次确认注册、问题接收方和本次不支持的 Slack 功能，参阅 [director 使用指南](./director.zh-CN.md)。
 
@@ -937,7 +971,14 @@ devin_cli_path: /usr/local/bin/devin
 - **Pi** 接受 `provider/model` 引用或能唯一匹配 Pi model 的裸 ID。reference 只按 `/` 分割，因此 `provider/model:high` 中的 `model:high` 是字面 model ID。thinking level 通过 `provider_options.pi.thinking_level` 或 `TAKT_PROVIDER_OPTIONS_PI_THINKING_LEVEL` 设置；省略时使用 Pi SDK 默认值 `medium`。显式设置的 level 会应用于每个 Pi turn。省略 model 时，TAKT 保留 Pi session 当前的 model。
 - **Cursor Agent** 将 model 原样传给 `cursor-agent --model <model>`。
 - **GitHub Copilot CLI** 将 model 原样传给 `copilot --model <model>`。
-- **Kiro CLI** 将 model 原样传给 `kiro-cli chat --model <model>`。
+- **Kiro CLI** 将 model 原样传给 `kiro-cli chat --model <model>`。Kiro provider 需要 Kiro CLI 3.5.0 或更高版本。TAKT 始终使用 V3 引擎运行（`kiro-cli chat --no-interactive --agent-engine v3`），会话 ID 使用 `sess_<uuid>` 格式。`provider_options.kiro.mode` 用于选择 V3 模式（`default` 或 `spec`）；显式指定 `provider_options.kiro.agent` 时优先于 mode，新会话中 Kiro 的 `chat.defaultAgent` 配置也优先于 `--mode`。
+- **Kiro 工作区审批。** 批准工作目录前，请检查 `.kiro` 中的 hook、agent 和 MCP 配置。即使使用 `readonly`，无头模式下 Kiro 也可能在启动时运行 hook 和 MCP 服务器命令。TAKT 只在 `TAKT_KIRO_TRUSTED_WORKSPACES` 中列出的实际目录中启动 Kiro，包括发送对话和查询会话。只有 Kiro 将会话列为当前工作目录的 V3 会话时，TAKT 才会恢复它。请在启动 TAKT 的环境中将该变量设为绝对路径的 JSON 数组，使用解析符号链接后的路径。通过 daemon 运行时，请在启动 daemon 前设置。每个克隆和 worktree 都需要单独列出。请在已审核的目录中执行以下命令。[Kiro 工作区信任](https://kiro.dev/docs/cli/chat/permissions/#workspace-trust)
+
+  ```bash
+  export TAKT_KIRO_TRUSTED_WORKSPACES="$(node -p "JSON.stringify([require('node:fs').realpathSync.native(process.cwd())])")"
+  ```
+
+- **Kiro CLI 权限。** TAKT 将解析后的权限模式映射为 `--trust-tools`：`readonly` 只信任读取与搜索工具，`edit` 还信任文件写入与 shell 工具，`full` 传入 `--trust-all-tools`。provider profile 的默认权限对所有步骤均为 `edit`，包括 `plan` 等声明了 `edit: false` 的步骤。要以只读方式运行这些步骤，请设置 `provider_profiles.kiro.step_permission_overrides`（例如 `plan: readonly`）。动态并行、`dynamic_facets` 和 Companion 池的 selector 调用不会继承步骤或 persona 的 `provider_options`，因此 `provider_options.kiro.agent` 对其不生效，它们以 `readonly` 模式使用 Kiro 的默认 agent 和模型运行。要使用指定的 agent，请设置 `takt_providers.selector.provider_options.kiro.agent`。TAKT 以无头方式运行 Kiro，因此工作区 hook 返回 `ask` 时无人可以批准：在 `readonly` 和 `edit` 模式下该工具调用不会执行，模型会收到确认未获应答的通知；在 `full` 模式下 `--trust-all-tools` 会自动批准该请求。供 TAKT 使用的 hook 应返回最终的 `allow` 或 `deny`。
 - **Devin CLI** 将 model 传给 `devin acp --model <model>`（例如 `swe-2-max`、`swe-2-high`、`swe-2-medium`）；ACP session 会把该名称解析为 `model` 与 `thought_level` 配置项，无法解析或应用的名称会立即报错，而不是静默回退到默认值。该校验仅适用于新建 session；恢复的 session 保留创建时使用的 model，不会重新解析所指定的名称。省略时使用用户 Devin config 中配置的默认 model。
 
 ### 示例
@@ -955,6 +996,14 @@ workflow 的 `promotion` 只能推进 `runtime.yaml` 选择的 target ladder，�
 OpenCode provider 通过 `opencode serve` 启动私有服务，并使用 SDK 连接。请安装 OpenCode v2 CLI，再运行 `takt install opencode` 安装 SDK。已使用 CLI 2.0.18 与 client/plugin 2.2.5 验证服务启动、提示词发送和基本工具调用。TAKT 会在服务启动前检查 CLI 主版本。`TAKT_OPENCODE_PATH` 可指定可执行文件，默认是 `PATH` 上的 `opencode`。更换可执行文件后请重启 TAKT。
 
 在 v2 中，随包提供的 plugin 负责应用工具权限。plugin 不可用时，TAKT 会在执行前报错。执行时使用配置的工具列表和获准的 MCP 设置，响应返回后按 schema 校验结构化输出。
+
+#### manager 负责的隔离克隆
+
+OpenCode manager 会将负责的 repository 中 `.takt/tasks.yaml` 保存的 `goal_id`、`branch`、`worktree_path` 与同一 repository 的已保存 goal 和 `.takt/clone-meta/` 中的 branch、clonePath 对照，只读访问对应的隔离克隆。访问范围包括 `.takt/runs/<run>` 下的日志和报告，已完成和失败的 task 也可读取。每次权限判断都读取当前保存的对应关系，因此会话期间新增克隆或删除对应关系也会生效。无法确认归属的外部克隆和无关外部目录仍被拒绝。路径名称或会话中的手动许可不能证明归属，无需新增设置。
+
+文件工具不能在负责的克隆中编辑或新建文件；即使克隆位于可写 workspace 内，也优先执行此限制。删除 task 记录后残留的克隆也包括在内。普通 manager 调用可以使用 bash；配置只读目录的调用仍会禁用 shell 工具。普通 workspace 文件编辑和只读 `/verify` 的权限保持不变。如果 `.takt/clone-meta/` inventory 报告未知 clone path（`hasUnknownPath`），fail-closed 检查也会拒绝编辑 workspace 根目录下子目录中的文件；workspace 根目录的直接子文件仍可编辑。克隆中的 run 也保留读取外部 TAKT context 的既有权限。
+
+上述归属判断适用于 OpenCode 的文件、搜索工具和 `external_directory` 请求。Bash 可用时，shell 命令仍可访问未负责的克隆等路径；TAKT 不在 OS 层面限制此类访问。
 
 #### OpenCode Skills
 
@@ -1999,7 +2048,7 @@ others_category_name: "Other Workflows"
 - **每类 workflow 列表**：`workflows:` 保存该分类显示的 workflow 名称。
 - **Workflow 描述**：把 `workflows:` 条目写成 `- 名称: 描述` 即可在选择项标签中追加简短说明（纯字符串条目仍然可用）。同一 workflow 列入多个分类时，每处都写相同的描述；同一文件内为同名 workflow 写不同描述会报 validation error。用户 overlay 按 workflow 名称覆盖 builtin，也可以添加仅用户存在的名称。
 - **Others 分类**：收集未列入任何分类的 workflow，可用 `show_others_category: false` 关闭。
-- **Builtin 过滤**：用 `enable_builtin_workflows: false` 关闭全部 builtin，或用 `disabled_builtins: [name1, name2]` 关闭指定名称。
+- **Builtin 过滤**：用 `enable_builtin_workflows: false` 关闭全部 builtin，或用 `disabled_builtins: [name1, name2]` 关闭指定名称。这也作用于 `workflow_call`：调用被排除的 builtin（例如 `call: development-core`）会失败。`takt workflow doctor` 和运行时错误会给出调用名、查找过的路径以及排除 builtin 的原因；请把该 workflow（当 `enable_builtin_workflows: false` 时，还包括它调用的依赖 builtin workflow，按依赖关系递归配置）复制到 `.takt/workflows/`，或重新启用 builtin。
 
 ### 重置分类
 
@@ -2141,8 +2190,8 @@ merge:
 
 ## manager 目标与形式规格
 
-`assistant.formal_spec` 也适用于 manager 的目标注册提案。manager 不会在每次注册时询问：`true` 和 `"Y/n"` 包含 Quint 和 Alloy，`false` 和 `"y/N"` 则不包含。项目配置优先于全局配置，object 中各字段独立解析。`comments` 和 `model_check_timeout_seconds` 与交互模式使用相同设置。
+Manager 和 Director 的 `/make-goal` 会为实施目标准备以 Gherkin 为主的提案。在 TUI 或 Slack 的提案上选择 **Verify with Quint**，即可检查现有 Quint，或从提案生成 Quint。验证成功后，新增的正文会出现在新版提案中。审核提案后选择 **Register goal**，运行时会收到相同的正文。
 
 开发和实现目标使用 Gherkin 描述误解后会改变实现结果的重要可观察行为，不在验收条件中重复相同的预期结果。Gherkin 关键字使用英语，描述可以使用对话语言。研究、文档、运维等不以实现为交付物的目标不使用 Gherkin。
 
-在 TUI 或 Slack 的 manager 对话中输入 `/verify`，即可根据当前共识生成 Quint 和 Alloy 规格，并使用与交互模式相同的检查器验证。结果返回同一对话，由 manager 解释诊断信息与反例。禁用形式规格时会提示该命令不可用。注册前不会自动验证；仅验证不会注册目标，也不会修改注册提案或已保存的规格。
+在 Manager 对话中执行 `/verify`，会按照 `assistant.formal_spec.mode` 的默认回答，从当前共识生成并检查形式规格。注册提案保持不变。`comments` 和 `model_check_timeout_seconds` 使用目标仓库的设置。

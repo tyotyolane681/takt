@@ -7,6 +7,7 @@ import { hasCacciaEffect } from '../../../core/workflow/workflow-step-traversal.
 import { getAllParallelSubSteps } from '../../../core/models/index.js';
 import { workflowEntryMatchesWorkflow } from '../../../core/workflow/workflow-reference.js';
 import { ManagedProviderInstallRequiredError } from '../../../infra/managed-providers/loader.js';
+import { DeepSeekHarnessUnsupportedNodeError } from '../../../infra/deepseek-harness/constants.js';
 import { join } from 'node:path';
 import { resolveConfigValues } from '../../../infra/config/resolveConfigValue.js';
 import { loadGlobalConfig } from '../../../infra/config/index.js';
@@ -260,20 +261,6 @@ async function executeWorkflowInternal(
     ? { prExecutionContext: options.prExecutionContext, prGitOperations: options.prGitOperations }
     : await resolveTaskPrExecutionContext({ ...options, cwd, prContext, gitProvider: runContext?.gitProvider });
   const parentRunPid = process.pid;
-  const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
-    rootWorkflow: workflowConfig,
-    workflowCallResolver: createWorkflowCallResolver(
-      createWorkflowExecutionContext(
-        workflowConfig,
-        options.projectCwd,
-        options.workflowResourceRoot,
-        options.workflowSystemCommandsPolicy,
-      ),
-    ),
-    projectCwd: options.projectCwd,
-    lookupCwd: cwd,
-    centralExecution: options.runPathsDirectory !== undefined,
-  });
   const runLifecycle = createWorkflowRunLifecycle({
     cwd,
     ...(options.runPathsDirectory === undefined ? {} : { runPathsDirectory: options.runPathsDirectory }),
@@ -303,11 +290,26 @@ async function executeWorkflowInternal(
   const artifactResumeSource = resumeLineage.artifactResumeSource;
   const publishedResumeSource = resumeLineage.publishedResumeSource;
   let bootstrap: WorkflowExecutionBootstrap;
-  let goalSpecificationPaths: string[];
+  let goalSpecifications: ReturnType<typeof stageGoalSpecificationsForExecution>;
   let executionBundle: ReturnType<typeof loadWorkflowExecutionBundle>;
   let runtimeReportDiagnostics: ReturnType<typeof validateWorkflowReportReferences>;
   const bootstrapFailureOut = createOutputFns(undefined, options.outputMode);
   try {
+    // Prepared after beginRun so an unresolvable workflow_call still leaves run meta and logs.
+    const preparedBundle = options.preparedWorkflowBundle ?? prepareWorkflowExecutionBundle({
+      rootWorkflow: workflowConfig,
+      workflowCallResolver: createWorkflowCallResolver(
+        createWorkflowExecutionContext(
+          workflowConfig,
+          options.projectCwd,
+          options.workflowResourceRoot,
+          options.workflowSystemCommandsPolicy,
+        ),
+      ),
+      projectCwd: options.projectCwd,
+      lookupCwd: cwd,
+      centralExecution: options.runPathsDirectory !== undefined,
+    });
     publishWorkflowExecutionBundle(activeRun.runPaths, preparedBundle);
     executionBundle = loadWorkflowExecutionBundle(activeRun.runPaths);
     const bundledWorkflowConfig = executionBundle.rootWorkflow;
@@ -329,7 +331,9 @@ async function executeWorkflowInternal(
       await registerManagerImageRun(options.taskSpec.sourceTaskDir, activeRun.runPaths);
       stageTaskSpecForExecution(options.taskSpec, activeRun.runPaths);
     }
-    goalSpecificationPaths = stageGoalSpecificationsForExecution(options.projectCwd, options.goalId, activeRun.runPaths);
+    goalSpecifications = stageGoalSpecificationsForExecution(
+      options.projectCwd, options.goalId, activeRun.runPaths, options.goalSpecificationSnapshot, options.goalAgreementSnapshot,
+    );
     bootstrap = await createWorkflowExecutionBootstrap(
       bundledWorkflowConfig,
       task,
@@ -521,7 +525,8 @@ async function executeWorkflowInternal(
         onAskUserQuestion: options.onAskUserQuestion ?? createDenyAskUserQuestionHandler(),
         ignoreIterationLimit: runContext?.ignoreIterationLimit === true,
         projectCwd: options.projectCwd,
-        goalSpecificationPaths,
+        goalSpecificationPaths: goalSpecifications.paths,
+        stagedQuintReplay: goalSpecifications.quintReplay,
         ...(knowledgeContext === undefined ? {} : { knowledgeContext }),
         ...(knowledgeToolApproval === undefined ? {} : { knowledgeToolApproval }),
         ...(liveIntervention === undefined ? {} : {
@@ -1001,7 +1006,7 @@ async function terminalizeBootstrapFailure(input: {
   } catch (error) {
     finalizationErrors.push(error);
   }
-  if (input.primaryError instanceof ManagedProviderInstallRequiredError && finalizationErrors.length === 0) {
+  if ((input.primaryError instanceof ManagedProviderInstallRequiredError || input.primaryError instanceof DeepSeekHarnessUnsupportedNodeError) && finalizationErrors.length === 0) {
     const reason = getErrorMessage(input.primaryError);
     input.onPreparationFailure(reason);
     return { success: false, reason };

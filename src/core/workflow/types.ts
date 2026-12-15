@@ -222,6 +222,8 @@ export interface WorkflowSharedRuntimeState {
   workflowStepParticipationIndex?: WorkflowStepParticipationIndex;
   reportGenerationIndex?: import('./report-generation-index.js').ReportGenerationIndex;
   resumeArtifactOccurrenceIndex?: import('./run/resume-artifact-occurrence-index.js').ResumeArtifactOccurrenceIndex;
+  machineCheckAttempts?: import('./machine-checks/attempts.js').MachineCheckAttemptTracker;
+  machineCheckEvidence?: import('../models/machine-check-types.js').MachineCheckEvidence[];
 }
 
 export type WorkflowAbortKind =
@@ -230,6 +232,7 @@ export type WorkflowAbortKind =
   | 'loop_detected'
   | 'blocked'
   | 'step_error'
+  | 'machine_check'
   | 'rate_limited'
   | 'user_input_required'
   | 'user_input_cancelled'
@@ -243,6 +246,7 @@ export interface WorkflowStepFailureSummary {
   reason: string;
   error: string;
   failureCategory?: AgentFailureCategory;
+  machineCheckEvidence?: import('../models/machine-check-types.js').MachineCheckEvidence;
 }
 
 export interface WorkflowAbortResult {
@@ -560,6 +564,7 @@ export interface WorkflowEngineOptions extends PrMergeOptions {
   knowledgeContext?: RunKnowledgeContext;
   /** git-knowledge tools approved at the run boundary; inherited by child workflows. */
   knowledgeToolApproval?: KnowledgeToolApproval;
+  stagedQuintReplay?: import('../models/machine-check-types.js').StagedQuintReplay;
   toolDisplayMode?: ToolActivityDisplayMode;
   streamQuiet?: boolean;
   abortSignal?: AbortSignal;

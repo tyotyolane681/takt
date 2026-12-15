@@ -1,4 +1,31 @@
-export function getSession(): Promise<unknown>;
+import type {
+  AcceptanceResult, AgentLog, CommandReceipt, DashboardState, DirectorCommand, DirectorOperationResult, HistoryCursor, LogSubject, OperationReceipt, WorkerListing,
+} from '../../src/features/web-ui/director-api.js';
+
+import type { SettingsField, SettingsYamlFile, SettingsYamlSnapshot } from '../../src/core/models/settings-yaml.js';
+
+export type { SettingsYamlFile, SettingsYamlSnapshot };
+
+export function getSession(signal?: AbortSignal): Promise<unknown>;
+export function getDashboardSettingsProjects(signal: AbortSignal): Promise<{ projects: readonly SettingsProject[] }>;
+export interface SettingsProject {
+  readonly id: string;
+  readonly name: string;
+}
+export function getDashboardConcurrency(project: string, signal: AbortSignal): Promise<{ concurrency: number | null; inputConcurrency: number }>;
+export function getDashboardSettingsYaml(file: SettingsYamlFile, project: string | null, signal: AbortSignal): Promise<SettingsYamlSnapshot>;
+export function getDashboardSettingsFields(file: SettingsYamlFile, project: string | null, signal: AbortSignal): Promise<readonly SettingsField[]>;
+export function saveDashboardSettingsYaml(file: SettingsYamlFile, project: string | null, edit: SettingsYamlSnapshot): Promise<SettingsYamlSnapshot>;
+export function restartDashboardDaemon(): Promise<{ restarted: true }>;
+export function getDirectorState(target: string | null, before: HistoryCursor | null, signal: AbortSignal, board?: boolean): Promise<DashboardState>;
+export function getDirectorWorkers(signal: AbortSignal): Promise<WorkerListing>;
+export function getDirectorLog(subject: LogSubject, signal: AbortSignal): Promise<AgentLog>;
+export function getDirectorOperation(
+  receipt: Omit<OperationReceipt, 'status'>,
+  signal?: AbortSignal,
+): Promise<DirectorOperationResult>;
+export function getDirectorAcceptance(reference: { id: string; target?: string }, signal: AbortSignal): Promise<AcceptanceResult>;
+export function sendDirectorCommand(command: DirectorCommand, images?: readonly string[]): Promise<CommandReceipt>;
 export function getTasks(): Promise<unknown>;
 export function getProjects(): Promise<unknown>;
 export function getWorkflows(projectId: string): Promise<unknown>;

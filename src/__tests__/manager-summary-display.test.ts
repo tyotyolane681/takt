@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { PendingSummary } from '../infra/conversations/schema.js';
 import { getLabel } from '../shared/i18n/index.js';
-import { formatPendingSummary } from '../features/manager/summaryDisplay.js';
+import { formatPendingSummary, goalObjectiveHeading } from '../features/manager/summaryDisplay.js';
 
 function proposal(): PendingSummary {
-  return { revision: 4, repositoryDirectory: '/test/repository', summary: {
+  return { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 4, repositoryDirectory: '/test/repository', summary: {
     objective: 'Export the data', outOfScope: ['Notifications'],
     acceptanceCriteria: Array.from({ length: 12 }, (_, index) => `Criterion ${String(index + 1).padStart(2, '0')}`),
     constraints: ['Use the mock provider'], startBranch: 'release', integrationBranch: 'main',
@@ -54,7 +54,7 @@ describe.each(['ja', 'en'] as const)('formatPendingSummary in %s', (lang) => {
   });
 
   it('sanitizes each value before joining it without consuming the following field', () => {
-    const pending: PendingSummary = { revision: 4, repositoryDirectory: '/test/\x1b[31mrepository\x1b[0m', summary: {
+    const pending: PendingSummary = { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 4, repositoryDirectory: '/test/\x1b[31mrepository\x1b[0m', summary: {
       objective: 'Objective\x1b[', outOfScope: ['Excluded\x1b[', 'Next exclusion'],
       acceptanceCriteria: ['\x1b[31mCriterion\x1b[0m', 'Next criterion'], constraints: ['Constraint\x1b[', 'Next constraint'],
       startBranch: 'release\x1b[', integrationBranch: 'main\x1b[',
@@ -93,4 +93,27 @@ it.each(['```', '`````', 'prefix ```` suffix'])('keeps embedded backticks inside
   const text = formatPendingSummary({ ...pending, summary: { ...pending.summary, specifications: { gherkin: code } } }, 'ja');
   const fence = '`'.repeat(ticks.match(/`+/)![0].length + 1);
   expect(text).toContain(`${fence}gherkin\n${code}\n${fence}`);
+});
+
+it('shows a titled proposal and leaves the full objective in its transcript', () => {
+  const pending = proposal();
+  const title = 'CSV export';
+  expect(goalObjectiveHeading(pending.summary.objective, title)).toBe(title);
+  const text = formatPendingSummary({ ...pending, summary: { ...pending.summary, title } }, 'en');
+  expect(text).toContain(title);
+  expect(text).toContain(pending.summary.objective);
+});
+
+it.each([
+  ['Issue #2204 を実現する。登録済みの単独ゴールに短い表示名を付ける。', 'Issue #2204 · 登録済みの単独ゴールに短い表示名を付ける。'],
+  ['Issue #743 に対応します。\r\n\r\n一覧から対象リポジトリを選べるようにする。', 'Issue #743 · 一覧から対象リポジトリを選べるようにする。'],
+  ['Issue #7 を一覧に表示する。詳しい説明', 'Issue #7 を一覧に表示する。'],
+  ['Address Issue #12: Refresh stale rows. This text is extra.', 'Issue #12 · Refresh stale rows.'],
+])('derives an identifiable legacy goal title from %s', (objective, title) => {
+  expect(goalObjectiveHeading(objective)).toBe(title);
+});
+
+it('caps a long Japanese objective in the list', () => {
+  expect(goalObjectiveHeading('一覧の説明'.repeat(20))).toHaveLength(44);
+  expect(goalObjectiveHeading('一覧の説明'.repeat(20))).toMatch(/…$/u);
 });

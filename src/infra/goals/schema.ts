@@ -1,7 +1,9 @@
+import { QUINT_TRACE_MAX_BYTES } from '../../shared/utils/quint-trace.js';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod/v4';
 import { isValidLocalBranchName } from '../../shared/utils/gitBranchValidation.js';
 import { MANAGER_NOTIFICATION_KINDS } from '../../core/models/config-types.js';
+import { TrackingIssueSchema } from './registration-issue-schema.js';
 
 export const GoalExecutionOriginSchema = z.enum(['human', 'manager']);
 export type GoalExecutionOrigin = z.infer<typeof GoalExecutionOriginSchema>;
@@ -92,11 +94,19 @@ export const GoalQuestionSchema = GoalInquiryInputSchema.extend({
 export const StandaloneInquirySchema = GoalQuestionSchema.refine(question => question.recipient === 'human', {
   message: 'Standalone inquiries must be addressed to a human',
 }).transform(({ questionType: _questionType, ...question }) => question);
+export const GoalPrNotificationFailureSchema = z.object({
+  operation: z.enum(['configuration', 'origin', 'push', 'create', 'body']),
+  cause: z.enum(['repository_unavailable', 'access_denied', 'authentication_required', 'unknown']),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+}).strict();
+export type GoalPrNotificationFailure = z.infer<typeof GoalPrNotificationFailureSchema>;
+
 export const GoalNotificationInputSchema = z.object({
   kind: z.enum(MANAGER_NOTIFICATION_KINDS),
   body: z.string().refine((value) => value.trim().length > 0),
   severity: z.enum(['info', 'warning', 'error']).optional(),
-  source: z.literal('manager_turn_failure').optional(),
+  source: z.enum(['manager_turn_failure', 'goal_pr_published']).optional(),
+  prFailure: GoalPrNotificationFailureSchema.optional(),
 }).strict();
 // Existing callers may construct questions without kind; parsing always supplies it.
 export type GoalQuestion = Omit<z.infer<typeof GoalQuestionSchema>, 'kind' | 'questionType'> & {
@@ -131,11 +141,13 @@ export type GoalTaskResult = z.infer<typeof GoalTaskResultSchema>;
 export const GoalSpecificationsSchema = z.object({
   gherkin: goalText.optional(),
   quint: goalText.optional(),
+  quintTrace: z.string().min(1).max(QUINT_TRACE_MAX_BYTES).refine(value => Buffer.byteLength(value) <= QUINT_TRACE_MAX_BYTES).optional(),
   alloy: goalText.optional(),
 }).strict();
 export type GoalSpecifications = z.infer<typeof GoalSpecificationsSchema>;
 
 const summaryShape = {
+  title: z.string().trim().min(1).max(120).refine((value) => !/[\r\n]/u.test(value)).optional(),
   objective: goalText,
   outOfScope: z.array(goalText),
   acceptanceCriteria: z.array(goalText).min(1),
@@ -143,18 +155,35 @@ const summaryShape = {
   specifications: GoalSpecificationsSchema.optional(),
 };
 
+export const GoalAgreementSchema = z.object(summaryShape).strict();
+export type GoalAgreement = z.infer<typeof GoalAgreementSchema>;
+export const GoalAgreementChangeSchema = z.object({
+  path: z.enum(['objective', 'outOfScope', 'acceptanceCriteria', 'constraints', 'specifications.gherkin', 'specifications.quint', 'specifications.alloy']),
+  previous: z.string().max(512), proposed: z.string().max(512), truncated: z.boolean(),
+}).strict();
+export type GoalAgreementChange = z.infer<typeof GoalAgreementChangeSchema>;
+export const GoalRevisionProposalSchema = z.object({
+  goalId: GoalIdSchema, baseVersion: z.number().int().positive().safe(),
+  previous: GoalAgreementSchema, reason: goalText,
+}).strict();
+
 export const GoalSummarySchema = z.object({
   ...summaryShape,
   startBranch: goalBranch.optional(),
   integrationBranch: goalBranch.optional(),
 }).strict();
 
+export const GoalSummaryInputSchema = GoalSummarySchema.extend({
+  specifications: GoalSpecificationsSchema.omit({ quintTrace: true }).optional(),
+});
+
 const directorProposalSchema = z.object({
+  proposalId: z.uuid().optional(),
   conversationId: z.string().regex(/^director-[a-f0-9]{64}$/),
   revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
 }).strict();
 
-export const GoalCreateInputSchema = GoalSummarySchema.extend({
+export const GoalCreateInputSchema = GoalSummaryInputSchema.extend({
   creationOrigin: z.literal('manager').default('manager'),
   id: GoalIdSchema,
   cwd: z.string().refine(isAbsolute),
@@ -186,6 +215,17 @@ export const GoalCompletionSchema = z.object({
   targetSha: goalSha.optional(),
 }).strict();
 
+export const GoalDefinitionRevisionSchema = z.object({
+  proposalId: z.uuid(), proposalRevision: z.number().int().positive().safe(),
+  directorConversationId: z.string().regex(/^director-[a-f0-9]{64}$/),
+  managerId: z.string().regex(/^manager-[a-f0-9]{64}$/),
+  previousVersion: z.number().int().positive().safe(), version: z.number().int().positive().safe(),
+  previous: GoalAgreementSchema, agreement: GoalAgreementSchema,
+  reason: goalText, approvedAt: z.iso.datetime(), completion: GoalCompletionSchema.optional(),
+  notificationPending: z.literal(true).optional(),
+}).strict();
+export type GoalDefinitionRevision = z.infer<typeof GoalDefinitionRevisionSchema>;
+
 export const GoalWorkLogInputSchema = z.object({
   summary: goalText,
   kind: z.literal('patrol').optional(),
@@ -195,6 +235,7 @@ export const GoalWorkLogSchema = GoalWorkLogInputSchema.extend({
 });
 
 export const GoalRecordObjectSchema = z.object({
+  definitionHistory: z.array(GoalDefinitionRevisionSchema).optional(),
   directorProposal: directorProposalSchema.optional(),
   creationOrigin: GoalCreationOriginSchema.default('manager'),
   questionRoute: GoalQuestionRouteSchema.default('human'),
@@ -216,6 +257,7 @@ export const GoalRecordObjectSchema = z.object({
   })).optional(),
   completion: GoalCompletionSchema.optional(),
   pullRequest: z.object({ number: z.number().int().safe().positive(), url: z.url() }).strict().optional(),
+  trackingIssue: TrackingIssueSchema.optional(),
 }).strict();
 const readableGoal = GoalRecordObjectSchema.extend({ pullRequestFailure: z.unknown().optional() })
   .transform(({ pullRequestFailure: _retiredFailure, ...goal }) => goal);

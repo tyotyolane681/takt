@@ -31,6 +31,7 @@ import type {
 } from '../../core/workflow/provider-options-trace.js';
 import type { StepProviderOptions } from '../../core/models/workflow-types.js';
 import type { ProviderType } from '../../shared/types/provider.js';
+import { isDebugLoggingConfigured } from './debugLogging.js';
 import { getConfigSnapshot, getProjectConfigSnapshot } from './configSnapshot.js';
 
 export type { ConfigParameterKey } from './resolvedConfig.js';
@@ -128,6 +129,10 @@ const PROJECT_LOCAL_DEFAULTS: Partial<Record<ConfigParameterKey, unknown>> = {
   autoRequeueMaxAttempts: 0,
   ignoreExceed: false,
 };
+
+export function projectConfigDefault(key: ConfigParameterKey): unknown {
+  return PROJECT_LOCAL_DEFAULTS[key];
+}
 
 function loadProjectConfigCached(projectDir: string) {
   const snapshot = getProjectConfigSnapshot(projectDir);
@@ -454,8 +459,7 @@ export function isDebugLoggingEnabled(
   projectDir: string,
   options?: ResolveConfigOptions,
 ): boolean {
-  const logging = resolveConfigValue(projectDir, 'logging', options);
-  return logging?.debug === true || logging?.trace === true || logging?.level === 'debug';
+  return isDebugLoggingConfigured(resolveConfigValue(projectDir, 'logging', options));
 }
 
 type TracedConfigState = {

@@ -59,6 +59,7 @@ export interface CreatePrResult {
   success: boolean;
   url?: string;
   error?: string;
+  errorOutput?: string;
 }
 
 export interface CommentResult {
@@ -79,6 +80,10 @@ export interface CreateIssueOptions {
   title: string;
   body: string;
   labels?: string[];
+}
+
+export interface PreparedTrackingIssue {
+  create(options: Pick<CreateIssueOptions, 'title' | 'body'>): Promise<{ number: number; url: string }>;
 }
 
 export type CreateIssueResult =

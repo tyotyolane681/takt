@@ -3,14 +3,14 @@ import type { ManagerAssignment } from '../manager/startupResolution.js';
 import type { ConversationDelivery } from '../manager/conversationPort.js';
 import { createSlackClient, type SlackClient, type SlackEvent } from '../../infra/slack/client.js';
 import { reportDaemonError } from '../../infra/daemon/diagnostics.js';
-import { createSlackConversationPort, SLACK_GOAL_APPROVE, SLACK_GOAL_DISMISS } from '../manager/slackConversationPort.js';
+import { createSlackConversationPort } from '../manager/slackConversationPort.js';
 import type { ConversationInput } from '../manager/conversationPort.js';
 import { createDirectorSlackConversationPort } from '../director/slackConversationPort.js';
 import type { DirectorNotificationDelivery } from '../director/notificationDelivery.js';
 import type { GlobalConfig } from '../../core/models/config-types.js';
 import type { Language } from '../../core/models/types.js';
 import { conversationId } from '../../infra/conversations/identity.js';
-import { parseSlackGoalProposal } from '../manager/slackGoalProposal.js';
+import { isSlackGoalProposalAction, parseSlackGoalProposal, SLACK_GOAL_ISSUE_CANCEL } from '../manager/slackGoalProposal.js';
 
 
 type SlackPort = ReturnType<typeof createSlackConversationPort>;
@@ -53,14 +53,15 @@ export async function dispatchSlackEvent(event: SlackEvent, ports: ReadonlyMap<s
           || !Array.isArray(body.actions) || body.actions.length !== 1) return;
         const action: unknown = body.actions[0];
         if (!isRecord(action) || action.type !== 'button' || typeof action.action_id !== 'string' || typeof action.value !== 'string') return;
-        const goalAction = action.action_id === SLACK_GOAL_APPROVE || action.action_id === SLACK_GOAL_DISMISS;
+        const goalAction = isSlackGoalProposalAction(action.action_id);
         const parentTs = goalAction ? body.message.thread_ts ?? body.container.message_ts : body.container.message_ts;
         if (typeof parentTs !== 'string') return;
         const directorAction = goalAction ? parseSlackGoalProposal(action.value)?.conversationId === conversationId({ kind: 'daemon' })
           : await director?.port.isInquiryThread(channelId, parentTs);
         const destination = director?.channelId === channelId && directorAction ? director : selected;
         if (destination === undefined || !destination.allowedUserIds.includes(userId)) return;
-        await destination.port.receiveAction({ teamId, channelId, userId, parentTs }, action.action_id,
+        await destination.port.receiveAction({ teamId, channelId, userId, parentTs,
+          ...(action.action_id === SLACK_GOAL_ISSUE_CANCEL ? { messageTs: body.container.message_ts } : {}) }, action.action_id,
           action.value, requestId);
       }
       return;
@@ -73,12 +74,12 @@ export interface SlackRepositoryConfig {
   repositoryDirectory: string;
   resolveAssignment(): Promise<ManagerAssignment>;
   channelId: string;
-  allowedUserIds: readonly string[];
   language: Language;
 }
 
 export async function createDaemonSlackPorts(options: {
   repositories: readonly SlackRepositoryConfig[]; configDirectory: string; input: ConversationInput;
+  managerAllowedUserIds: readonly string[];
   tokens: { appToken: string; botToken: string } | undefined;
   clientFactory?: typeof createSlackClient;
   signal?: AbortSignal;
@@ -128,7 +129,7 @@ export async function createDaemonSlackPorts(options: {
       }
       const config = group[0]!;
       client ??= (options.clientFactory ?? createSlackClient)(options.tokens);
-      ports.set(channelId, { allowedUserIds: config.allowedUserIds,
+      ports.set(channelId, { allowedUserIds: options.managerAllowedUserIds,
         port: createSlackConversationPort({ ...config, configDirectory: options.configDirectory, input: options.input, client }) });
     }
     const configuredDirector = options.director?.slack;
@@ -161,5 +162,9 @@ export async function createDaemonSlackPorts(options: {
       return results.find((result) => result.kind === 'unavailable') ?? { kind: 'delivered' };
     },
   };
-  return { get listening() { return listening; }, notifications, delivery, stopAccepting, close };
+  const directorProposalPort = director?.port;
+  return { get listening() { return listening; }, notifications, delivery, stopAccepting, close,
+    ...(directorProposalPort === undefined ? {} : { get hasPendingProposalRetries() { return directorProposalPort.hasPendingProposalRetries; } }),
+    ...(director === undefined ? {} : { preparedNoticeSender: { channelId: director.channelId, deliver: director.port.deliverPreparedNotice } }),
+  };
 }

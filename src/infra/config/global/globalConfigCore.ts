@@ -1,6 +1,8 @@
-import { writeFileSync } from 'node:fs';
+import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
 import { GlobalConfigSchema } from '../../../core/models/index.js';
+import { assertValidConfig } from '../configValidation.js';
 import type { GlobalConfig, TaktProviderConfigEntry } from '../../../core/models/config-types.js';
 import {
   normalizeConfigProviderReference,
@@ -38,7 +40,13 @@ import {
   omitDeprecatedAssistantGherkin,
   warnDeprecatedAssistantGherkin,
 } from '../deprecatedAssistantConfig.js';
+import { readManagerGithubAccountsSync, withManagerGithubAccountsLockSync } from './managerGithubAccountsSync.js';
+import { registerGlobalConfigCacheInvalidator } from './globalConfigCache.js';
+import { writeFileAtomic } from '../../../shared/utils/atomic-file.js';
+import { PrivateFileCapacityError } from '../../daemon/privateFile.js';
+import { maxManagerGithubConfigBytes } from './managerGithubAccountConfig.js';
 export { validateCliPath } from './cliPathValidator.js';
+export { invalidateGlobalConfigCache } from './globalConfigCache.js';
 
 function getRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -47,35 +55,30 @@ function getRecord(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
-function assertNoUnknownGlobalConfigKeys(rawConfig: Record<string, unknown>): void {
-  const parsedResult = GlobalConfigSchema.safeParse(rawConfig);
-  if (parsedResult.success) {
-    return;
+function configWriteTarget(configPath: string): string {
+  let entry;
+  try { entry = lstatSync(configPath); }
+  catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return configPath;
+    throw error;
   }
-  const issue = parsedResult.error.issues.find((candidate) => candidate.code === 'unrecognized_keys');
-  if (!issue) {
-    return;
+  if (!entry.isSymbolicLink()) return configPath;
+  try { return realpathSync(configPath); }
+  catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    const target = readlinkSync(configPath);
+    return isAbsolute(target) ? target : resolve(dirname(configPath), target);
   }
-  throw new Error(issue.message);
 }
 
-function assertValidGlobalConfig(
-  rawConfig: Record<string, unknown>,
-  configPath: string,
-  onlyUnrecognizedKeys = false,
-): void {
-  const parsedResult = GlobalConfigSchema.safeParse(rawConfig);
-  if (!parsedResult.success) {
-    const firstIssue = onlyUnrecognizedKeys
-      ? parsedResult.error.issues.find((issue) => issue.code === 'unrecognized_keys')
-      : parsedResult.error.issues[0];
-    if (!firstIssue) {
-      return;
-    }
-    throw new Error(
-      `Configuration error: invalid ${firstIssue.path.join('.')} in ${configPath}: ${firstIssue.message ?? 'Invalid configuration value'}`,
-    );
+function writeGlobalConfigAtomically(configPath: string, content: string): void {
+  const target = configWriteTarget(configPath);
+  if (Buffer.byteLength(content, 'utf8') > maxManagerGithubConfigBytes) {
+    throw new PrivateFileCapacityError(`Daemon configuration exceeds capacity: ${target}`);
   }
+  const existing = statSync(target, { throwIfNoEntry: false });
+  const mode = existing === undefined ? 0o600 : existing.mode & 0o777;
+  writeFileAtomic(target, content, mode);
 }
 
 type ProviderType = NonNullable<GlobalConfig['provider']>;
@@ -130,8 +133,8 @@ export class GlobalConfigManager {
     const parsedConfig = parsedWithoutLegacy.config;
     const rawConfig = rawWithoutLegacy.config;
     const { trace } = loadedTrace;
-    assertValidGlobalConfig(parsedConfig, configPath, true);
-    assertNoUnknownGlobalConfigKeys(rawConfig);
+    assertValidConfig(GlobalConfigSchema, parsedConfig, configPath, true);
+    assertValidConfig(GlobalConfigSchema, rawConfig, configPath, true);
     const parsed = GlobalConfigSchema.parse(rawConfig);
     const normalizedProvider = normalizeConfigProviderReference(
       parsed.provider as RawProviderReference,
@@ -200,6 +203,9 @@ export class GlobalConfigManager {
       workflowCommandGates: parsed.workflow_command_gates ? {
         customScripts: parsed.workflow_command_gates.custom_scripts,
       } : undefined,
+      workflowMachineChecks: parsed.workflow_machine_checks ? {
+        customScripts: parsed.workflow_machine_checks.custom_scripts,
+      } : undefined,
       workflowSystemCommands: parsed.workflow_system_commands ? {
         customScripts: parsed.workflow_system_commands.custom_scripts,
       } : undefined,
@@ -239,6 +245,7 @@ export class GlobalConfigManager {
       ),
       caccia: parsed.caccia,
       daemon: parsed.daemon === undefined ? undefined : {
+        managerGithubAccounts: parsed.daemon.manager_github_accounts,
         remoteWorker: parsed.daemon.remote_worker,
         builtinWorker: parsed.daemon.builtin_worker === undefined ? undefined : {
           concurrency: parsed.daemon.builtin_worker.concurrency,
@@ -252,6 +259,7 @@ export class GlobalConfigManager {
       manager: parsed.manager === undefined ? undefined : {
         permission: parsed.manager.permission, providerPermissions: parsed.manager.provider_permissions,
         patrolInterval: parsed.manager.patrol_interval, refreshIntervalMs: parsed.manager.refresh_interval_ms, autoRun: parsed.manager.auto_run, preserveGoalWorktree: parsed.manager.preserve_goal_worktree, workflows: parsed.manager.workflows, runtimeAssignments: parsed.manager.runtime_assignments, notifications: parsed.manager.notifications,
+        slack: parsed.manager.slack === undefined ? undefined : { allowedUserIds: parsed.manager.slack.allowed_user_ids },
       },
       merge: parsed.merge,
       assistant: normalizeAssistantConfig(parsed.assistant),
@@ -311,22 +319,27 @@ export class GlobalConfigManager {
 
   save(config: GlobalConfig): void {
     const configPath = getGlobalConfigPath();
-    const raw = serializeGlobalConfig(config);
+    withManagerGithubAccountsLockSync(dirname(configPath), () => {
+      const raw = serializeGlobalConfig(config);
+      const accounts = readManagerGithubAccountsSync(dirname(configPath));
+      const daemon = getRecord(raw.daemon) ?? {};
+      if (Object.keys(accounts).length === 0) delete daemon.manager_github_accounts;
+      else daemon.manager_github_accounts = accounts;
+      if (raw.daemon !== undefined || Object.keys(daemon).length > 0) raw.daemon = daemon;
 
-    const rawTaktProviders = buildRawTaktProvidersOrThrow(config.taktProviders);
-    if (rawTaktProviders) {
-      raw.takt_providers = rawTaktProviders;
-    }
-    writeFileSync(configPath, stringifyYaml(raw), 'utf-8');
-    this.invalidateCache();
-    invalidateAllResolvedConfigCache();
+      const rawTaktProviders = buildRawTaktProvidersOrThrow(config.taktProviders);
+      if (rawTaktProviders) raw.takt_providers = rawTaktProviders;
+      writeGlobalConfigAtomically(configPath, stringifyYaml(raw));
+      this.invalidateCache();
+      invalidateAllResolvedConfigCache();
+    });
   }
 }
 
-export function invalidateGlobalConfigCache(): void {
+registerGlobalConfigCacheInvalidator(() => {
   GlobalConfigManager.getInstance().invalidateCache();
   invalidateAllResolvedConfigCache();
-}
+});
 
 export function loadGlobalConfig(): GlobalConfig {
   const snapshot = getConfigSnapshot();

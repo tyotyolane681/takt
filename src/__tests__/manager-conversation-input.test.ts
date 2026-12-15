@@ -14,15 +14,20 @@ function fixture() {
     images: { paste: { routeInput: vi.fn(() => false), flushPending: vi.fn(), captureClipboard: vi.fn() },
       hasPending: () => false, defer: (action) => action(), resolve: async (text) => ({ text, ids: [] }), stop: async () => {} },
     currentHandlers: { current: null },
-    exiting: { current: false }, active: { current: true }, registering: { current: false }, savingAnswer: { current: null }, editorRef: { current: createEditorState('answer') },
-    edit: vi.fn(), submit: vi.fn(), abortTurn: vi.fn(), onExit: vi.fn(), browseTools: vi.fn(), contentWidth: 80, canApprove: true,
+    exiting: { current: false }, active: { current: true }, isRegistering: () => false, savingAnswer: { current: null }, editorRef: { current: createEditorState('answer') },
+    edit: vi.fn(), submit: vi.fn(), abortTurn: vi.fn(), onExit: vi.fn(), browseTools: vi.fn(), contentWidth: 80, canApprove: () => true,
     abortConfirmation: { abortTarget: null, setAbortTarget: vi.fn(), handleInput: vi.fn() },
-    questionAnswer: { answerTarget: null, bodyText: '', clearAnswer: vi.fn(() => true), beginAnswer: vi.fn(), switchToFreeText: vi.fn(),
+    questionAnswer: { answerTarget: null, bodyText: '', bodyRange: undefined, discussion: null, finishDiscussion: vi.fn(() => null), clearAnswer: vi.fn(() => true), beginAnswer: vi.fn(), switchToFreeText: vi.fn(),
       handleNavigation: vi.fn(() => false), handleInput: vi.fn(() => true) },
-    summaryApproval: { pending: null, setPending: vi.fn(), dismiss: vi.fn(), handleInput: vi.fn(() => true) },
+    summaryApproval: { choice: 'dismiss', reset: vi.fn(), pending: null, setPending: vi.fn(), dismiss: vi.fn(), handleInput: vi.fn(() => true),
+      issueChoice: null, handleIssueInput: vi.fn(() => false), closeIssueChoice: vi.fn(), isChoosingIssue: vi.fn(() => false) },
+    isSummaryVisible: () => false,
     selection: { selection: null, open: vi.fn(() => true), close: vi.fn(), refresh: vi.fn(), handleInput: vi.fn(), isOpen: vi.fn(() => false) },
     selectTarget: vi.fn(), confirmGoalOperation: vi.fn(async () => {}), saveAnswer: vi.fn(async () => {}), register: vi.fn(async () => {}),
-    onInputUnavailable: vi.fn(), openMenu: vi.fn(), slashCompletion: { completions: [], completionIndex: 0, reset: vi.fn(), handleInput: vi.fn(() => false) },
+    verifyProposal: vi.fn(async () => {}),
+    hasProposalAttachment: false,
+    clearProposalDiscussion: () => false,
+    onInputUnavailable: vi.fn(), openMenu: vi.fn(), slashCompletion: { active: false, completions: [], completionIndex: 0, reset: vi.fn(), handleInput: vi.fn(() => false) },
     isEpicsOpen: vi.fn(() => false), openEpics: vi.fn(), handleEpicInput: vi.fn(),
   };
   return { options, bind() {
@@ -110,7 +115,7 @@ it('replays deferred keys against the latest screen state', () => {
 it('submits /verify from the TUI without dismissing the pending proposal while typing', () => {
   const f = fixture();
   f.options.editorRef.current = createEditorState('/verif');
-  f.options.summaryApproval.pending = { revision: 1, repositoryDirectory: '/repo', summary: {
+  f.options.summaryApproval.pending = { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 1, repositoryDirectory: '/repo', summary: {
     objective: 'Export', outOfScope: [], acceptanceCriteria: ['Check specifications'], constraints: [],
     specifications: { gherkin: 'Feature: Export' },
   } };

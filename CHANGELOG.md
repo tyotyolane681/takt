@@ -8,6 +8,82 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- When a parallel step retries on a fallback provider after one sub-step hits a rate limit, sub-steps that finished with `done` and passed their quality gates keep their results and are not run again. Their `auto_routing` pool models are no longer raised by one tier. A sub-step that failed a quality gate runs again. When a live intervention instruction is delivered to the retry, every sub-step runs again so that all of them receive it (#2232).
+
+## [0.80.0] - 2026-12-11
+
+### Added
+
+- Add the experimental Director dashboard to `takt ui`. It shares conversations with the daemon and shows goals, agent activity, inquiries, and response logs. The previous Viewer is available at `/viewer` (#2210, #2226, #2228, #2229, #2234, #2235).
+- Keep multiple goal proposals pending in Director. Open the list with `Ctrl+P` in the TUI or request the proposals in Slack. Each proposal can be discussed and registered independently (#2216).
+- Create several Director goal proposals from one `/make-goal` request by appending instructions that identify the targets (#2227).
+- Choose whether to create a tracking issue in the target repository when registering a goal or Epic from Manager or Director (#2222).
+- Validate a goal proposal with Quint before registration. When configured, a workflow check can replay an approved trace against the implementation (#2217).
+- Assign a GitHub account to each Manager for GitHub operations in a shared daemon. A workspace Manager shares the configured account across its repositories (#2202).
+- Define reusable `machine_checks` for workflow steps. Built-in and custom checks can validate task output or run a configured command, and failed checks can send the step back for another attempt (#2129, #2209).
+
+### Changed
+
+- **BREAKING:** Move `manager.slack.allowed_user_ids` from project configuration to global `~/.takt/config.yaml`. This list applies to all Managers in the daemon. Keep each Manager's Slack channel in the project configuration (#2205).
+- Post Director's ordinary Slack replies as new messages in the configured channel. Acceptance notices and inquiry discussions stay in their original threads (#2197).
+- Update the managed Pi SDK to 1.8.0. Run `takt install pi` to update an existing installation (#2192).
+
+### Fixed
+
+- Show inquiries addressed to people in Director's conversation and display the pending count in the TUI (#2230, #2235).
+- Keep Director and Manager final responses from appearing twice. Clarify operation IDs and waiting notices, and accept goal proposals returned over daemon IPC or relayed to a Manager (#2188, #2190, #2191, #2193).
+- Keep worker requests responsive while restoring reports from the previous run during task resume (#2198, #2211).
+- Let the report phase read existing verification records. Record a sanitized diagnostic when a provider fails during report generation (#2196, #2158).
+- Allow Copilot CLI to receive multiline prompts on Windows and give Claude SDK more time to complete its CLI startup check (#2207, #2208).
+- Include the running TAKT version in error messages and keep operating-system notification messages on one line (#2160, #2219).
+- Apply the same path comparison rules to differently cased Windows paths when checking MCP access, and write lock ownership before publishing the lock file (#2161, #2165).
+- Ask implementation agents to verify configured value selection and preserve existing behavior where the task does not change it (#2194).
+
+### Internal
+
+- Share TUI shortcut rendering between Director and Manager. Document the Web UI component layout (#2231, #2214).
+- Run the test container as a non-root user and remove outdated design and evaluation artifacts (#2178, #2195).
+
+## [0.79.0] - 2026-12-05
+
+### Added
+
+- Load a Claude, Codex, or OpenCode skill from its user directory with `/skill:<tool>:<skill-name>` in the interactive, Manager, and Director TUIs. Tab completes tool and skill names (#2144, #2170).
+- Director can assign multiple repositories to one workspace manager and look up goals and questions for a specific repository in that workspace (#2133).
+- In Director, open the goal list with `Ctrl+G` and press `D` on a completed or canceled goal to delete it (#2168).
+- Paste images into the Director TUI and send them with a message. Claude providers that accept images receive the image directly (#2186). See [Discuss pasted images](docs/director.md#discuss-pasted-images).
+- Director can select images it has received in the current conversation and pass them to the assigned manager with `takt_tell_manager` (#2186).
+
+### Changed
+
+- Director prepares a goal proposal on `/make-goal` in the TUI or `make-goal` in a Slack conversation thread. Once you approve it, the assigned manager registers a single-repository goal or an Epic with child goals. The manager returns the proposal to Director with a reason if it cannot register the agreed scope (#2172, #2175).
+- **BREAKING:** Kiro now runs the V3 engine and requires Kiro CLI 3.5.0 or later. Existing V2 sessions start fresh. V3 streams structured tool events and resumes with the `sess_` ID emitted by the invocation. When the initial invocation returns no ID, the next turn starts a fresh session. A resumed invocation keeps using its supplied ID when no ID is emitted. Headless Kiro can run workspace hooks and MCP servers at startup (#2143). TAKT now starts Kiro only in workspaces explicitly approved via `TAKT_KIRO_TRUSTED_WORKSPACES`. See the [Kiro configuration guide](docs/configuration.md#provider-specific-model-notes).
+- Updated the managed Pi SDK to 1.7.0. Run `takt install pi` to update an existing installation (#2151).
+- Removed the experimental label from Manager and Director in CLI descriptions and documentation (#2173).
+
+### Fixed
+
+- Updated `cross-spawn` to 7.1.2 in TAKT and the affected managed SDKs. Updated Quint's `tar` dependency to 8.1.2 and kept its Apalache download and extraction working.
+- Director receives manager results through saved events. The TUI displays registration and work results and withdraws questions resolved by an instruction. Goal, question, and notification displays were also improved (#2134, #2136, #2140, #2141, #2167, #2177).
+- Director's goal deletion dialog separates the target, warning, and choices, and reduces spacing in short terminals. The draft reappears when the confirmation closes (#2189).
+- A divider separates consecutive Director and Manager replies so their boundaries are easier to see (#2189).
+- Director can ask the assigned manager to verify current behavior. Managers running on OpenCode can read logs and reports from isolated clones belonging to their assigned project (#2149, #2176).
+- Tasks continue to be assigned when a worker fails to shut down. Built-in workers use the project's Git provider configuration, and retries that resume an existing run stay with built-in workers that can access it (#2139, #2146, #2147).
+- Built-in workflows stop when repeated planning or transitions make no progress. Run records explain failures when a dynamic selector returns an unknown ID or a `workflow_call` cannot be resolved (#2156, #2157, #2164).
+- PR preparation picks up reviews received while waiting for CI, reuses prepared changes in the final merge, and accepts empty logs for jobs canceled by fail-fast (#2135, #2137, #2163).
+- The Web UI keeps the displayed run report after its task is deleted or merged (#2138).
+- Retrying a failed task preserves `.takt/quality-gates/logs` in the task's isolated clone (#2162).
+- The daemon force-stops a turn that exceeds its shutdown grace period and cleans up its descendant processes (#2166).
+- The Claude SDK skips CLI startup when a request has already been aborted (#2148).
+- Fixed terminal rendering of agent messages and tool output. Child-process output from Kiro CLI, Git, OpenCode, Devin, and workers preserves multibyte characters split across chunks (#2152, #2154, #2171).
+
+### Internal
+
+- Added debug timing for daemon IPC requests (#2174).
+- Listed `takt-dashboard` as an external integration and documented the responsibilities of CQRS event stores and projections (#2159, #2179).
+
 ## [0.78.0] - 2026-11-30
 
 ### Added

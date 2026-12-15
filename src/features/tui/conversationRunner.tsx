@@ -17,6 +17,7 @@ import { error, info } from '../../shared/ui/index.js';
 import { sanitizeTerminalText } from '../../shared/utils/text.js';
 import { checkManagedProviders, ManagedProviderInstallError } from '../../infra/managed-providers/preflight.js';
 import { ManagedProviderInstallRequiredError } from '../../infra/managed-providers/loader.js';
+import { DeepSeekHarnessUnsupportedNodeError } from '../../infra/deepseek-harness/constants.js';
 import { managedProviderFor, type ManagedProvider } from '../../infra/managed-providers/definitions.js';
 import { terminalProviderConfirmation } from '../tasks/execute/providerPreflight.js';
 import type { PostSummaryAction } from '../interactive/interactive-summary.js';
@@ -40,6 +41,7 @@ export type TuiDispatchOutcome =
 type TuiDispatchResult = TuiDispatchOutcome | string | null;
 
 export interface TuiConversationRunOptions {
+  readonly enableSkillExpansion?: boolean;
   readonly cwd: string;
   readonly lang: 'en' | 'ja';
   readonly conversation: TuiConversation;
@@ -185,7 +187,7 @@ export async function runTuiConversation(
         await checkManagedProviders([provider], terminalProviderConfirmation());
         checkedProviders.add(provider);
       } catch (caught) {
-        if (!(caught instanceof ManagedProviderInstallRequiredError || caught instanceof ManagedProviderInstallError)) {
+        if (!(caught instanceof ManagedProviderInstallRequiredError || caught instanceof ManagedProviderInstallError || caught instanceof DeepSeekHarnessUnsupportedNodeError)) {
           throw caught;
         }
         error(sanitizeTerminalText(caught.message));
@@ -196,6 +198,7 @@ export async function runTuiConversation(
       readonly carried: ConversationCarryOver;
     }>(({ settle, fail }) => (
       <ConversationView
+        enableSkillExpansion={options.enableSkillExpansion}
         ui={{
           thinking: getLabel('tui.ui.thinking', options.lang),
           extendedThinking: getLabel('tui.ui.extendedThinking', options.lang),

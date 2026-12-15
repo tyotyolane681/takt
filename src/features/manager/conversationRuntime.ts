@@ -13,10 +13,14 @@ import type { AssistantCliOverrides } from '../../core/config/provider-resolutio
 import type { ConversationDisplayAssignment } from './conversationPort.js';
 import { CODEX_SESSION_CONTRACT } from '../../shared/codex-session-contract.js';
 import { closeOpenCodeWorkspaceServers } from '../../infra/opencode/server-pool.js';
+import { withManagerGithubAccountAsync } from './githubAccount.js';
+import { registerExecutionSecrets } from '../../shared/utils/execution-env.js';
+import type { DirectorProposalAction } from '../director/turnResponse.js';
 
 type ManagerTurnOutput = Awaited<ReturnType<ReturnType<typeof createManagerTurnExecutor>['execute']>>;
 type ConversationTurnOutput = Omit<ManagerTurnOutput, 'summary'> & {
-  summary: (NonNullable<ManagerTurnOutput['summary']> & { managerId?: string; replacesRevision?: number }) | null;
+  summary: (NonNullable<ManagerTurnOutput['summary']> & { managerId?: string }) | null;
+  proposalAction?: DirectorProposalAction | null;
 };
 
 export interface PreparedConversationRuntime {
@@ -60,27 +64,36 @@ export function createConversationRuntime(configDirectory: string): Conversation
       if (existing?.contextKey === contextKey) return existing;
       if (existing !== undefined) { await existing.dispose(); entries.delete(id); }
       const turnScope = new TurnToolScope();
-      let activeTurn: { patrol: boolean; signal: AbortSignal; requestDaemon: ManagerTurnInput['requestDaemon'] } | undefined;
+      let activeTurn: { patrol: boolean; signal: AbortSignal; requestDaemon: ManagerTurnInput['requestDaemon'];
+        directorRegistration?: ManagerTurnInput['directorRegistration'] } | undefined;
       const mcp = await connectManagerMcp(cwd, identity, plan.ctx.mcpServers, {
         turnScope,
         requestDaemon: (request) => {
           if (activeTurn?.requestDaemon === undefined || activeTurn.signal.aborted) throw new Error('Active daemon turn required');
           return activeTurn.requestDaemon(request);
         },
-        conversationTurn: () => activeTurn === undefined || activeTurn.signal.aborted ? undefined : { patrol: activeTurn.patrol },
+        conversationTurn: () => activeTurn === undefined || activeTurn.signal.aborted ? undefined
+          : { patrol: activeTurn.patrol, ...(activeTurn.directorRegistration === undefined ? {} : { directorRegistration: activeTurn.directorRegistration }) },
       });
       try {
-        await plan.ctx.provider.preflight?.({
+        await withManagerGithubAccountAsync(configDirectory, id, async () => plan.ctx.provider.preflight?.({
           cwd, abortSignal: signal, model: plan.ctx.model, providerOptions: plan.ctx.providerOptions,
           permissionMode: 'full', mcpServers: mcp.servers, outputSchema: getManagerOutputSchema(plan.ctx.providerType),
           aiReviewPermissions: plan.ctx.aiReviewPermissions,
-        });
+        }), signal);
         const executor = createManagerTurnExecutor(cwd, { ...plan, ctx: { ...plan.ctx, mcpServers: mcp.servers } });
         const entry = { provider: plan.ctx.providerType, model: plan.ctx.model ?? null, language: plan.ctx.lang,
           contextKey, executor: { async execute(turn: Parameters<typeof executor.execute>[0]) {
             turnScope.begin(turn.abortSignal, turn.operationId);
-            activeTurn = { patrol: turn.patrol === true, signal: turn.abortSignal, requestDaemon: turn.requestDaemon };
-            try { return await executor.execute(turn); }
+            activeTurn = { patrol: turn.patrol === true, signal: turn.abortSignal, requestDaemon: turn.requestDaemon,
+              ...(turn.directorRegistration === undefined ? {} : { directorRegistration: turn.directorRegistration }) };
+            try {
+              turn.abortSignal.throwIfAborted();
+              return await withManagerGithubAccountAsync(configDirectory, id, () => {
+                registerExecutionSecrets([process.env.GH_TOKEN, process.env.GITHUB_TOKEN]);
+                return executor.execute(turn);
+              }, turn.abortSignal);
+            }
             finally { await turnScope.end(); activeTurn = undefined; }
           } }, async dispose() {
             const results = await Promise.allSettled([

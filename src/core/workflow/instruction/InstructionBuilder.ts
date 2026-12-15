@@ -26,6 +26,9 @@ import { getCompanionInstructionCopy } from '../companion/evidence.js';
 import { renderWorkflowWideRules } from './workflow-wide-rules.js';
 import { renderKnowledgeContext } from './knowledge-context.js';
 import { formatCommandGateCwd, sanitizeCommandGatePromptText } from '../quality-gates/commandGateMessage.js';
+import { maskMachineCheckPolicyIds } from '../machine-checks/directives.js';
+import { renderMachineCheckGuidance } from '../machine-checks/guidance.js';
+import { escapeMachineCheckResultTags, machineCheckDisplayResolver, prepareMachineCheckReviewResults } from '../machine-checks/review-results.js';
 
 const CONTEXT_MAX_CHARS = 2000;
 
@@ -257,7 +260,27 @@ export class InstructionBuilder {
 
     // Policy facet content
     const policyContents = this.context.policyContents ?? this.step.policyContents;
-    const policyStrings = policyContents?.map((c) => c.content);
+    const directiveCheckIds = policyContents?.flatMap((content) => content.machineCheckIds ?? []);
+    const displayCheckId = this.context.machineCheckDisplayId ?? machineCheckDisplayResolver(this.context.machineCheckEvidence);
+    const machineCheckReview = this.context.machineCheckReview ?? prepareMachineCheckReviewResults({
+      step: this.step,
+      entrySequence: this.context.machineCheckEntrySequence,
+      evidence: this.context.machineCheckEvidence,
+      reviewScope: this.context.reviewScope,
+      displayCheckId,
+      directiveCheckIds: directiveCheckIds ?? [],
+    });
+    const machineCheckGuidance = renderMachineCheckGuidance({
+      step: this.step,
+      policyContents,
+      language,
+      scope: this.context.reviewScope,
+      verifiedExtensions: machineCheckReview.verifiedUpstreamExtensions,
+      displayCheckId,
+    });
+    const policyStrings = policyContents?.map((policy) => (
+      maskMachineCheckPolicyIds(policy, displayCheckId).content
+    )).filter((content) => content.trim() !== '');
     const hasPolicy = !!(policyStrings && policyStrings.length > 0);
     const policyJoined = hasPolicy && policyStrings ? policyStrings.join('\n\n---\n\n') : '';
     const policyContent = hasPolicy
@@ -291,7 +314,7 @@ export class InstructionBuilder {
       : '';
     const failedGateGuidance = this.context.previousOutput?.beforeReportGateGuidance;
 
-    const text = loadTemplate('perform_phase1_message', language, {
+    const variables = {
       phaseContext: renderPhaseContext(this.context.workflowAssignment ?? {
         stepName: this.step.name,
         stepIteration: this.context.stepIteration,
@@ -337,6 +360,10 @@ export class InstructionBuilder {
       instructions,
       hasReportPreparation: reportPreparation.length > 0,
       reportPreparation,
+    };
+    const text = loadTemplate('perform_phase1_message', language, {
+      ...escapeMachineCheckResultTags({ ...variables, machineCheckGuidance }),
+      machineCheckResults: machineCheckReview.text,
     });
     const referencedReports = new Map(
       [...workflowRules.injectedReports, ...prepared.injectedReports].map((report) => [`${report.kind ?? 'current'}:${report.reference}`, report]),
@@ -351,6 +378,7 @@ export class InstructionBuilder {
       reportInputs: {
         userInputs: [...this.context.userInputs],
         ...(previousResponsePrepared ? { previousResponse: previousResponsePrepared } : {}),
+        ...(directiveCheckIds === undefined ? {} : { directiveCheckIds }),
       },
     };
   }

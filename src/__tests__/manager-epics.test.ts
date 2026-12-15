@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import { ManagerView } from '../features/manager/ManagerView.js';
+import type { ConversationDisplayGoal } from '../features/manager/conversationPort.js';
 import { formatManagerEpicDetail } from '../features/manager/ManagerEpicDialog.js';
 import type { ManagerAssignment } from '../features/manager/startupResolution.js';
 import type { Epic } from '../infra/epics/index.js';
@@ -12,7 +13,7 @@ import { getLabel } from '../shared/i18n/index.js';
 import { measureWidth } from '../shared/utils/grapheme.js';
 import { epicRecord, epicWorkspaceId, verificationResultFor, verificationRunId, verificationStartedAt } from './helpers/epic-fixtures.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
-import { cwd, DOWN, ENTER, ESC, GOAL_MENU, ManagerClientDouble, QUESTION_MENU, UP, waitFor } from './helpers/manager-tui-fixtures.js';
+import { cwd, DOWN, ENTER, ESC, GOAL_MENU, ManagerClientDouble, QUESTION_MENU, summaryA, UP, waitFor } from './helpers/manager-tui-fixtures.js';
 
 const EPIC_MENU = '\x14';
 const secondRepository = '/test/second-repository';
@@ -58,6 +59,36 @@ async function openDetail(app: ReturnType<typeof render>, epic: Epic): Promise<v
   app.stdin.write(ENTER);
   await waitFor(() => expect(app.lastFrame()).toContain(epic.targets[0]!.targetSha));
 }
+
+it('opens Epic detail without sending an approval after Quint hides an Issue choice', async () => {
+  const epic = memberEpic();
+  const { app, client } = mountEpics([snapshot(epic, progress(epic))], 'en');
+  client.proposal(summaryA);
+  const confirmation = getLabel('manager.summary.confirmation', 'en');
+  const issueQuestion = getLabel('manager.summary.issueQuestion', 'en');
+  await waitFor(() => expect(app.lastFrame()).toContain(confirmation));
+  app.stdin.write(UP);
+  app.stdin.write(ENTER);
+  await waitFor(() => expect(app.lastFrame()).toContain(issueQuestion));
+  app.stdin.write(UP);
+  const state = client.getSnapshot().state!;
+  const proposal = state.proposals[0]!;
+  client.change({ state: { ...state, running: { kind: 'verify_summary_quint', operationId: randomUUID(), generation: 1,
+    verification: { proposalId: proposal.proposalId, revision: proposal.revision } } } });
+  await waitFor(() => expect(app.lastFrame()).not.toContain(issueQuestion));
+  await openList(app, epic.objective);
+
+  client.change({ state });
+  app.stdin.write(ENTER);
+  await waitFor(() => expect(app.lastFrame()).toContain(epic.targets[0]!.targetSha));
+  expect(client.commands()).toEqual([]);
+  app.stdin.write(ESC);
+  app.stdin.write(ESC);
+  await waitFor(() => {
+    expect(app.lastFrame()).toContain(confirmation);
+    expect(app.lastFrame()).not.toContain(issueQuestion);
+  });
+});
 
 function currentEvidenceRow(app: ReturnType<typeof render>): string {
   const row = app.lastFrame()!.split('\n').find((line) => /current.*evidence|現在.*証拠/iu.test(line));
@@ -231,19 +262,57 @@ it('shows an empty list and then a newly created Epic on the same screen', async
   expect(client.submit).not.toHaveBeenCalled();
 });
 
+it.each(['abort', 'delete'] as const)('identifies same-title goals before confirming %s', async (kind) => {
+  const { app, client } = mountEpics([], 'en');
+  const executionStatus = kind === 'delete' ? 'aborted' : 'active';
+  const first: ConversationDisplayGoal = { ...goalRecord(), repositoryDirectory: cwd, awaitingHumanMerge: false, executionStatus,
+    objective: 'Phase 1. Update database schema' };
+  const second = { ...first, id: '550e8400-e29b-41d4-a716-446655440001', objective: 'Phase 1. Migrate auth' };
+  client.change({ items: [...client.getSnapshot().items, { kind: 'goal', goal: first }, { kind: 'goal', goal: second }] });
+  await waitFor(() => expect(app.lastFrame()).toContain(getLabel('manager.inputHint', 'en')));
+  Object.defineProperty(app.stdout, 'columns', { configurable: true, value: 40 });
+  app.stdout.emit('resize');
+  app.stdin.write(GOAL_MENU);
+  await waitFor(() => {
+    expect(app.lastFrame()).toContain('…55440000 · Phase 1.');
+    expect(app.lastFrame()).toContain('…55440001 · Phase 1.');
+  });
+  app.stdin.write(DOWN);
+  app.stdin.write(ENTER);
+  await waitFor(() => expect(app.lastFrame()).toContain(getLabel(`manager.goalActions.${kind}`, 'en')));
+  if (kind === 'abort') app.stdin.write(DOWN);
+  app.stdin.write(ENTER);
+  await waitFor(() => {
+    expect(app.lastFrame()).toContain(getLabel(`manager.${kind}Confirmation`, 'en'));
+    expect(app.lastFrame()).toContain('Phase 1.');
+    expect(app.lastFrame()).toContain(second.id);
+    expect(app.lastFrame()).not.toContain(first.id);
+  });
+  expect(client.commands()).toEqual([]);
+  app.stdin.write(UP);
+  app.stdin.write(ENTER);
+  await waitFor(() => expect(client.commands()).toEqual([{ kind: `${kind}_goal`, goalId: second.id }]));
+});
+
 describe.each(['list', 'detail'] as const)('delayed goal abort results during Epic %s browsing', (view) => {
   it.each(['notice', 'retry', 'cancel', 'escape'] as const)('keeps browsing and handles the deferred %s result on exit', async (action) => {
     const epic = memberEpic();
     const { app, client } = mountEpics([snapshot(epic, progress(epic))], 'en');
-    const goal = { ...goalRecord(), repositoryDirectory: cwd, awaitingHumanMerge: false };
+    const goal = { ...goalRecord(), title: 'Archive the fixture', repositoryDirectory: cwd, awaitingHumanMerge: false };
     client.change({ items: [...client.getSnapshot().items, { kind: 'goal', goal }] });
     await waitFor(() => expect(app.lastFrame()).toContain(getLabel('manager.inputHint', 'en')));
     app.stdin.write(GOAL_MENU);
-    await waitFor(() => expect(app.lastFrame()).toContain(getLabel('manager.selectionTitles.goal', 'en')));
+    await waitFor(() => {
+      expect(app.lastFrame()).toContain(getLabel('manager.selectionTitles.goal', 'en'));
+      expect(app.lastFrame()).toContain(goal.title);
+    });
     app.stdin.write(ENTER);
     await waitFor(() => expect(app.lastFrame()).toContain(getLabel('manager.goalActions.abort', 'en')));
     app.stdin.write(DOWN); app.stdin.write(ENTER);
-    await waitFor(() => expect(app.lastFrame()).toContain(getLabel('manager.abortConfirmation', 'en')));
+    await waitFor(() => {
+      expect(app.lastFrame()).toContain(getLabel('manager.abortConfirmation', 'en'));
+      expect(app.lastFrame()).toContain(goal.title);
+    });
     app.stdin.write(UP); app.stdin.write(ENTER);
     await waitFor(() => expect(client.commands()).toEqual([{ kind: 'abort_goal', goalId: goal.id }]));
     const operationId = await client.operation();

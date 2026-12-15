@@ -35,9 +35,11 @@ it('updates a running entry when its input arrives after output or changes later
   const f = fixture();
   const [first] = f.apply({ type: 'tool_output', data: { id: 'tool', tool: 'Tool', output: 'ready\n' } });
   if (first?.kind !== 'tool_started') throw new Error('Expected tool start');
+  expect(first.entry.startSequence).toBe(1);
   for (const command of ['first command', 'updated command']) {
     expect(f.apply({ type: 'tool_use', data: { id: 'tool', tool: 'Bash', input: { token: 'known-secret', command } } }))
-      .toMatchObject([{ kind: 'tool_started', entry: { key: first.entry.key, tool: 'Bash', input: { token: '[REDACTED]', command }, output: 'ready\n' } }]);
+      .toMatchObject([{ kind: 'tool_started', entry: { key: first.entry.key, tool: 'Bash', input: { token: '[REDACTED]', command },
+        output: 'ready\n', startSequence: 1 } }]);
   }
   expect(f.apply({ type: 'tool_result', data: { id: 'tool', content: '', isError: false } }))
     .toMatchObject([{ kind: 'tool_completed', entry: { key: first.entry.key, input: { command: 'updated command' }, output: 'ready\n' } }]);
@@ -53,6 +55,26 @@ it('replaces masked tails and snapshots running tool identity and input without 
     .toMatchObject([{ kind: 'tool_output', text: 'ready [REDACTED]\n', tail: 'next' }]);
   expect(f.apply({ type: 'tool_result', data: { id: 'tool', content: '', isError: false } }))
     .toMatchObject([{ kind: 'tool_completed', entry: { output: 'ready [REDACTED]\nnext' } }]);
+});
+
+it('uses a separately redacted preview when committed output is still buffered', () => {
+  const f = fixture();
+  const output = f.apply({ type: 'tool_output', data: { id: 'tool', tool: 'Bash', output: '', preview: 'Compiling 50%' } });
+  expect(output).toMatchObject([{ kind: 'tool_started' }, { kind: 'tool_output', text: '', tail: 'Compiling 50%' }]);
+});
+
+it('masks tool-input secrets in the upstream preview while keeping progress text', () => {
+  const f = fixture();
+  f.apply({ type: 'tool_use', data: { id: 'tool', tool: 'Bash', input: { password: 'ab' } } });
+  const output = f.apply({ type: 'tool_output', data: { id: 'tool', tool: 'Bash', output: '', preview: 'Compiling zabz' } });
+  expect(output).toMatchObject([{ kind: 'tool_output', text: '', tail: 'Compiling z[REDACTED]z' }]);
+});
+
+it('masks a split tool-input secret prefix in the preview without hiding progress', () => {
+  const f = fixture();
+  f.apply({ type: 'tool_use', data: { id: 'tool', tool: 'Bash', input: { password: 'credential-secret-value' } } });
+  const output = f.apply({ type: 'tool_output', data: { id: 'tool', tool: 'Bash', output: '', preview: 'Compiling credential-secret-' } });
+  expect(output).toMatchObject([{ kind: 'tool_output', text: '', tail: 'Compiling [REDACTED]' }]);
 });
 
 it('limits live output per key while continuing aggregation and other tools', () => {

@@ -6,6 +6,7 @@ import type { PortOutput } from '../manager/conversationPort.js';
 import {
   createBoundedSensitiveValues, createSensitiveTextStreamRedactor, sanitizeSensitiveValueWithKnownValues, type SensitiveTextStreamRedactor,
 } from '../../shared/utils/sensitiveText.js';
+import { sanitizeSensitiveTextStreamPreview } from '../../shared/utils/sensitive-stream.js';
 import { sanitizeNormalizedToolResultText, toolResultSensitiveValues } from '../../shared/tool-activity/sanitize.js';
 import { TerminalTextStream } from '../../shared/utils/terminal-text-stream.js';
 import { LIVE_TOOL_OUTPUT_LIMIT, RETAINED_TOOL_OUTPUT_BYTES, limitToolOutput } from '../../shared/tool-activity/outputLimit.js';
@@ -22,6 +23,7 @@ export class ToolTurn {
   private readonly active = new Map<string, ActiveTool>();
   private readonly completed: ToolActivityEntry[] = [];
   private readonly values = createBoundedSensitiveValues();
+  private sequence = 0;
 
   constructor(private readonly turn: TurnIdentity) {}
 
@@ -37,10 +39,14 @@ export class ToolTurn {
     if (event.type === 'tool_use') this.values.collect(event.data.input);
     const normalized = toolResultSensitiveValues(this.values);
     const outputs: PortOutput[] = [];
-    const publishOutput = (tool: ActiveTool, text: string): void => {
+    const publishStart = (tool: ActiveTool): void => {
+      tool.entry.startSequence ??= ++this.sequence;
+      outputs.push({ kind: 'tool_started', entry: { ...tool.entry } });
+    };
+    const publishOutput = (tool: ActiveTool, text: string, safePreview?: string): void => {
       if (tool.outputCount++ >= LIVE_TOOL_OUTPUT_LIMIT) return;
       outputs.push({ kind: 'tool_output', key: tool.entry.key, text,
-        tail: tool.outputCount < LIVE_TOOL_OUTPUT_LIMIT ? tool.redactor.preview(normalized) : '' });
+        tail: tool.outputCount < LIVE_TOOL_OUTPUT_LIMIT ? safePreview ?? tool.redactor.preview(normalized, [...normalized.values]) : '' });
     };
     for (const id of ids) {
       const identity = JSON.stringify([event.toolActivity.callId, id]);
@@ -53,22 +59,26 @@ export class ToolTurn {
           startedAt: Date.now(), ...(message.transcriptSummaryOnly ? { transcriptSummaryOnly: true } : {}) };
         tool = { entry, redactor: createSensitiveTextStreamRedactor(), terminal: new TerminalTextStream(), outputCount: 0 };
         this.active.set(identity, tool);
-        if (event.type === 'tool_output') outputs.push({ kind: 'tool_started', entry: { ...entry } });
+        if (event.type === 'tool_output') publishStart(tool);
       }
       if (event.type === 'tool_use') {
         tool.entry = { ...tool.entry, tool: sanitizeNormalizedToolResultText(event.data.tool, normalized),
           input: sanitizeSensitiveValueWithKnownValues(event.data.input, normalized) as Record<string, unknown>, association: 'matched' };
-        outputs.push({ kind: 'tool_started', entry: { ...tool.entry } });
+        publishStart(tool);
       } else if (event.type === 'tool_output') {
-        const text = tool.redactor.write(tool.terminal.write(event.data.output), normalized);
+        const knownValues = [...normalized.values];
+        const text = tool.redactor.write(tool.terminal.write(event.data.output), normalized, knownValues);
         tool.entry = { ...tool.entry, output: limitToolOutput(tool.entry.output + text, RETAINED_TOOL_OUTPUT_BYTES) };
-        publishOutput(tool, text);
+        const preview = event.data.preview === undefined ? undefined
+          : sanitizeSensitiveTextStreamPreview(event.data.preview, normalized, knownValues);
+        publishOutput(tool, text, preview);
       } else if (event.type === 'tool_result') {
         const output = tool.entry.output + tool.redactor.flush(normalized);
         const values = toolResultSensitiveValues(event.data.content);
         values.collect(normalized);
         const result = sanitizeNormalizedToolResultText(event.data.content, values);
         const entry: ToolActivityEntry = { ...tool.entry, status: event.data.isError ? 'failure' : 'success', completedAt: Date.now(),
+          completionSequence: ++this.sequence,
           output: result === '' ? limitToolOutput(output, RETAINED_TOOL_OUTPUT_BYTES) : '',
           result: limitToolOutput(result, RETAINED_TOOL_OUTPUT_BYTES) };
         this.active.delete(identity);

@@ -1,15 +1,19 @@
 import { z } from 'zod/v4';
 import { EpicSnapshotSchema } from '../../infra/epics/projection.js';
 import { ConversationActivitySchema, ConversationTextSchema } from '../../shared/types/conversation-activity.js';
+import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { parseGitHubPullRequestTarget } from '../../infra/github/pull-request-target.js';
 import { conversationId } from '../../infra/conversations/identity.js';
 import { ApprovalSchema, ConversationAssignmentSchema, ManagerConversationAssignmentSchema, ConversationIdSchema, PendingSummarySchema,
   RunningOperationSchema } from '../../infra/conversations/schema.js';
 import { GoalQuestionSchema, GoalRecordObjectSchema, GoalSchema } from '../../infra/goals/schema.js';
+import { TrackingIssueAttemptSchema } from '../../infra/goals/registration-issue-schema.js';
 import type { ConversationState, OutputVersion, PortOutput, SnapshotValue, SnapshotMode } from './conversationPort.js';
-import { snapshotItemKey } from './snapshotChanges.js';
+import { directorManagerItemKey, snapshotItemKey } from './snapshotChanges.js';
 import { ToolActivityTurnStateSchema, ManagerToolActivityEntrySchema } from '../../shared/tool-activity/schema.js';
 import type { ConversationDisplayAssignment } from './conversationPort.js';
+import { DirectorNoticeAttributionSchema } from '../director/notificationDisplay.js';
 
 const sequence = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const repository = z.string().refine(isAbsolute);
@@ -17,23 +21,42 @@ const version = { revision: sequence, stateSequence: sequence, operationId: z.uu
 const mode = z.enum(['initial', 'delta']);
 export const ConversationReadMetadataSchema = z.object({ ...version, transferId: z.uuid(), conversationId: ConversationIdSchema, mode }).strict();
 export type ConversationReadMetadata = z.infer<typeof ConversationReadMetadataSchema>;
-const stateSchema = z.object({ conversationId: ConversationIdSchema, assignment: ConversationAssignmentSchema,
-  revision: sequence, pending: PendingSummarySchema.nullable(), approval: ApprovalSchema.nullable(),
-  running: RunningOperationSchema.omit({ owner: true }).extend({ kind: z.string().min(1), generation: sequence.optional(), startedAt: sequence.optional() }).nullable(), interrupted: z.boolean(),
-  queuedMessageCount: sequence.optional() }).strict()
-  .superRefine((state, ctx) => {
-    if (state.assignment.kind === 'daemon' && [state.pending, state.approval].some((value) => value !== null && value.managerId === undefined)) {
+const stateFields = z.object({ conversationId: ConversationIdSchema, assignment: ConversationAssignmentSchema,
+  revision: sequence, proposals: z.array(PendingSummarySchema), approvals: z.array(ApprovalSchema),
+  running: RunningOperationSchema.omit({ owner: true }).extend({ kind: z.string().min(1),
+    generation: sequence.optional(), startedAt: sequence.optional(),
+    verification: PendingSummarySchema.pick({ proposalId: true, revision: true }).optional(),
+  }).nullable(), interrupted: z.boolean(),
+  queuedMessageCount: sequence.optional() }).strict();
+const stateSchema = stateFields.superRefine((state, ctx) => {
+    if (state.assignment.kind === 'daemon' && [...state.proposals, ...state.approvals].some((value) => value.managerId === undefined)) {
       ctx.addIssue({ code: 'custom', message: 'Director proposal requires its manager' });
     }
-    if (conversationId(state.assignment) !== state.conversationId || state.pending !== null && state.pending.revision !== state.revision) {
+    if (conversationId(state.assignment) !== state.conversationId || state.assignment.kind !== 'daemon' && (state.proposals.length > 1 || state.proposals.some((value) => value.revision !== state.revision))) {
       ctx.addIssue({ code: 'custom', message: 'Inconsistent conversation state' });
     }
     const assignment = state.assignment;
-    if (assignment.kind === 'repository' && [state.pending, state.approval].some((value) =>
-      value !== null && value.repositoryDirectory !== assignment.repositoryDirectory)) {
+    if (assignment.kind === 'repository' && [...state.proposals, ...state.approvals].some((value) =>
+      value.repositoryDirectory !== assignment.repositoryDirectory)) {
       ctx.addIssue({ code: 'custom', message: 'Inconsistent repository state' });
     }
   });
+function legacyProposalId(id: string, revision: number): string {
+  const hash = createHash('sha256').update(JSON.stringify(['legacy-proposal', id, revision])).digest('hex');
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+const legacyStateSchema = stateFields.omit({ proposals: true, approvals: true }).extend({
+  pending: PendingSummarySchema.omit({ proposalId: true }).nullable(),
+  approval: z.union([ApprovalSchema.options[0].omit({ proposalId: true }), ApprovalSchema.options[1].omit({ proposalId: true })]).nullable(),
+}).refine(({ pending, revision }) => pending === null || pending.revision === revision, 'Inconsistent legacy proposal revision')
+  .transform(({ pending, approval, ...state }): z.input<typeof stateSchema> => ({
+    ...state,
+    proposals: pending === null ? [] : [{ ...pending, proposalId: legacyProposalId(state.conversationId, pending.revision) }],
+    approvals: approval === null ? [] : [{ ...approval, proposalId: legacyProposalId(state.conversationId, approval.revision) }],
+  })).pipe(stateSchema).transform((state) => ({ ...state, legacyProposalProtocol: true as const }));
+const dashboardStateSchema = z.union([stateSchema, legacyStateSchema]);
+
 const targetSchema = z.union([
   z.object({ goalId: z.uuid(), repositoryDirectory: repository }).strict(),
   z.object({ goalId: z.null(), owner: ManagerConversationAssignmentSchema }).strict(),
@@ -42,35 +65,50 @@ const inquirySchema = z.object({ target: targetSchema, question: GoalQuestionSch
   question.recipient === 'human' && question.status === 'pending'), objective: z.string().optional() }).strict()
   .refine((inquiry) => inquiry.target.goalId === null || inquiry.objective !== undefined,
     { message: 'Missing inquiry objective' });
-const noticeSchema = z.object({ id: z.string().min(1), message: z.string() }).strict();
-const displayAssignmentSchema = z.union([
-  z.object({ kind: z.literal('daemon'), repositoryDirectories: z.array(repository).length(0) }).strict(),
+const noticeSchema = z.object({ id: z.string().min(1), message: z.string(), directorNotice: DirectorNoticeAttributionSchema.optional() }).strict();
+const displayManagerSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('repository'), repositoryDirectory: repository, repositoryDirectories: z.array(repository) }).strict(),
   z.object({ kind: z.literal('workspace'), workspaceId: z.uuid(), name: z.string(), repositoryDirectories: z.array(repository) }).strict(),
 ]);
+const displayGoalSchema = GoalRecordObjectSchema.pick({ id: true, title: true, objective: true, status: true, executionStatus: true })
+  .extend({ repositoryDirectory: repository, awaitingHumanMerge: z.boolean() }).strict();
+const preparedPrSchema = z.object({ number: z.number().int().safe().positive(), url: z.url(),
+  head: z.string().regex(/^[a-f0-9]{40}$/iu) }).strict().refine((pr) => {
+  try { return parseGitHubPullRequestTarget(pr.url).number === pr.number; }
+  catch { return false; }
+});
+const displayAssignmentSchema = z.union([
+  z.object({ kind: z.literal('daemon'), repositoryDirectories: z.array(repository).length(0) }).strict(),
+  ...displayManagerSchema.options,
+]);
 const operationResultSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('goal_handed_off'), revision: z.number().int().nonnegative(), managerId: z.string(), operationId: z.string(), message: z.string() }).strict(),
   z.object({ kind: z.literal('reply'), message: z.string() }).strict(),
   z.object({ kind: z.literal('notice'), message: z.string() }).strict(),
-  z.object({ kind: z.literal('goal_registered'), goal: GoalSchema }).strict(),
+  z.object({ kind: z.literal('proposal_created'), proposal: PendingSummarySchema.pick({ revision: true, repositoryDirectory: true }), message: z.string() }).strict(),
+  z.object({ kind: z.literal('goal_registered'), goal: GoalSchema, skippedTrackingIssue: TrackingIssueAttemptSchema.optional() }).strict(),
   z.object({ kind: z.literal('answer_saved'), answerSaved: z.boolean(), message: z.string() }).strict(),
   z.object({ kind: z.literal('error'), code: z.string(), message: z.string(), answerSaved: z.boolean().optional() }).strict(),
 ]);
 const savedOperationId = z.string().min(1).max(128);
-const snapshotItemSchema = z.discriminatedUnion('kind', [
+const snapshotItemFor = (state: z.ZodType<ConversationState>) => z.discriminatedUnion('kind', [
   EpicSnapshotSchema,
   z.object({ kind: z.literal('tool_history'), history: ToolActivityTurnStateSchema, acceptedSequence: sequence.optional() }).strict(),
   z.object({ kind: z.literal('user_message'), operationId: savedOperationId, message: z.string(), acceptedSequence: sequence, pending: z.boolean() }).strict(),
   z.object({ kind: z.literal('turn_result'), operationId: savedOperationId, acceptedSequence: sequence, result: operationResultSchema }).strict(),
-  z.object({ kind: z.literal('state'), state: stateSchema }).strict(),
+  z.object({ kind: z.literal('state'), state }).strict(),
   z.object({ kind: z.literal('assignment'), assignment: displayAssignmentSchema }).strict(),
-  z.object({ kind: z.literal('goal'), goal: GoalRecordObjectSchema.pick({ id: true, objective: true, status: true, executionStatus: true })
-    .extend({ repositoryDirectory: repository, awaitingHumanMerge: z.boolean() }).strict() }).strict(),
+  z.object({ kind: z.literal('goal'), goal: displayGoalSchema }).strict(),
+  z.object({ kind: z.literal('director_manager'), manager: displayManagerSchema }).strict(),
+  z.object({ kind: z.literal('director_goal'), goal: displayGoalSchema, managerId: z.string().regex(/^manager-[a-f0-9]{64}$/u),
+    needsAttention: z.boolean().optional(), preparedPr: preparedPrSchema.optional() }).strict().refine(({ goal, preparedPr }) =>
+    preparedPr === undefined || goal.status === 'awaiting_merge' && goal.executionStatus === 'active'),
   z.object({ kind: z.literal('inquiry'), inquiry: inquirySchema }).strict(),
   z.object({ kind: z.literal('display_event'), event: z.object({ id: z.string(), message: z.string() }).strict(),
-    directorNotificationRecordedAt: z.iso.datetime().optional() }).strict(),
+    directorNotificationRecordedAt: z.iso.datetime().optional(), directorNotice: DirectorNoticeAttributionSchema.optional() }).strict(),
   z.object({ kind: z.literal('remove'), key: z.string().min(1) }).strict(),
 ]);
-const outputItemSchema = z.discriminatedUnion('kind', [
+const outputItemFor = (state: z.ZodType<ConversationState>) => z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('tool_started'), entry: ManagerToolActivityEntrySchema }).strict(),
   z.object({ kind: z.literal('tool_output'), key: z.string().min(1), text: z.string(), tail: z.string().optional() }).strict(),
   z.object({ kind: z.literal('tool_completed'), entry: ManagerToolActivityEntrySchema }).strict(),
@@ -80,10 +118,15 @@ const outputItemSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('user_message'), operationId: z.uuid(), message: z.string() }).strict(),
   z.object({ kind: z.literal('notice'), ...noticeSchema.shape }).strict(),
   ...(['reply', 'progress'] as const).map((kind) => z.object({ kind: z.literal(kind), operationId: z.uuid(), message: z.string() }).strict()),
-  ...(['pending', 'running'] as const).map((kind) => z.object({ kind: z.literal(kind), state: stateSchema }).strict()),
+  ...(['pending', 'running'] as const).map((kind) => z.object({ kind: z.literal(kind), state }).strict()),
   z.object({ kind: z.literal('inquiry'), target: targetSchema, question: inquirySchema.shape.question }).strict(),
   z.object({ kind: z.literal('result'), operationId: z.uuid(), result: operationResultSchema }).strict(),
 ]);
+const snapshotItemSchema = snapshotItemFor(stateSchema);
+const dashboardSnapshotItemSchema = snapshotItemFor(dashboardStateSchema);
+const outputItemSchema = outputItemFor(stateSchema);
+const dashboardOutputItemSchema = outputItemFor(dashboardStateSchema);
+
 const transferSchema = z.object({ protocolVersion: z.literal(1), type: z.literal('event'), conversationId: ConversationIdSchema,
   output: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('transfer_start'), transferId: z.uuid(), purpose: z.enum(['snapshot', 'output']), mode: mode.optional(), ...version }).strict(),
@@ -93,8 +136,9 @@ const transferSchema = z.object({ protocolVersion: z.literal(1), type: z.literal
     z.object({ kind: z.literal('transfer_error'), transferId: z.uuid(), code: z.string() }).strict(),
   ]) }).strict();
 type TransferMetadata = OutputVersion & { transferId: string; conversationId: string; mode?: SnapshotMode };
+type InventoryManager = Extract<SnapshotValue, { kind: 'director_manager' }>['manager'];
 type Transfer = { metadata: TransferMetadata; purpose: 'snapshot' | 'output'; itemIndex: number;
-  fragmentIndex: number; parts: Buffer[]; length: number; assignment?: ConversationDisplayAssignment; seen: Set<string> };
+  fragmentIndex: number; parts: Buffer[]; length: number; assignment?: ConversationDisplayAssignment; seen: Set<string>; managers: Map<string, InventoryManager> };
 
 export interface ConversationTransferObserver {
   state(state: ConversationState, version: OutputVersion): void;
@@ -116,9 +160,10 @@ export class ConversationTransferReceiver {
   private snapshot: ConversationReadMetadata | undefined;
   private revision = -1;
   private sequence = -1;
-  private completed: { assignment?: ConversationDisplayAssignment } | undefined;
+  private completed: { assignment?: ConversationDisplayAssignment; managers: Map<string, InventoryManager> } | undefined;
 
-  constructor(private readonly conversationId: string, private readonly observer: ConversationTransferObserver) {}
+  constructor(private readonly conversationId: string, private readonly observer: ConversationTransferObserver,
+    private readonly acceptLegacyProposals = false) {}
 
   expectRead(metadata: ConversationReadMetadata): void {
     if (metadata.conversationId !== this.conversationId) throw new Error('Unexpected conversation');
@@ -173,7 +218,7 @@ export class ConversationTransferReceiver {
         throw new Error('Overlapping output transfers');
       }
       this.transfers.set(output.transferId, { metadata, purpose: output.purpose, itemIndex: 0, fragmentIndex: 0, parts: [], length: 0,
-        seen: new Set(),
+        seen: new Set(), managers: new Map(output.mode === 'delta' ? this.completed?.managers : undefined),
         assignment: output.mode === 'delta' ? this.completed?.assignment : undefined });
       return;
     }
@@ -190,7 +235,7 @@ export class ConversationTransferReceiver {
           || (transfer.purpose === 'snapshot' ? transfer.metadata.mode === 'initial' && output.itemCount < 1 : output.itemCount !== 1)) throw new Error('Incomplete transfer');
         this.transfers.delete(output.transferId);
         if (output.transferId === this.snapshot?.transferId) {
-          this.completed = { assignment: transfer.assignment };
+          this.completed = { assignment: transfer.assignment, managers: transfer.managers };
           this.observer.read('complete', output.transferId, this.snapshot.mode, this.snapshot);
         }
         return;
@@ -210,7 +255,7 @@ export class ConversationTransferReceiver {
       transfer.length = 0;
       transfer.fragmentIndex = 0;
       if (transfer.purpose === 'snapshot') {
-        const parsed = snapshotItemSchema.parse(item);
+        const parsed = (this.acceptLegacyProposals ? dashboardSnapshotItemSchema : snapshotItemSchema).parse(item);
         if (transfer.metadata.mode === 'initial' && (transfer.itemIndex === 0) !== (parsed.kind === 'state')) throw new Error('Snapshot must start with state');
         const key = parsed.kind === 'remove' ? parsed.key : snapshotItemKey(parsed);
         if (transfer.seen.has(key)) throw new Error('Repeated snapshot key');
@@ -219,6 +264,7 @@ export class ConversationTransferReceiver {
           if (transfer.metadata.mode !== 'delta' || key === 'state' || key === 'assignment') {
             throw new Error('Invalid snapshot removal');
           }
+          transfer.managers.delete(key);
           this.observer.remove(key, output.transferId, transfer.metadata);
           transfer.itemIndex++;
           return;
@@ -234,6 +280,19 @@ export class ConversationTransferReceiver {
           } else if (parsed.kind === 'inquiry' && parsed.inquiry.target.goalId === null) {
             if (conversationId(parsed.inquiry.target.owner) !== this.conversationId) throw new Error('Inquiry owner mismatch');
           }
+          if (parsed.kind === 'director_manager' || parsed.kind === 'director_goal') {
+            if (transfer.assignment?.kind !== 'daemon') throw new Error('Manager inventory outside director assignment');
+            if (parsed.kind === 'director_manager') {
+              if (parsed.manager.kind === 'repository' && (parsed.manager.repositoryDirectories.length !== 1
+                || parsed.manager.repositoryDirectories[0] !== parsed.manager.repositoryDirectory)) {
+                throw new Error('Invalid director repository manager');
+              }
+              transfer.managers.set(key, parsed.manager);
+            } else {
+              const owner = transfer.managers.get(directorManagerItemKey(parsed.managerId));
+              if (!owner?.repositoryDirectories.includes(parsed.goal.repositoryDirectory)) throw new Error('Goal outside director manager assignment');
+            }
+          }
           const directory = parsed.kind === 'goal' ? parsed.goal.repositoryDirectory
             : parsed.kind === 'inquiry' && parsed.inquiry.target.goalId !== null ? parsed.inquiry.target.repositoryDirectory : undefined;
           const directorInquiry = transfer.assignment?.kind === 'daemon' && parsed.kind === 'inquiry' && parsed.inquiry.target.goalId !== null;
@@ -248,7 +307,7 @@ export class ConversationTransferReceiver {
         }
       } else {
         if (transfer.itemIndex !== 0) throw new Error('Repeated output item');
-        const parsed = outputItemSchema.parse(item);
+        const parsed = (this.acceptLegacyProposals ? dashboardOutputItemSchema : outputItemSchema).parse(item);
         if (parsed.kind === 'pending' || parsed.kind === 'running') this.applyState(parsed.state, transfer.metadata);
         else {
           const toolOperation = parsed.kind === 'tool_started' || parsed.kind === 'tool_completed' ? parsed.entry.context?.operationId : undefined;

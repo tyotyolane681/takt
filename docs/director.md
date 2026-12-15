@@ -1,8 +1,21 @@
-# Using director (experimental)
+# Using director
 
 [English](./director.md) | [日本語](./director.ja.md) | [简体中文](./director.zh-CN.md)
 
 Director assigns requests to a manager, checks goal progress, and answers questions within the agreed scope. Manager carries out work in its assigned repository. Each request is assigned to one manager.
+
+## Revise a registered goal
+
+Discuss the changed objective, exclusions, acceptance criteria, constraints and specifications with Director, identifying the manager, repository and goal. Once settled, use `/make-goal` in TUI, `make-goal` in Slack, or the proposal creation button (「ゴール案を作成」) in the Web UI. The revision proposal appears alongside existing registration proposals.
+
+Inspect the target, base agreement version, reason and previous/proposed agreements using TUI `Ctrl+P`, the proposal's Slack post, or **Goals** in the Web UI. Only the human's **Approve revision** action applies it. Dismissal, conversation and relayed messages leave the agreement unchanged. A proposal's revision and the goal agreement version are separate.
+
+Standalone goals in `created` or `awaiting_merge` may be revised. Completed, aborted and Epic member goals are refused with a reason. Approval also refuses a stale base version; read the current agreement and create a new proposal. Revising an awaiting-merge goal returns it to `created` and retains its saved PR.
+
+Approval advances the agreement version on the same goal. History retains the previous agreement, reason, approval time and previous completion evidence; read it with `takt_get_goal`, `path: definitionHistory`. The goal ID, branches, work log and integrated work remain.
+
+The Manager receives comparisons of changed fields and the reason. Long values have previews and a history reference for reading their full contents. Failed notification is retried without rolling back or reapplying the revision. The Manager decides whether to continue, stop or rearrange running and interrupted tasks; TAKT does not stop them automatically. Subsequent tasks, completion checks and reviews use the revised agreement and specifications. Existing run context files are retained.
+
 
 ## Start a conversation
 
@@ -14,7 +27,19 @@ takt director
 
 The daemon starts if needed and owns the conversation. Closing and reopening the TUI continues it, even when launched from another assigned repository. Previous messages and replies are not redisplayed.
 
-Director is experimental. Behavior, settings, and saved data formats may change without notice. Human and event turns incur provider costs.
+Human and event turns incur provider costs.
+
+## Discuss pasted images
+
+Clipboard image paste with `Ctrl+V` in the conversation input is supported on macOS and Windows. You can also paste an image directly in a compatible terminal. The message contains a reference such as `[Image #1]`. Press `Enter` to send the text and image; if preparation is still running, submission waits for it to finish. Images also work when discussing a human inquiry with director.
+
+Images are stored under `~/.takt/director` by default. Closing the TUI releases unsent images. Sent images remain while referenced by an unprocessed message, an interrupted message, or a continuing session. Images without references, for example after `/clear`, become eligible for daemon cleanup. An interrupted message uses the same images when carried into the next turn.
+
+Claude providers with native image input receive the images directly. Other providers receive image paths in the prompt. The current OpenCode director can use only its dedicated MCP tools, so receiving a path does not let it read the image file. Image support adds no permissions to read or write files or run shell commands.
+
+Director decides whether a manager needs an image. It can supply the optional `imageAttachmentIds` field to `takt_tell_manager`, choosing IDs from the image information in its conversation. Only images already received in that Director conversation are eligible; unsent drafts and other conversations' images are excluded. An unknown, cleaned-up, or otherwise unavailable image rejects the entire message. Omitting the field sends text only, even when Director has images.
+
+Selected images are copied into the target manager's image store and passed to its AI during the `director_message` turn. Existing manager images are preserved. The copies remain usable after Director's originals are cleaned up; unprocessed messages protect their copies from cleanup. Copies become eligible for the manager's existing release and cleanup once their references end. Slack image input remains unsupported.
 
 ## Choose a manager
 
@@ -32,13 +57,25 @@ A manager preparation request can specify at most 128 repositories. The daemon c
 
 Names such as `takt_add_manager` are tools used by director. As a user, make the request in the conversation.
 
-## Confirm the proposal once
+To select a GitHub account, ask Director to use a gh username, for example “Use nrslib for this manager.” Director can supply `githubAccount` to `takt_add_manager`. For an existing manager, `takt_set_manager_github_account` takes `managerId` and `githubAccount`; use `null` to clear it. Configuration edits share the same storage: `daemon.manager_github_accounts` in `config.yaml` under `TAKT_CONFIG_DIR` (default `~/.takt`). A workspace shares one account. Updates apply to subsequent operations; unassigned managers retain daemon authentication. Token retrieval failure stops the operation and reports the username and gh login guidance. See the [configuration guide](./configuration.md#manager-github-accounts).
 
-Once the manager is selected, director presents a proposal containing the manager, repository, objective, out-of-scope items, acceptance criteria, and constraints. Review it. If changes are needed, describe them in the conversation and review the revised proposal.
+## Review goal proposals
 
-In the TUI, leave the input field empty, use `↑↓` to select “Register goal,” and press `Enter`. The default selection is “Dismiss proposal.” Select it or press `Esc` to dismiss the proposal. Discussing other requests keeps the proposal pending. Use `/clear` to reset the conversation session while keeping the proposal.
+When the assignment and work are settled, Director prompts you to create a proposal. Enter `/make-goal` on its own in the TUI, send `make-goal` as a standalone message in a Slack conversation thread, or use the proposal creation button in the Web UI. A proposal includes its manager, repository, objective, out-of-scope items, acceptance criteria, Gherkin, and constraints. The conversation shows its ID and revision. Several proposals can await approval at once; a proposal for another request leaves the existing ones pending. To revise a proposal, provide its ID and the changes you want. An update keeps the ID and increases its revision. Director asks which proposal you mean if the target is unclear.
 
-One human confirmation registers the goal with the selected manager. No second confirmation in manager is required. The goal records `director` as its creation origin and saves the approved proposal revision. AI text or a message to manager cannot register it without human confirmation.
+To prepare several proposals at once, append an instruction on the same line, for example `/make-goal one proposal per recommended Issue`. In Slack, you can send `make-goal one proposal per recommended Issue` with or without the slash. Each confirmed item becomes a separate pending proposal. Approve each proposal and choose whether to create its tracking Issue individually.
+
+Press `Ctrl+P` in the TUI to open “Goal proposals.” The list shows the ID, revision, and objective of each pending proposal. Select one with `↑↓` or `PageUp` / `PageDown` and press `Enter` to inspect it. Use `PageUp` / `PageDown` to read long details. In the detail view, use `↑↓` to choose “Register goal,” “Verify with Quint,” “Discuss this goal,” or “Dismiss proposal” and press `Enter` to confirm. “Verify with Quint” repairs and rechecks model defects when it can preserve the agreed requirements. The conversation reports completion and requests clarification when necessary. Press `Esc` to interrupt a running verification. “Discuss this goal” returns to the conversation with the proposal ID and revision attached. The input shows the attachment for your next message. Press `Esc` to detach it before sending. In a proposal detail or list, `Esc` returns to the preceding view. You can open the list while drafting a message.
+
+The list reflects pending proposals saved by the daemon. Registration, verification, and dismissal affect only the selected proposal. A successful Quint check updates its revision. Review the verified source before registering. Acceptance and completion are separate; check the displayed result. An attempt to act on an older revision or an already processed proposal displays the rejection reason. Discussing changes or using `/clear` to reset the conversation session keeps pending proposals.
+
+Select **Register goal** to open the Issue confirmation. The TUI initially selects **Do not create an issue**. Press `Esc` to return to the proposal details, or confirm either choice to save the agreement and hand it to the assigned manager.
+
+Handoff completion is separate from registration completion. The manager registers one goal when a single repository can satisfy it, or an Epic with repository-specific child goals when several repositories must change. If you choose **Create issue**, TAKT creates one tracking issue on the proposal repository’s `origin` and links it to the goal or Epic. No second approval of the same proposal in manager is required.
+
+The objective, acceptance criteria, Gherkin, constraints, and scope exclusions are preserved. The Epic's creation history retains the original, and every acceptance criterion belongs to a child goal. If the agreement must change, the manager calls `takt_register_director_goal` with `decision: { kind: 'return', reason }` to return the approved original and the reason registration cannot proceed to Director without creating a human inquiry, goal, or Epic. Director's AI reads the saved original and reason and discusses revisions with the human in the Director conversation. Returning ends that handoff; answers and restarts never resume registration of the original proposal. A new human registration-button action sends the revised proposal as a new handoff. Goals retain `creationOrigin: director`, initial `questionRoute: director`, and the approved proposal revision. AI output and ordinary relayed messages grant no approval.
+
+The registration decision and goal/Epic IDs are recorded and notified to the human. Handoff or registration failures retain the original and partial results and notify the human. They never retry automatically, and daemon or manager restarts do not create duplicate artifacts from the same proposal.
 
 ## Confirm through Slack
 
@@ -53,11 +90,13 @@ director:
 
 Use the same Slack App as manager and invite the bot to the director channel. Set `TAKT_SLACK_APP_TOKEN` and `TAKT_SLACK_BOT_TOKEN` in the shell that starts the daemon. Keep tokens out of configuration files. Restart the daemon after changing Slack settings. See the [configuration guide](./configuration.md#slack-conversations-with-director) for setup.
 
-Proposals also appear in the configured channel. Click “Register goal” to register or “Dismiss proposal” to dismiss. In Japanese these buttons are “登録する” and “登録案を取り下げる.” Confirm the current proposal rather than an older revision.
+Proposals also appear in the configured channel. Click **Register goal** and confirm the Issue choice in the thread to hand the proposal to its manager. Click **Verify with Quint** to verify the current revision or **Dismiss proposal** to dismiss it. Check the proposal revision before proceeding.
+
+Ask director to show the proposals again, for example with “登録案出して.” Slack receives a new post with registration buttons for each pending proposal. Previous posts are left unchanged. Actions on outdated buttons are rejected after checking the proposal ID and revision. The same conversation in the TUI shows a summary of the list.
 
 `director.slack.allowed_user_ids` applies to messages and director registration and inquiry buttons. A registration click from a user outside the list does not register a goal. The key is required when Slack is configured; an empty list accepts no users' messages or actions. Manager inquiry operations use the separate `manager.slack.allowed_user_ids` list.
 
-Replies to permitted users stay in the original thread, and new notifications are grouped by turn. Acceptance and completion are separate: check the registration result. Without `director.slack`, director neither sends nor receives Slack messages.
+Director acknowledges permitted users' messages in the original thread. Reply bodies are new posts in the configured channel, without a link to the original message or a mention of its author. This also applies to messages sent within an existing thread. Human inquiries continue in their own threads. New notifications are grouped by turn and posted to the channel. Acceptance and completion are separate: check the registration result. Without `director.slack`, director neither sends nor receives Slack messages.
 
 ## Decide who answers questions
 
@@ -83,6 +122,12 @@ The answer records `human` or `director` in `answeredBy`, separately from `sourc
 For a goal started in manager, tell director “Take over this goal” to delegate ordinary questions. This is promotion. Say “I will handle this goal myself” to return questions to the human. Identify the repository and goal so the target is clear.
 
 Director uses `takt_set_goal_question_route` only in response to a current human instruction. It does not switch based on its own decision or a watcher event. Pending questions are rerouted too, but the six human question types remain human after promotion. The creation origin (`creationOrigin`) and past answers stay unchanged; `questionRoute` records the current route.
+
+## Delete a finished goal
+
+Press `Ctrl+G`, select a completed or aborted goal and press `D`. Check the goal ID and repository path, then select Delete and press `Enter`. Cancel is selected by default.
+
+Deletion uses the same rules as the Manager goal menu. It removes the goal record, its task records and its saved Manager events. A pending or running task or a reference from an Epic prevents deletion. The Director TUI reports the result and updates the list after deletion succeeds.
 
 ## Remove a manager (fire)
 

@@ -5,6 +5,10 @@ import type { Provider, ProviderAgent } from '../infra/providers/types.js';
 import type { FormalSpecVerificationResult } from '../features/interactive/formalSpecVerification.js';
 import { runFormalSpecVerification, cleanupFormalSpecVerificationArtifacts } from '../features/interactive/formalSpecVerification.js';
 import { loadTemplate } from '../shared/prompts/index.js';
+import { withExecutionEnvironment } from '../shared/utils/execution-env.js';
+import { PROVIDER_NATIVE_STRUCTURED_OUTPUT_TOOL_NAME } from '../shared/types/provider.js';
+import { MAX_CONVERSATION_TEXT_BYTES } from '../shared/types/conversation-activity.js';
+import { getLabel } from '../shared/i18n/index.js';
 
 vi.mock('../features/interactive/formalSpecVerification.js', () => ({
   runFormalSpecVerification: vi.fn(), cleanupFormalSpecVerificationArtifacts: vi.fn(),
@@ -16,7 +20,8 @@ const success = { persona: 'manager', status: 'done' as const, timestamp: new Da
 function fixture(mode = true) {
   const call = vi.fn<ProviderAgent['call']>();
   const setup = vi.fn<Provider['setup']>(() => ({ call }));
-  const executor = createManagerTurnExecutor('/repo', { ctx: { provider: makeProvider({ setup }), providerType: 'mock', model: undefined, lang: 'ja' },
+  const executor = createManagerTurnExecutor('/repo', { ctx: { provider: makeProvider({ setup,
+    nativeStructuredOutputToolName: PROVIDER_NATIVE_STRUCTURED_OUTPUT_TOOL_NAME }), providerType: 'mock', model: undefined, lang: 'ja' },
     strategy: { systemPrompt: 'manager system prompt' } });
   const input = { prompt: '/verify', sessionId: 'same-conversation', assignment: { kind: 'repository' as const, repositoryDirectory: '/repo' },
     abortSignal: new AbortController().signal, verify: { repositoryDirectory: '/repo', mode, comments: false, modelCheckTimeoutSeconds: 42 },
@@ -25,6 +30,46 @@ function fixture(mode = true) {
 }
 beforeEach(() => { vi.clearAllMocks(); vi.mocked(runFormalSpecVerification).mockResolvedValue(verification); });
 afterEach(() => { vi.restoreAllMocks(); });
+it('redacts assigned credentials before verification artifacts, streamed tools and the returned message', async () => {
+  const f = fixture(); const onToolEvent = vi.fn();
+  f.call.mockImplementation(async (_prompt, options) => {
+    options.onStream!({ type: 'tool_result', data: { content: 'fixture-verification-value', isError: false } });
+    return { ...success, content: 'generated specification',
+      structuredOutput: { message: 'verified fixture-verification-value', summary: null } };
+  });
+  const result = await withExecutionEnvironment({ GH_TOKEN: 'fixture-verification-value' },
+    () => f.executor.execute({ ...f.input, onToolEvent }));
+  expect(runFormalSpecVerification).toHaveBeenCalledWith('generated specification', '/repo', expect.any(Object));
+  expect(result.message).toBe('verified [REDACTED]');
+  expect(onToolEvent).toHaveBeenCalledTimes(2);
+  expect(onToolEvent.mock.calls.filter(([event]) => event.type === 'tool_result')
+    .map(([event]) => event.type === 'tool_result' ? event.data.content : undefined)).toEqual(['[REDACTED]', '[REDACTED]']);
+});
+
+it('does not verify a generated specification after secret redaction changes its contents', async () => {
+  const f = fixture();
+  const secret = 'fixture-generated-spec-secret';
+  f.call.mockResolvedValue({ ...success, content: `module ${secret} {}`, sessionId: 'generated-session' });
+
+  const result = await withExecutionEnvironment({ GH_TOKEN: secret }, () => f.executor.execute(f.input));
+
+  expect(runFormalSpecVerification).not.toHaveBeenCalled();
+  expect(result.message).toContain(getLabel('manager.verifySensitiveSpecRejected', 'ja'));
+  expect(result.message).toContain('[REDACTED]');
+  expect(result.message).not.toContain(secret);
+});
+it('redacts secrets that appear after parsing an escaped interpretation response', async () => {
+  const f = fixture();
+  const secret = 'fixture-verification-secret';
+  f.call.mockResolvedValueOnce({ ...success, content: '```quint\nmodule csv {}\n```', sessionId: 'generated' });
+  f.call.mockResolvedValueOnce({ ...success, structuredOutput: undefined,
+    content: '{"message":"fixture\\u002dverification\\u002dsecret","summary":null}', sessionId: 'interpreted' });
+
+  const result = await withExecutionEnvironment({ GH_TOKEN: secret }, () => f.executor.execute(f.input));
+
+  expect(result.message).toBe('[REDACTED]');
+  expect(result.message).not.toContain(secret);
+});
 it('carries workspace access through both OpenCode verification calls while retaining read-only tools', async () => {
   const call = vi.fn<ProviderAgent['call']>()
     .mockResolvedValueOnce({ ...success, content: 'generated specification', sessionId: 'generated' })
@@ -97,8 +142,10 @@ it.each([
   const controller = new AbortController();
   const events: string[] = [];
   const failure = new Error('generation failed');
+  const text = 'a'.repeat(16378) + ' sk-abcdefghijk\n末尾';
+  const expected = 'a'.repeat(16378) + ' [REDACTED]\n末尾';
   f.call.mockImplementationOnce(async (_prompt, options) => {
-    options.onStream!({ type: 'text', data: { text: '仕様を作成しています。' } });
+    options.onStream!({ type: 'text', data: { text } });
     if (cancelled) controller.abort();
     if (ending === 'throw') throw failure;
     return { ...success, status: ending === 'error' ? 'error' : 'done', content: 'generated specification',
@@ -110,7 +157,9 @@ it.each([
   if (ending === 'done' && !cancelled) await execution;
   else if (ending === 'throw') await expect(execution).rejects.toBe(failure);
   else await expect(execution).rejects.toThrow();
-  expect(events).toEqual(cancelled ? ['settled'] : ['仕様を作成しています。', 'settled']);
+  expect(events.at(-1)).toBe('settled');
+  expect(events.slice(0, -1).join('')).toBe(cancelled ? '' : expected);
+  for (const chunk of events.slice(0, -1)) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(MAX_CONVERSATION_TEXT_BYTES);
   expect(f.call).toHaveBeenCalledTimes(ending === 'done' && !cancelled ? 2 : 1);
   if (ending === 'done' && !cancelled) {
     expect(runFormalSpecVerification).toHaveBeenCalledOnce();
@@ -138,28 +187,32 @@ it('flushes generation and interpretation text separately and suppresses interpr
   expect(onText).toHaveBeenCalledExactlyOnceWith('仕様を作成します。');
   expect(cleanupFormalSpecVerificationArtifacts).toHaveBeenCalledExactlyOnceWith(verification);
 });
-it.each([false, true])('publishes only tool-closed interpretation text (withTool=%s)', async (withTool) => {
+it.each([false, true])('publishes only normal-tool interpretation text and suppresses final-output text (withTool=%s)', async (withTool) => {
   const f = fixture();
   const messages: string[] = [];
   const structuredOutput = { message: '検証結果', summary: null };
+  const text = 'a'.repeat(16378) + ' sk-abcdefghijk\n' + 'あ'.repeat(6000) + '後続';
+  const expected = 'a'.repeat(16378) + ' [REDACTED]\n' + 'あ'.repeat(6000) + '後続';
   f.call.mockImplementationOnce(async (_prompt, options) => {
     options.onStream!({ type: 'text', data: { text: '仕様を作成します。' } });
     return { ...success, content: 'generated specification' };
   });
   f.call.mockImplementationOnce(async (_prompt, options) => {
     expect(messages).toEqual(['仕様を作成します。']);
-    options.onStream!({ type: 'text', data: { text: '検証ログを読みます。' } });
+    options.onStream!({ type: 'text', data: { text } });
     if (withTool) {
       options.onStream!({ type: 'tool_use', data: { id: 'read', tool: 'Read', input: {} } });
-      expect(messages).toEqual(['仕様を作成します。', '検証ログを読みます。']);
+      expect(messages.slice(1).join('')).toBe(expected);
       options.onStream!({ type: 'tool_result', data: { id: 'read', content: '', isError: false } });
     }
-    options.onStream!({ type: 'text', data: { text: '解釈しました。' } });
+    options.onStream!({ type: 'text', data: { text: '解釈しました。'.repeat(6000) } });
     options.onStream!({ type: 'text', data: { text: JSON.stringify(structuredOutput) } });
+    options.onStream!({ type: 'tool_use', data: { id: 'final', tool: 'StructuredOutput', input: structuredOutput } });
     return { ...success, content: '', structuredOutput };
   });
   const result = await f.executor.execute({ ...f.input, onText: (text) => messages.push(text) });
-  expect(messages).toEqual(withTool ? ['仕様を作成します。', '検証ログを読みます。'] : ['仕様を作成します。']);
+  expect(messages.join('')).toBe('仕様を作成します。' + (withTool ? expected : ''));
+  for (const chunk of messages) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(MAX_CONVERSATION_TEXT_BYTES);
   expect(result).toMatchObject({ message: '検証結果', summary: null, assignment: f.input.assignment });
   expect(runFormalSpecVerification).toHaveBeenCalledExactlyOnceWith('generated specification', '/repo', {
     abortSignal: f.input.abortSignal, modelCheckTimeoutSeconds: 42,

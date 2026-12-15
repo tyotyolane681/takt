@@ -39,7 +39,8 @@ const sdk = vi.hoisted(() => ({ on: vi.fn(), start: vi.fn(), disconnect: vi.fn()
 vi.mock('@slack/socket-mode', () => ({ LogLevel: { ERROR: 'error' }, SocketModeClient: class {
   on = sdk.on; start = sdk.start; disconnect = sdk.disconnect;
 } }));
-vi.mock('@slack/web-api', () => ({ WebClient: class { chat = { postMessage: sdk.post, update: sdk.update }; } }));
+vi.mock('@slack/web-api', async (importOriginal) => ({ ...await importOriginal<typeof import('@slack/web-api')>(),
+  WebClient: class { chat = { postMessage: sdk.post, update: sdk.update }; } }));
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -79,15 +80,16 @@ beforeEach(async () => {
     snapshot: vi.fn<DaemonIngress['snapshot']>(async (_id, request) => {
       const snapshot: ConversationSnapshot = { ...version, operationId, generation: 5,
         transferId: randomUUID(), conversationId: id, mode: 'initial', cancel: vi.fn(), complete: vi.fn(),
-        turnState: { version: 1, assignment, session: { provider: 'mock', model: null, sessionId: 'same-session' }, revision: 4, pending: { revision: 4, repositoryDirectory, summary: { objective: 'work', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] } }, approval: null },
+        turnState: { version: 1, assignment, session: { provider: 'mock', model: null, sessionId: 'same-session' }, revision: 4, proposals: [{ proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',  revision: 4, repositoryDirectory, summary: { objective: 'work', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] } }], approvals: [] },
         items: (async function* () { yield* items; })() };
       request?.capture?.(snapshot);
       return snapshot;
     }),
   };
-  input = createDaemonConversationInput({ configDirectory: process.env.TAKT_CONFIG_DIR!, images: new ManagerImageAttachments({ hasImageReference: async () => false }), onImageCleanupError: (error: unknown) => { throw error; }, ingress, resolveAssignment: async (selected) => selected });
+  input = createDaemonConversationInput({ language: 'en', configDirectory: process.env.TAKT_CONFIG_DIR!, historyRetention: { retain: vi.fn(() => vi.fn()) }, images: new ManagerImageAttachments({ hasImageReference: async () => false }), onImageCleanupError: (error: unknown) => { throw error; }, ingress, resolveAssignment: async (selected) => selected });
   slack = await createDaemonSlackPorts({ configDirectory: process.env.TAKT_CONFIG_DIR!, input,
-    repositories: [{ repositoryDirectory, resolveAssignment: async () => assignment, channelId: 'C1', allowedUserIds: ['U1', 'U2'], language: 'en' }],
+    managerAllowedUserIds: ['U1', 'U2'],
+    repositories: [{ repositoryDirectory, resolveAssignment: async () => assignment, channelId: 'C1', language: 'en' }],
     tokens: { appToken: 'fake-app', botToken: 'fake-bot' }, clientFactory: createSlackClient });
 });
 afterEach(async () => { await slack.close(); await input.close(); });
@@ -156,7 +158,7 @@ it.each([
       question: expect.objectContaining({ id: questionId, body, options: ['Export', 'Import'], recommendation: 'Export',
         operation: expect.objectContaining({ cwd: repository }) }) }));
     const question = await new StandaloneInquiryStore(configDirectory, owner).get(questionId);
-    const expected = buildSlackInquiry({ goalId: null, owner, question }, 'en', 'expected');
+    const expected = buildSlackInquiry({ goalId: null, owner, question }, 'en', 'expected', 'Manager');
     expect(sdk.post).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'CW', text: expected.text }));
   } finally {
     await mcp.close(); await server.close(); await port.close(); await client.close(); await conversations.close();
@@ -199,7 +201,7 @@ it.each(['unchanged', 'removed', 'empty'] as const)('posts an MCP-created standa
     const output = { kind: 'inquiry' as const, target, question };
     await portA.delivery.deliver(workspaceId, output, version);
     await portB.delivery.deliver(workspaceId, output, version);
-    const expected = buildSlackInquiry({ ...target, question }, 'en', 'expected');
+    const expected = buildSlackInquiry({ ...target, question }, 'en', 'expected', 'Manager');
     expect(sdk.post).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'CB', text: expected.text }));
     const posted = sdk.post.mock.calls[0]![0] as { blocks: unknown[] };
     expect(posted.blocks.slice(0, -1)).toEqual(expected.blocks.slice(0, -1));
@@ -217,6 +219,16 @@ it.each(['unchanged', 'removed', 'empty'] as const)('posts an MCP-created standa
       request?.capture?.(snapshot);
       return snapshot;
     });
+    const inquiryThread = { teamId: 'T1', userId: 'U1', channelId: 'CB', parentTs: 'posted-1' };
+    await portB.receive({ ...inquiryThread, channelId: 'CA' }, 'Discuss: Why choose Export?');
+    expect(events).toHaveLength(0);
+    await portB.receive(inquiryThread, '相談: Why choose Export?');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ conversationId: workspaceId, event: { kind: 'human_command',
+      command: { kind: 'message', text: expect.stringContaining(questionId) } } });
+    expect(events[0]?.event).toMatchObject({ command: { text: expect.stringContaining('Why choose Export?') } });
+    expect(await store.get(questionId)).toMatchObject({ status: 'pending' });
+    events.length = 0;
     beforeSave = async (event) => {
       if (event.event.kind !== 'inquiry_answer') throw new Error('Expected a question answer');
       expect(await answerConversationInquiry(event.event.command, selected, configDirectory, { signal: new AbortController().signal,
@@ -265,7 +277,7 @@ it('accepts Slack and TUI commands and reads and interrupts while another save i
   const opened = await input.open(selected, { deliver: async () => ({ kind: 'delivered' }) });
   await emit(message('next', '1700000000.000003'));
   expect(await input.submit({ attachmentId: opened.attachmentId, requestId: 'approve', speaker: selected.speaker,
-    command: { kind: 'approve_summary', revision: 4, conversationId: id } })).toMatchObject({ kind: 'accepted' });
+    command: { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', kind: 'approve_summary', revision: 4, conversationId: id } })).toMatchObject({ kind: 'accepted' });
   expect((await input.snapshot(opened.attachmentId)).operationId).toBe(operationId);
   await input.submit({ attachmentId: opened.attachmentId, requestId: 'stop', speaker: selected.speaker,
     command: { kind: 'abort_turn', operationId, generation: 5 } });
@@ -313,19 +325,29 @@ it('posts inquiry changes from delivery and routes a bound reply through a lazy 
   expect(sdk.post).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: parentTs }));
 });
 it.each(['approve_summary', 'dismiss_summary'] as const)('keeps revision and conversation identity through a Slack %s button', async (kind) => {
-  await emit({ type: 'interactive', body: { type: 'block_actions', team: { id: 'T1' }, channel: { id: 'C1' }, user: { id: 'U1' },
+  const pending = { proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 4, repositoryDirectory,
+    summary: { objective: 'work', outOfScope: [], acceptanceCriteria: ['done'], constraints: [] } };
+  items = [{ kind: 'state', state: { conversationId: id, assignment, revision: 4, proposals: [pending], approvals: [], running: null, interrupted: false } }];
+  const click = (actionId: string) => emit({ type: 'interactive', body: { type: 'block_actions', team: { id: 'T1' }, channel: { id: 'C1' }, user: { id: 'U1' },
     container: { type: 'message', channel_id: 'C1', message_ts: 'proposal' }, message: { ts: 'proposal', thread_ts: 'origin' },
-    actions: [{ type: 'button', action_id: kind === 'approve_summary' ? 'takt_goal_approve' : 'takt_goal_dismiss', value: JSON.stringify({ conversationId: id, revision: 4 }) }] } });
+    actions: [{ type: 'button', action_id: actionId, value: JSON.stringify({ conversationId: id, proposalId: pending.proposalId, revision: pending.revision }) }] } });
+  if (kind === 'approve_summary') {
+    await click('takt_goal_approve');
+    expect(events).toEqual([]);
+    expect(sdk.post).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: 'origin', text: 'Create an issue for this goal?' }));
+    await click('takt_goal_issue_create');
+  } else await click('takt_goal_dismiss');
   expect(events).toHaveLength(1);
-  expect(events[0]!.event).toMatchObject({ kind: 'human_command', command: { kind, revision: 4, conversationId: id,
-    ...(kind === 'approve_summary' ? { requirePending: true } : {}) } });
+  expect(events[0]!.event).toMatchObject({ kind: 'human_command', command: { kind, proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: 4, conversationId: id,
+    ...(kind === 'approve_summary' ? { requirePending: true, createIssue: true } : {}) } });
   expect(sdk.post).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: 'origin' }));
 });
 it.each(['takt_goal_approve', 'takt_goal_dismiss'])('rejects a Slack %s button for another conversation before admission', async (actionId) => {
   const foreign = conversationId({ kind: 'repository', repositoryDirectory: '/other' });
   await emit({ type: 'interactive', body: { type: 'block_actions', team: { id: 'T1' }, channel: { id: 'C1' }, user: { id: 'U1' },
     container: { type: 'message', channel_id: 'C1', message_ts: 'proposal' }, message: { ts: 'proposal', thread_ts: 'origin' },
-    actions: [{ type: 'button', action_id: actionId, value: JSON.stringify({ conversationId: foreign, revision: 4 }) }] } });
+    actions: [{ type: 'button', action_id: actionId, value: JSON.stringify({ conversationId: foreign, revision: 4,
+      proposalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }) }] } });
   expect(events).toEqual([]);
   expect(ingress.accept).not.toHaveBeenCalled();
 });
@@ -385,4 +407,21 @@ it('checks the operation repository for standalone workspace inquiries on delive
     expect(events).toHaveLength(1);
     expect(events[0]?.event).toMatchObject({ kind: 'inquiry_answer', command: { target, questionId: question.id } });
   } finally { await portA.close(); await portB.close(); await client.close(); }
+});
+
+
+it.each(['question', 'operation_request'] as const)('routes an explicit Slack consultation for a %s as conversation', async (kind) => {
+  const question = createInquiry({ kind, body: 'Does this operation affect other jobs?' });
+  const target = { goalId: randomUUID(), repositoryDirectory };
+  items = [{ kind: 'inquiry', inquiry: { target, question, objective: 'Goal' } }];
+  await slack.delivery.deliver(id, { kind: 'inquiry', target, question }, version);
+  const parentTs = 'posted-1';
+  await emit(message('Discuss: ', '1700000000.000015', { thread_ts: parentTs }));
+  expect(events).toEqual([]);
+  await emit(message('Discuss: what is the scope?', '1700000000.000016', { thread_ts: parentTs }));
+  expect(events).toHaveLength(1);
+  expect(events[0]?.event).toMatchObject({ kind: 'human_command', command: { kind: 'message', text: expect.stringContaining(question.id) } });
+  expect(events[0]?.event).toMatchObject({ command: { text: expect.stringContaining(repositoryDirectory) } });
+  expect(events[0]?.event).toMatchObject({ command: { text: expect.stringContaining('what is the scope?') } });
+  expect(sdk.post).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: parentTs }));
 });

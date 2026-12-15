@@ -45,7 +45,17 @@ export function createPartStep(step: WorkflowStep, part: PartDefinition): Normal
   return {
     name: `${step.name}.${part.id}`,
     engineSynthesized: true,
-    internalPromptContext: { kind: 'team_part', ownerStepName: step.name, partName: part.id },
+    internalPromptContext: {
+      kind: 'team_part',
+      ownerStepName: step.name,
+      partName: part.id,
+      parentMachineCheckIds: step.machineChecks?.map((check) => check.uses),
+      ...(step.machineChecks === undefined ? {} : {
+        parentMachineCheckGuidance: step.machineChecks.flatMap(({ definition }) => (
+          definition.guidance === undefined ? [] : [definition.guidance]
+        )),
+      }),
+    },
     description: part.title,
     persona: partPersona,
     personaPath: partPersonaPath,
