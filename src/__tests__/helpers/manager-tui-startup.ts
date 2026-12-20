@@ -106,6 +106,15 @@ it.each(['ja', 'en'] as const)('offers /make-goal, /verify and /clear with their
   expect(context.client.submit).not.toHaveBeenCalled();
 });
 
+it.each(['ja', 'en'] as const)('offers /paste-image with its description when the draft is /pa in %s', async (lang) => {
+  const context = mount(lang);
+  context.app.stdin.write('/pa');
+  await waitFor(() => expect(completionRows(context.app.lastFrame()!)).toEqual([
+    `❯ /paste-image  ${getLabel('interactive.commands.pasteImage', lang)}`,
+  ]));
+  expect(context.client.submit).not.toHaveBeenCalled();
+});
+
 it('accepts /ma with Tab without sending, then executes /make-goal on Enter', async () => {
   const context = mount();
   context.app.stdin.write('/ma');

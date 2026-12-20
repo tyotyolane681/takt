@@ -396,7 +396,7 @@ See the [Builtin Catalog](./docs/builtin-catalog.md) for all workflows and perso
 
 Manager conversations run in the daemon, so work continues after you close the TUI. Reopen it for the same repository or workspace to continue the conversation. See [Goal Management](./docs/goal-management.md) for goal registration, conversation recovery, and interruption. Use `takt daemon stop` to stop the daemon.
 
-Manager accepts pasted images and keeps referenced images with the conversation. When manager includes a saved image path in a task's instructions, TAKT copies the image into the task's attachments for the workflow to read. Finished goals stay out of the active goal context; use `Ctrl+G` to find them and choose Delete.
+Manager accepts pasted images (`Ctrl+V`, or `/paste-image` when your terminal does not deliver `Ctrl+V` to the TUI) and keeps referenced images with the conversation. When manager includes a saved image path in a task's instructions, TAKT copies the image into the task's attachments for the workflow to read. Finished goals stay out of the active goal context; use `Ctrl+G` to find them and choose Delete.
 
 Set `manager.runtime_assignments` in `config.yaml` to list the runtime assignments manager may choose for each task. The names refer to `provider.assignments` in `runtime.yaml`; a task keeps its selected assignment when retried or requeued. `manager.refresh_interval_ms` or `TAKT_MANAGER_REFRESH_INTERVAL_MS` controls the TUI refresh interval. See [Goal Management](./docs/goal-management.md) and the [configuration guide](./docs/configuration.md).
 

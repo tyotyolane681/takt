@@ -304,3 +304,46 @@ it('detaches on Ctrl+C while preparing an image and never submits a late complet
     preparation.resolve({ id: imageId, placeholder: '[Image #1]', path: '/private/manager-images/image-1.png' });
   }
 });
+
+it('attaches the clipboard image on /paste-image Enter without submitting the command text', async () => {
+  const context = mountImages();
+  context.app.stdin.write('/paste-image');
+  await waitFor(() => expect(promptFrame(context)).toContain('/paste-image'));
+  context.app.stdin.write(ENTER);
+
+  await waitFor(() => expect(promptFrame(context)).toContain('[Image #1]'));
+  expect(promptFrame(context)).not.toContain('/paste-image');
+  expect(readClipboardImage).toHaveBeenCalledOnce();
+  expect(context.client.prepareImage).toHaveBeenCalledOnce();
+  expect(context.client.submit).not.toHaveBeenCalled();
+  context.app.stdin.write(ENTER);
+  await waitFor(() => expect(context.client.commands()).toEqual([
+    { kind: 'message', text: '[Image #1]', imageAttachmentIds: [imageId] },
+  ]));
+});
+
+it('shows the failure notice for /paste-image, sends nothing, and leaves the input usable', async () => {
+  const context = mountImages();
+  vi.mocked(readClipboardImage).mockRejectedValueOnce(new Error('Clipboard read failed'));
+  context.app.stdin.write('/paste-image');
+  await waitFor(() => expect(promptFrame(context)).toContain('/paste-image'));
+  context.app.stdin.write(ENTER);
+
+  await waitFor(() => expect(context.app.lastFrame()).toContain(getLabel('tui.errors.imagePasteFailed', 'en')));
+  expect(context.client.submit).not.toHaveBeenCalled();
+  expect(context.client.prepareImage).not.toHaveBeenCalled();
+  context.app.stdin.write('次');
+  await waitFor(() => expect(promptFrame(context)).toContain('次'));
+  context.app.stdin.write(ENTER);
+  await waitFor(() => expect(context.client.commands()).toEqual([{ kind: 'message', text: '次' }]));
+});
+
+it('treats /paste-image mixed with other text as an ordinary message', async () => {
+  const context = mountImages();
+  context.app.stdin.write('see /paste-image');
+  await waitFor(() => expect(promptFrame(context)).toContain('see /paste-image'));
+  context.app.stdin.write(ENTER);
+
+  await waitFor(() => expect(context.client.commands()).toEqual([{ kind: 'message', text: 'see /paste-image' }]));
+  expect(readClipboardImage).not.toHaveBeenCalled();
+});
