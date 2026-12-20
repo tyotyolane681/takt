@@ -273,6 +273,14 @@ it('withdraws the displayed proposal when a /make-goal prefix becomes ordinary c
   });
 });
 
+it('keeps the displayed proposal when /paste-image is typed without sending dismiss_summary', async () => {
+  const context = mount();
+  await showProposal(context);
+  context.app.stdin.write('/paste-image');
+  await waitFor(() => expect(promptFrame(context)).toContain('/paste-image'));
+  expect(context.client.commands()).toEqual([]);
+});
+
 it.each(['ja', 'en'] as const)('sends the summary instruction but displays only short processing status in %s', async (lang) => {
   const context = mount(lang);
   const { client, app } = context;

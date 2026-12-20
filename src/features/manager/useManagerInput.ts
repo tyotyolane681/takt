@@ -9,7 +9,7 @@ import type { SaveManagerAnswer, useManagerQuestionAnswer } from './useManagerQu
 import type { useManagerSummaryApproval } from './useManagerSummaryApproval.js';
 import type { PendingSummary } from '../../infra/conversations/schema.js';
 import type { ManagerSelectedTarget, ManagerSelectionCommand, useManagerSelection } from './useManagerSelection.js';
-import { CLEAR_COMMAND, MAKE_GOAL_COMMAND } from './conversationCommands.js';
+import { CLEAR_COMMAND, MAKE_GOAL_COMMAND, PASTE_IMAGE_COMMAND } from './conversationCommands.js';
 
 export function useManagerInput({
   exiting, active, isRegistering, savingAnswer, editorRef, edit, submit, onExit, contentWidth, canApprove, abortTurn,
@@ -57,7 +57,7 @@ export function useManagerInput({
     if (!isRegistering() && pending !== null
       && answerTarget === null && discussion === null && !selection.isOpen() && abortTarget === null
       && next.text !== editorRef.current.text
-      && !(next.text.trim() !== '' && [MAKE_GOAL_COMMAND, '/verify', CLEAR_COMMAND].some((command) => command.startsWith(next.text.trim())))) {
+      && !(next.text.trim() !== '' && [MAKE_GOAL_COMMAND, '/verify', CLEAR_COMMAND, PASTE_IMAGE_COMMAND].some((command) => command.startsWith(next.text.trim())))) {
       summaryApproval.dismiss(pending);
     }
     edit(next);
@@ -154,6 +154,10 @@ export function useManagerInput({
     if (submitInput) {
       if (key.shift || key.meta) {
         editDraft(applyEditorKey(editorRef.current, { kind: 'newline' }));
+      } else if (answerTarget === null && editorRef.current.text.trim() === PASTE_IMAGE_COMMAND) {
+        edit(createEditorState(''));
+        slashCompletion.reset();
+        images.paste.captureClipboard();
       } else if (editorRef.current.text.trim() !== '') {
         const text = editorRef.current.text;
         edit(commitEditorInput(editorRef.current, text));

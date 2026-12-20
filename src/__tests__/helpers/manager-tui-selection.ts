@@ -1,6 +1,7 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
 import type { SnapshotItem } from '../../features/manager/conversationPort.js';
+import { readClipboardImage } from '../../features/interactive/clipboardImage.js';
 import { getLabel } from '../../shared/i18n/index.js';
 import { goalRecord } from './goal-fixtures.js';
 import { ManagerClientDouble, cwd, mount, waitFor, promptFrame, ENTER, UP, DOWN, ESC, QUESTION_MENU, GOAL_MENU } from './manager-tui-fixtures.js';
@@ -224,6 +225,20 @@ it('sends /make-goal as a free-text inquiry answer without requesting a goal pro
     expect(context.app.lastFrame()).toContain('/make-goal');
     expectInputHint(context);
   });
+});
+
+it('sends /paste-image as a free-text inquiry answer without reading the clipboard', async () => {
+  const item = question();
+  const context = mounted([item]);
+  vi.mocked(readClipboardImage).mockClear();
+  await openAnswer(context);
+  context.app.stdin.write('/paste-image');
+  await waitFor(() => expect(promptFrame(context)).toContain('/paste-image'));
+  context.app.stdin.write(ENTER);
+  await waitFor(() => expect(context.client.commands()).toEqual([{
+    kind: 'answer_question', target: item.inquiry.target, questionId: item.inquiry.question.id, answer: { text: '/paste-image' },
+  }]));
+  expect(readClipboardImage).not.toHaveBeenCalled();
 });
 
 it('keeps the standalone owner and does not substitute a goal target when sending an answer', async () => {
