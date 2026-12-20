@@ -128,6 +128,18 @@ mcp:
 
 `command` は利用するサーバーの実行ファイルへ置き換えてください。ブラウザ MCP は同梱せず、既定でも有効にしません。manager には `defaults.servers` と persona の割り当てを合成し、persona の除外と `internal_agents.selector.exclude` を適用します。manager 自身の TAKT MCP は常に追加し、利用者が同名のサーバーを定義した場合も manager 自身の定義を優先します。
 
+## ナレッジの保存
+
+共有ナレッジ（`git-knowledge`）が `takt knowledge setup` で設定され有効なとき、manager がナレッジを保存するのは次の 2 つの契機に限ります。ゴールの完成を記録するときと、失敗した run の復旧を記録するときに原因が証拠で確認できているときです。manager の会話は `knowledge.capture`（run だけが対象）の対象外です。
+
+- 保存の前に、`search_knowledge` で重複を確認します。
+- 確認済みで再利用できる判断だけを `propose_knowledge` で保存し、根拠（どのレポート、テスト結果、差分、ログから得たか）を含めます。
+- 推測、秘密、環境固有の値は保存しません。レビューの指摘で変わった判断も保存しません（run のレポートが capture されます）。
+- manager の会話では、`search_knowledge` と `propose_knowledge` を追加の許可設定なしで使えます。`deprecate_knowledge` と `review_knowledge` は使えません。
+- knowledge が未設定または無効のときは、保存を試みず、完成の処理は通常どおり進みます。
+
+run の capture を止めるには `knowledge.capture.enabled: false` を設定します（[Knowledge capture](./configuration.ja.md#knowledge-captureknowledgecapture)）。manager の保存を止めるには `knowledge.disabled: true` を設定します。
+
 ## イベントと監視
 
 監視処理はプロセスの消失や PR の状態変化などを観測し、変化や異常があるときだけイベントを届けます。manager の定期的な見回りは、上記の間隔でリポジトリごとに1回行います。時刻だけを条件に director を呼び出すことはありません。PID の生存や開始時刻を確認できない場合は、プロセスが終了したと決めつけません。会話ごとの常駐子プロセスがターンの準備・AI・MCP・業務操作を行い、daemon は受付・保存・配送・監視を担います。子の異常終了は実行中のターンの失敗として記録し、自動ではやり直しません。

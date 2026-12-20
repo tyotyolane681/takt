@@ -17,6 +17,8 @@ import { warn } from '../../shared/ui/index.js';
 import { invalidateGlobalConfigCache, loadGlobalConfig } from '../../infra/config/global/globalConfig.js';
 import { loadGlobalConfigTraceState } from '../../infra/config/global/globalConfigCore.js';
 import { loadProjectConfig, loadProjectConfigTraceState } from '../../infra/config/project/projectConfig.js';
+import { resolveManagerKnowledgeToolApproval } from '../knowledge/knowledgeToolApproval.js';
+import type { KnowledgeToolApproval } from '../../core/workflow/instruction/knowledge-context.js';
 import { withConfigSnapshot } from '../../infra/config/configSnapshot.js';
 
 export interface ManagerConversationContext {
@@ -27,6 +29,7 @@ export interface ManagerConversationContext {
   providerOptions?: StepProviderOptions;
   aiReviewPermissions?: boolean;
   mcpServers?: Record<string, McpServerConfig>;
+  knowledgeToolApproval?: KnowledgeToolApproval;
 }
 
 export interface ManagerConversationPlan {
@@ -101,11 +104,15 @@ function buildManagerConversationPlan(
   const instruction = instructionSource === undefined ? undefined
     : resolveRefToContent('manager', { manager: instructionSource }, cwd, 'instructions', context);
   if (persona === undefined || instruction === undefined || policy === undefined || knowledge === undefined) throw new Error('Manager facets are missing');
+  const knowledgeToolApproval = resolveManagerKnowledgeToolApproval(
+    resolveConfigValue(cwd, 'knowledge'), loadGlobalConfig().knowledge?.url, servers,
+  );
   return {
     ctx: {
       provider,
       providerType: resolved.provider, model: resolved.model, lang,
       providerOptions: configured, mcpServers: servers,
+      ...(knowledgeToolApproval === undefined ? {} : { knowledgeToolApproval }),
       aiReviewPermissions: managerConfig.permission === 'auto',
     },
     strategy: {

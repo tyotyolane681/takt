@@ -548,7 +548,11 @@ takt knowledge setup --url http://127.0.0.1:18790/mcp
 
 トークンの値は設定に書かず、環境変数名だけを書きます。agent は追加の許可設定なしで `search_knowledge`、`propose_knowledge`、`deprecate_knowledge` を使えます（`.claude/settings.json` の許可ルールは不要）。TAKT が許可するのはこの 3 つだけで、`edit: false` の step も含みます。`strict-readonly` の agent と report / status フェーズでは `search_knowledge` だけです。provider ごとの対応表は[ツールの自動許可](./configuration.ja.md#ツールの自動許可)を参照してください。詳しくは[設定 > Knowledge 自動検索](./configuration.ja.md#knowledge-自動検索knowledge)を参照してください。
 
-**任意の capture（既定は無効）。** `knowledge.capture.enabled: true` にすると、run が成功で完了した後に TAKT が run のレポートを読み、新しい知見を最大 3 件（`knowledge.capture.max_entries`）`propose_knowledge` で保存します。成功した run ごとに AI 呼び出しが 1 回増え、失敗しても run の結果は変わらず、実行内容は `knowledge-capture.json` に記録されます（`takt knowledge status` にも要約が出ます）。まず小さな repo で試し、保存されたエントリを確かめてから広げてください。詳細は[設定 > Knowledge capture](configuration.ja.md#knowledge-captureknowledgecapture)を参照してください。
+**capture（コード上の既定は無効）。** `takt knowledge setup` は、グローバル設定の `knowledge.capture` に値がないときだけ `knowledge.capture.enabled: true` を書きます。`enabled: false` を含む既存の値は上書きしません。コード上の既定は無効のままで、承認済みの `knowledge.url` がなければ capture は動きません。無効にするには `knowledge.capture.enabled: false` を設定します。
+
+manager も、ゴールの完成を記録するときと、原因が証拠で確認できた復旧を記録するときの 2 つの契機に限り、ナレッジを保存します。`search_knowledge` で重複を確認し、確認済みで再利用できる判断だけを根拠付きで `propose_knowledge` により保存し、推測、秘密、環境固有の値は保存しません。追加の許可設定なしで `search_knowledge` と `propose_knowledge` を使えます（`deprecate_knowledge` は使えません）。knowledge が未設定または無効のときは何もしません。
+
+`knowledge.capture.enabled: true` にすると、run が成功で完了した後に TAKT が run のレポートを読み、新しい知見を最大 3 件（`knowledge.capture.max_entries`）`propose_knowledge` で保存します。成功した run ごとに AI 呼び出しが 1 回増え、失敗しても run の結果は変わらず、実行内容は `knowledge-capture.json` に記録されます（`takt knowledge status` にも要約が出ます）。まず小さな repo で試し、保存されたエントリを確かめてから広げてください。詳細は[設定 > Knowledge capture](configuration.ja.md#knowledge-captureknowledgecapture)を参照してください。
 
 ## カスタマイズ
 
