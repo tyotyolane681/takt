@@ -1,3 +1,4 @@
+import * as agentUsecases from '../agents/agent-usecases.js';
 import { createElement } from 'react';
 import { render } from 'ink-testing-library';
 import { DirectorView } from '../features/director/DirectorView.js';
@@ -8,17 +9,20 @@ import { buildRunPaths, buildRunPathsFromRunsDirectory } from '../core/workflow/
 import { MAX_INLINE_IMAGE_BYTES } from '../shared/types/image-attachments.js';
 import { stripAnsi } from '../shared/utils/text.js';
 import { appendFile, mkdir, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
 import type { Server } from 'node:http';
+import type { Worker as ThreadWorker, WorkerOptions } from 'node:worker_threads';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
-import { stringify } from 'yaml';
+import { isMap, parseDocument, stringify } from 'yaml';
 import { z } from 'zod/v4';
 import { DirectorInquiryReminders } from '../features/daemon/directorInquiryReminders.js';
 import { FileDaemonWatchSource } from '../features/daemon/watchSource.js';
 import { WatchObservations } from '../features/daemon/watchers/observations.js';
 import { FileWatchRecords } from '../infra/daemon/watchRecords.js';
+import * as privateFiles from '../infra/daemon/privateFile.js';
 import { createConversationIpcServer } from '../features/daemon/conversationIpcServer.js';
 import { connectConversationIpc, DIRECTOR_HELLO_ID } from '../features/daemon/conversationReadiness.js';
 import * as conversationFrames from '../features/daemon/conversationFrames.js';
@@ -30,15 +34,16 @@ import { ConversationReadMetadataSchema } from '../features/manager/conversation
 import { ConversationIpcClient } from '../features/manager/conversationIpcClient.js';
 import type { PreparedConversationRuntime } from '../features/manager/conversationRuntime.js';
 import { RunMetaManager } from '../features/tasks/execute/runMeta.js';
+import { prepareWorkflowExecutionBundle, publishWorkflowExecutionBundle } from '../features/tasks/execute/workflowExecutionBundle.js';
 import { createWebUiServer, listenWebUiServer } from '../features/web-ui/server.js';
 import { DirectorConversations } from '../features/web-ui/director-conversations.js';
 import { DirectorDashboard } from '../features/web-ui/director-dashboard.js';
+import { settingsFields } from '../features/web-ui/settings-fields.js';
 import * as runStore from '../features/web-ui/run-store.js';
 import { registerProject } from '../infra/config/global/projectRegistry.js';
 import { createWorkspace, removeWorkspaceRepository } from '../infra/config/global/workspaceRegistry.js';
 import { getGlobalConfigDir } from '../infra/config/paths.js';
 import { invalidateGlobalConfigCache, loadGlobalConfig, saveGlobalConfig } from '../infra/config/global/globalConfig.js';
-import * as settingsPrivateFiles from '../infra/daemon/privateFile.js';
 import { updateSettingsYaml } from '../infra/config/settingsYaml.js';
 import { conversationId } from '../infra/conversations/identity.js';
 import { ConversationImageStore } from '../infra/conversations/imageAttachments.js';
@@ -55,7 +60,39 @@ import { deferred, humanTurnText } from './helpers/daemon-turn.js';
 import { saveCloneMeta } from '../infra/task/clone-meta.js';
 import { goalRecord } from './helpers/goal-fixtures.js';
 
-const doubles = vi.hoisted(() => ({ ensure: vi.fn() }));
+const doubles = vi.hoisted(() => ({
+  ensure: vi.fn(),
+  workflowLockRelease: undefined as { path: string; failures: number } | undefined,
+  pauseWorkflowReader: undefined as ((worker: ThreadWorker) => void) | undefined,
+}));
+vi.mock('node:worker_threads', async (original) => {
+  const threads = await original<typeof import('node:worker_threads')>();
+  const waitingWorker = new URL(`data:text/javascript,${encodeURIComponent(`
+    import { parentPort } from 'node:worker_threads';
+    parentPort.once('message', (code) => { throw Object.assign(new Error('Fixture workflow reader failure'), { code }); });
+  `)}`);
+  return { ...threads, Worker: class extends threads.Worker {
+    constructor(filename: string | URL, options?: WorkerOptions) {
+      const pause = String(filename).endsWith('/run-workflow-reader-worker.js') ? doubles.pauseWorkflowReader : undefined;
+      super(pause === undefined ? filename : waitingWorker, pause === undefined ? options : { ...options, execArgv: [] });
+      pause?.(this);
+    }
+  } };
+});
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    async unlink(path: Parameters<typeof fs.unlink>[0]) {
+      const fault = doubles.workflowLockRelease;
+      if (fault !== undefined && fault.path === path && fault.failures > 0) {
+        fault.failures--;
+        throw Object.assign(new Error('Workflow lock release failed'), { code: 'EIO' });
+      }
+      await fs.unlink(path);
+    },
+  };
+});
 vi.mock('../features/daemon/lifecycle.js', async (original) => ({
   ...await original<typeof import('../features/daemon/lifecycle.js')>(), ensureDaemon: doubles.ensure,
 }));
@@ -100,6 +137,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  // ink-testing-library has no stdout.rows, so avoid synchronous terminal probes during redraws.
+  vi.stubEnv('COLUMNS', '100');
+  vi.stubEnv('LINES', '24');
   directory = getGlobalConfigDir();
   clients = [];
   executed.mockClear();
@@ -171,13 +211,17 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const client of clients ?? []) client.close();
-  if (http !== undefined) {
-    await new Promise<void>((resolve) => { http.close(() => resolve()); http.closeAllConnections(); });
+  try {
+    for (const client of clients ?? []) client.close();
+    if (http !== undefined) {
+      await new Promise<void>((resolve) => { http.close(() => resolve()); http.closeAllConnections(); });
+    }
+    await ipc?.close();
+    await fixture?.close();
+    await dispatcher?.close();
+  } finally {
+    vi.unstubAllEnvs();
   }
-  await ipc?.close();
-  await fixture?.close();
-  await dispatcher?.close();
 });
 
 function manager(path: string): { kind: 'repository'; repositoryDirectory: string } {
@@ -277,13 +321,660 @@ it('edits project YAML verbatim and rejects stale revisions, invalid config and 
   }
 });
 
+it('creates workflow YAML in the selected scope and keeps revisions independent', async () => {
+  const project = await registerProject({ globalConfigDirectory: directory, projectDirectory: repository, command: 'ui' });
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const editor = `${origin}/api/workflow-editor`;
+  const global = `${editor}?scope=global`;
+  const local = `${editor}?scope=project&project=${project.id}`;
+  expect((await fetch(global)).status).toBe(403);
+  await expect((await fetch(global, { headers })).json()).resolves.toEqual({ files: [] });
+  const file = '&file=demo.yaml';
+  const draft = z.object({ file: z.string(), revision: z.string(), content: z.string() })
+    .parse(await (await fetch(global + file + '&draft=1', { headers })).json());
+  expect(draft).toMatchObject({ file: 'demo.yaml', revision: 'missing' });
+  const save = (scope: string, content: string, revision: string) => fetch(scope + file,
+    { method: 'POST', headers, body: JSON.stringify({ content, revision }) });
+  expect((await save(global, 'steps: []\n', draft.revision)).status).toBe(422);
+  expect((await save(global, draft.content, draft.revision)).status).toBe(200);
+  expect((await save(global, draft.content, draft.revision)).status).toBe(409);
+  const localContents = '# Local rules\n' + draft.content;
+  expect((await save(local, localContents, draft.revision)).status).toBe(200);
+  const localPath = join(repository, '.takt', 'workflows', 'demo.yaml');
+  const duplicate = parseDocument(localContents);
+  const firstStep = duplicate.getIn(['steps', 0], true);
+  if (!isMap(firstStep)) throw new Error('Expected a workflow step in the scaffold');
+  duplicate.addIn(['steps'], firstStep.clone());
+  const localRevision = createHash('sha256').update(localContents, 'utf8').digest('hex');
+  const rejected = await save(local, duplicate.toString(), localRevision);
+  expect(rejected.status).toBe(422);
+  await expect(rejected.text()).resolves.toContain('ステップ名が重複しています。');
+  await expect((await fetch(local + file, { headers })).json()).resolves.toMatchObject({ content: localContents });
+  await expect((await fetch(global + file, { headers })).json()).resolves.toMatchObject({ content: draft.content });
+  expect(await readFile(localPath, 'utf8')).toBe(localContents);
+  expect((await fetch(global + '&file=../config.yaml', { headers })).status).toBe(400);
+});
+
+it.each(['YAML', 'fragment'] as const)('keeps each Workflow preview on the revision that exposed its child links when the %s changes', async (sourceKind) => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const workflows = join(directory, 'workflows');
+  await mkdir(workflows);
+  const root = `name: root
+steps:
+  - name: parent
+    kind: workflow_call
+    call: ./parent.yaml
+    rules:
+      - condition: ok
+        next: COMPLETE
+`;
+  const parentFile = join(workflows, 'parent.yaml');
+  const fragmentDirectory = join(directory, 'steps');
+  const fragmentFile = join(fragmentDirectory, 'delegate.yaml');
+  const call = (target: string) => ({ kind: 'workflow_call', call: `./${target}.yaml` });
+  const parent = (target: string) => stringify({
+    name: 'parent',
+    subworkflow: { callable: true, returns: ['ok'] },
+    steps: [{
+      name: 'child',
+      ...(sourceKind === 'fragment' ? { uses: 'delegate' } : call(target)),
+      rules: [{ condition: 'ok', return: 'ok' }],
+    }],
+  });
+  const leaf = (name: string) => `name: ${name}
+subworkflow:
+  callable: true
+  returns: [ok]
+steps:
+  - name: ${name}-step
+    rules:
+      - condition: done
+        return: ok
+`;
+  await writeFile(join(workflows, 'root.yaml'), root);
+  await writeFile(parentFile, parent('first'));
+  if (sourceKind === 'fragment') {
+    await mkdir(fragmentDirectory);
+    await writeFile(fragmentFile, stringify(call('first')));
+  }
+  await writeFile(join(workflows, 'first.yaml'), leaf('first'));
+  await writeFile(join(workflows, 'second.yaml'), leaf('second'));
+  const query = '?scope=global&file=root.yaml';
+  const source = z.object({ content: z.string(), revision: z.string() })
+    .parse(await (await fetch(`${origin}/api/workflow-editor${query}`, { headers })).json());
+  const preview = (calls: string[], ancestorRevisions: string[]) => fetch(`${origin}/api/workflow-editor/call${query}`, {
+    method: 'POST', headers, body: JSON.stringify({ content: source.content, calls, ancestorRevisions }),
+  });
+  const schema = z.object({ content: z.string(), revision: z.string(), steps: z.array(z.record(z.string(), z.unknown())) });
+  const read = async (calls: string[], ancestors: string[]) => {
+    const response = await preview(calls, ancestors);
+    expect(response.status).toBe(200);
+    return schema.parse(await response.json());
+  };
+  const initial = await read(['parent'], []);
+  expect(initial.content).toBe(parent('first'));
+  expect(initial.steps).toEqual([expect.objectContaining({ name: 'child', call: './first.yaml' })]);
+  expect((await read(['parent', 'child'], [initial.revision])).content).toBe(leaf('first'));
+
+  if (sourceKind === 'fragment') {
+    await writeFile(fragmentFile, stringify(call('second')));
+    expect(await readFile(parentFile, 'utf8')).toBe(initial.content);
+  } else {
+    await writeFile(parentFile, parent('second'));
+  }
+  const stale = await preview(['parent', 'child'], [initial.revision]);
+  expect(stale.status).toBe(409);
+  await expect(stale.json()).resolves.toMatchObject({ error: expect.stringContaining('読み直し') });
+
+  const refreshed = await read(['parent'], []);
+  expect(refreshed.content).toBe(parent('second'));
+  expect(refreshed.steps).toEqual([expect.objectContaining({ name: 'child', call: './second.yaml' })]);
+  const current = await read(['parent', 'child'], [refreshed.revision]);
+  expect(current.content).toBe(leaf('second'));
+  expect(current.steps).toEqual([expect.objectContaining({ name: 'second-step' })]);
+});
+
+it('validates Workflow chat proposals and keeps edits in the draft until saving', async () => {
+  await writeFile(join(directory, 'config.yaml'), 'provider: mock\n');
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const draftUrl = `${origin}/api/workflow-editor?scope=global&file=chat.yaml&draft=1`;
+  const draft = z.object({ content: z.string(), revision: z.string() })
+    .parse(await (await fetch(draftUrl, { headers })).json());
+  const chatUrl = `${origin}/api/workflow-editor/chat?scope=global&file=chat.yaml`;
+  const send = (headers: Record<string, string>) => fetch(chatUrl, { method: 'POST', headers,
+    body: JSON.stringify({ content: draft.content, message: '説明を変えて', history: [], step: 'step1' }) });
+  const edited = '# updated description\n' + draft.content;
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent');
+  try {
+    const reply = (content: string | null) => ({ persona: 'workflow-editor', status: 'done' as const, content: '', timestamp: new Date(),
+      structuredOutput: { message: '変更案です。', content } });
+    const invalidReturn = 'name: chat\nsteps:\n  - name: step1\n    rules:\n      - condition: done\n        return: ok\n';
+    agent.mockResolvedValueOnce({ ...reply(null), structuredOutput: { message: 'どの説明を変えますか？', content: null } })
+      .mockResolvedValueOnce(reply('steps: []\n')).mockResolvedValueOnce(reply(invalidReturn)).mockResolvedValueOnce(reply(edited));
+    expect((await send({ 'Content-Type': 'application/json' })).status).toBe(403);
+    const clarification = await send(headers);
+    expect(clarification.status).toBe(200);
+    await expect(clarification.json()).resolves.toEqual({ message: 'どの説明を変えますか？', content: null });
+    expect((await send(headers)).status).toBe(422);
+    expect((await send(headers)).status).toBe(422);
+    const proposal = await send(headers);
+    expect(proposal.status).toBe(200);
+    await expect(proposal.json()).resolves.toEqual({ message: '変更案です。', content: edited });
+    await expect(readFile(join(directory, 'workflows', 'chat.yaml'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    const [prompt, input] = agent.mock.calls[3]!;
+    expect(prompt).toContain('ask the smallest question needed');
+    expect(prompt).toContain('kind: workflow_call');
+    expect(JSON.parse(input)).toMatchObject({ content: draft.content, step: 'step1', builtinExamples: [
+      { file: 'simple-mini.yaml', yaml: expect.stringContaining('name: simple-mini') },
+      { file: 'review.yaml', yaml: expect.stringContaining('call: development-review') },
+      { file: 'development-review.yaml', yaml: expect.stringContaining('subworkflow:') },
+    ] });
+    expect((await fetch(draftUrl, { method: 'POST', headers, body: JSON.stringify({ ...draft, content: edited }) })).status).toBe(200);
+    expect(await readFile(join(directory, 'workflows', 'chat.yaml'), 'utf8')).toBe(edited);
+  } finally { agent.mockRestore(); }
+});
+
+type SettingsTestScalar = string | number | boolean;
+
+function savedSetting(defaultValue: SettingsTestScalar, layers: { global: SettingsTestScalar | null; project?: SettingsTestScalar | null },
+  effective: { value: SettingsTestScalar; origins: string[]; environmentVariable?: string } = { value: defaultValue, origins: ['default'] },
+  fileScopes = ['global', 'project']) {
+  return { fileScopes, ...layers, defaultValue, effective };
+}
+
+function unconfiguredRuntimeSettings(projectSelected: boolean) {
+  const layers = projectSelected ? { global: null, project: null } : { global: null };
+  return { status: 'resolved', fields: {
+    'companion.enabled': savedSetting(false, layers),
+    'companion.review_mode': savedSetting('completion', layers),
+    'companion.fix_policy': savedSetting('single', layers),
+    'loop_analysis.enabled': savedSetting(false, layers),
+  } };
+}
+
+function editableConfigSettings(concurrency: number, scope: 'global' | 'project') {
+  const draftField = (key: string, draftValue: SettingsTestScalar | null, schema: { type: string; minimum?: number; maximum?: number }) => ({
+    key, draftValue, schema: { $schema: 'https://json-schema.org/draft/2020-12/schema', ...schema },
+  });
+  return [
+    draftField('concurrency', concurrency, { type: 'integer', minimum: 1, maximum: 10 }),
+    draftField('task_poll_interval_ms', null, { type: 'integer', minimum: 100, maximum: 5000 }),
+    draftField('interactive_preview_steps', null, { type: 'integer', minimum: 0, maximum: 10 }),
+    draftField('minimal_output', null, { type: 'boolean' }),
+    ...(scope === 'global' ? [draftField('notification_sound', null, { type: 'boolean' })] : []),
+  ];
+}
+
+it('sends only allowed Settings values to the provider and leaves files unchanged until the normal save', async () => {
+  const path = join(directory, 'config.yaml');
+  const source = '# Parallel jobs\nprovider: mock\nconcurrency: 2 # Keep this note\nopenai_api_key: test-key-value\nworktree_dir: /private/test-worktree\n';
+  await writeFile(path, source);
+  const project = await registerProject({ globalConfigDirectory: directory, projectDirectory: repository, command: 'ui' });
+  await mkdir(join(repository, '.takt'), { recursive: true });
+  const localPath = join(repository, '.takt', 'config.yaml');
+  await writeFile(localPath, 'concurrency: 8\n');
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const query = '?scope=global&file=config.yaml';
+  const settingsUrl = `${origin}/api/settings/yaml${query}`;
+  const snapshot = z.object({ content: z.string(), revision: z.string() }).parse(await (await fetch(settingsUrl, { headers })).json());
+  const send = (content: string, requestHeaders = headers) => fetch(`${origin}/api/settings/chat${query}&project=${encodeURIComponent(project.id)}`, {
+    method: 'POST', headers: requestHeaders, body: JSON.stringify({
+      content, revision: snapshot.revision, message: '並列実行数は？\nopenai_api_key: typed-message-key',
+      history: [{ role: 'user', text: 'openai_api_key: typed-key-value' }],
+    }),
+  });
+  const reply = (changes: readonly { key: string; value: unknown }[]) => ({
+    persona: 'settings-editor', content: '', status: 'done' as const, timestamp: new Date(),
+    structuredOutput: { message: '並列実行数について', changes: changes.map((change) => ({ scope: 'global', file: 'config.yaml', ...change })) },
+  });
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent')
+    .mockImplementationOnce(async (_system, _prompt, _schema, options) => {
+      expect(await readdir(options.cwd)).toEqual([]);
+      return reply([]);
+    })
+    .mockResolvedValueOnce(reply([{ key: 'openai_api_key', value: 'other' }]))
+    .mockResolvedValueOnce(reply([{ key: 'concurrency', value: 11 }]))
+    .mockResolvedValueOnce({ ...reply([]), structuredOutput: { message: '別のプロジェクトを変更します。',
+      changes: [{ scope: 'project', file: 'config.yaml', key: 'concurrency', value: 3 }] } })
+    .mockResolvedValueOnce(reply([{ key: 'concurrency', value: 5 }]));
+  try {
+    expect((await send(source, { ...headers, 'X-TAKT-Web-Token': 'invalid' })).status).toBe(403);
+    const answer = await send(source + 'extra_field: arbitrary-private-value\n');
+    expect(answer.status).toBe(200);
+    await expect(answer.json()).resolves.toEqual({ message: '並列実行数について', proposal: null });
+
+    const [, prompt, , options] = agent.mock.calls[0]!;
+    expect(JSON.parse(prompt)).toStrictEqual({
+      file: 'config.yaml', scope: 'global', guide: JSON.parse(JSON.stringify(settingsFields('config.yaml', 'global'))),
+      editableFields: editableConfigSettings(2, 'global'),
+      savedSettings: {
+        evaluation: 'global_baseline_without_project',
+        'config.yaml': { status: 'resolved', fields: {
+          concurrency: savedSetting(1, { global: 2 }, { value: 2, origins: ['global'] }),
+          task_poll_interval_ms: savedSetting(500, { global: null }),
+          interactive_preview_steps: savedSetting(3, { global: null }),
+          minimal_output: savedSetting(false, { global: null }),
+          notification_sound: savedSetting(true, { global: null }, undefined, ['global']),
+        } },
+        'runtime.yaml': unconfiguredRuntimeSettings(false),
+      },
+      message: '並列実行数は？\nopenai_api_key: [REDACTED]', history: [{ role: 'user', text: 'openai_api_key: [REDACTED]' }],
+    });
+    for (const privateValue of ['test-key-value', '/private/test-worktree', 'Keep this note', 'extra_field', 'arbitrary-private-value',
+      'typed-message-key', 'typed-key-value', directory, repository, project.id]) {
+      expect(prompt).not.toContain(privateValue);
+    }
+    expect(options.cwd).not.toBe(directory);
+    await expect(readdir(options.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    expect((await send(source)).status).toBe(422);
+    expect((await send(source)).status).toBe(422);
+    expect((await send(source)).status).toBe(422);
+    const unsaved = source + 'director:\n    patrol_interval: 9007199254740993\nminimal_output: true\n';
+    const result = await send(unsaved);
+    expect(result.status).toBe(200);
+    const edited = unsaved.replace('concurrency: 2', 'concurrency: 5');
+    await expect(result.json()).resolves.toEqual({ message: '並列実行数について', proposal: { content: edited,
+      changes: [{ key: 'concurrency', before: 2, after: 5 }] } });
+    expect(await readFile(path, 'utf8')).toBe(source);
+    expect(await readFile(localPath, 'utf8')).toBe('concurrency: 8\n');
+    expect((await fetch(settingsUrl, { method: 'POST', headers, body: JSON.stringify({ ...snapshot, content: edited }) })).status).toBe(200);
+    expect(await readFile(path, 'utf8')).toBe(edited);
+  } finally { agent.mockRestore(); }
+});
+
+it('resolves saved Settings from the checked snapshots and keeps them distinct from the draft', async () => {
+  const globalPath = join(directory, 'config.yaml');
+  const globalConfig = 'provider: mock\nconcurrency: 2\ntask_poll_interval_ms: 700\nnotification_sound: false\n';
+  const updatedGlobal = globalConfig.replace('task_poll_interval_ms: 700', 'task_poll_interval_ms: 900');
+  await writeFile(globalPath, globalConfig);
+  const projectDirectory = join(directory, 'settings-private-project');
+  const configDirectory = join(projectDirectory, '.takt');
+  await mkdir(configDirectory, { recursive: true });
+  const project = await registerProject({ globalConfigDirectory: directory, projectDirectory, command: 'ui' });
+  const path = join(configDirectory, 'config.yaml');
+  const source = 'concurrency: 4\ninteractive_preview_steps: 2\nanalytics: { events_path: /private/project-setting }\n';
+  await writeFile(path, source);
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const query = new URLSearchParams({ scope: 'project', file: 'config.yaml', project: project.id });
+  vi.stubEnv('TAKT_INTERACTIVE_PREVIEW_STEPS', '5');
+  const checkedPath = await realpath(globalPath);
+  const readPrivateFile = privateFiles.readPrivateFile;
+  let replacedGlobal = false;
+  const reader = vi.spyOn(privateFiles, 'readPrivateFile').mockImplementation(async (file, ...args) => {
+    const bytes = await readPrivateFile(file, ...args);
+    if (file === checkedPath && !replacedGlobal) {
+      replacedGlobal = true;
+      await writeFile(globalPath, updatedGlobal);
+    }
+    return bytes;
+  });
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent').mockResolvedValue({
+    persona: 'settings-editor', content: '', status: 'done', timestamp: new Date(),
+    structuredOutput: { message: '保存済みと下書きの設定を確認しました。', changes: [] },
+  });
+  const consult = async () => {
+    const snapshot = z.object({ content: z.string(), revision: z.string() })
+      .parse(await (await fetch(`${origin}/api/settings/yaml?${query}`, { headers })).json());
+    const response = await fetch(`${origin}/api/settings/chat?${query}`, { method: 'POST', headers,
+      body: JSON.stringify({ ...snapshot, content: 'concurrency: 9\n',
+        message: '並列実行数とプレビュー数はなぜ今の値ですか？\nopenai_api_key: typed-project-message',
+        history: [{ role: 'user', text: 'token: typed-project-history' }] }) });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ proposal: null });
+  };
+  const expectedPrompt = (concurrency: number, pollInterval: number) => ({
+    file: 'config.yaml', scope: 'project', guide: JSON.parse(JSON.stringify(settingsFields('config.yaml', 'project'))),
+    editableFields: editableConfigSettings(9, 'project'),
+    savedSettings: {
+      evaluation: 'selected_project',
+      'config.yaml': { status: 'resolved', fields: {
+        concurrency: savedSetting(1, { global: 2, project: concurrency }, { value: concurrency, origins: ['project'] }),
+        task_poll_interval_ms: savedSetting(500, { global: pollInterval, project: null }, { value: pollInterval, origins: ['global'] }),
+        interactive_preview_steps: savedSetting(3, { global: null, project: 2 }, { value: 5, origins: ['environment'],
+          environmentVariable: 'TAKT_INTERACTIVE_PREVIEW_STEPS' }),
+        minimal_output: savedSetting(false, { global: null, project: null }),
+        notification_sound: savedSetting(true, { global: false }, { value: false, origins: ['global'] }, ['global']),
+      } },
+      'runtime.yaml': unconfiguredRuntimeSettings(true),
+    },
+    message: '並列実行数とプレビュー数はなぜ今の値ですか？\nopenai_api_key: [REDACTED]',
+    history: [{ role: 'user', text: 'token: [REDACTED]' }],
+  });
+  try {
+    await consult();
+    expect(replacedGlobal).toBe(true);
+    const [, prompt] = agent.mock.calls[0]!;
+    expect(JSON.parse(prompt)).toStrictEqual(expectedPrompt(4, 700));
+    for (const value of [projectDirectory, project.id, '/private/project-setting', 'typed-project-message', 'typed-project-history']) {
+      expect(prompt).not.toContain(value);
+    }
+
+    const externalEdit = source.replace('concurrency: 4', 'concurrency: 6');
+    await writeFile(path, externalEdit);
+    await consult();
+    expect(JSON.parse(agent.mock.calls[1]![1])).toStrictEqual(expectedPrompt(6, 900));
+    expect(await readFile(path, 'utf8')).toBe(externalEdit);
+    expect(await readFile(globalPath, 'utf8')).toBe(updatedGlobal);
+  } finally { reader.mockRestore(); agent.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+it('reports the winning runtime policies and refuses changes targeting another file', async () => {
+  await writeFile(join(directory, 'config.yaml'), 'provider: mock\n');
+  const globalRuntime = 'version: 1\ncompanion: { enabled: false, review_mode: live }\nloop_analysis: { enabled: false }\n';
+  await writeFile(join(directory, 'runtime.yaml'), globalRuntime);
+  const projectDirectory = join(directory, 'project-runtime-policy');
+  const configDirectory = join(projectDirectory, '.takt');
+  await mkdir(configDirectory, { recursive: true });
+  const project = await registerProject({ globalConfigDirectory: directory, projectDirectory, command: 'ui' });
+  const path = join(configDirectory, 'runtime.yaml');
+  const source = 'version: 1\ncompanion: { enabled: true, fix_policy: loop }\nloop_analysis: { enabled: true, output: pr-comment }\n';
+  await writeFile(path, source);
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const query = new URLSearchParams({ scope: 'project', file: 'runtime.yaml', project: project.id });
+  const snapshot = z.object({ content: z.string(), revision: z.string() })
+    .parse(await (await fetch(`${origin}/api/settings/yaml?${query}`, { headers })).json());
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent').mockResolvedValue({
+    persona: 'settings-editor', content: '', status: 'done', timestamp: new Date(),
+    structuredOutput: { message: '別のファイルで変更します。', changes: [
+      { scope: 'project', file: 'config.yaml', key: 'companion.enabled', value: true },
+    ] },
+  });
+  try {
+    const response = await fetch(`${origin}/api/settings/chat?${query}`, { method: 'POST', headers,
+      body: JSON.stringify({ ...snapshot, message: 'なぜコンパニオンが有効にならない？', history: [] }) });
+    expect(response.status).toBe(422);
+    await expect(response.json()).resolves.not.toHaveProperty('proposal');
+    const [, prompt] = agent.mock.calls[0]!;
+    expect(JSON.parse(prompt).savedSettings['runtime.yaml']).toMatchObject({ status: 'resolved', fields: {
+      'companion.enabled': { global: false, project: true, effective: { value: false, origins: ['global'] } },
+      'companion.review_mode': { global: 'live', project: null, effective: { value: 'live', origins: ['global'] } },
+      'companion.fix_policy': { global: null, project: 'loop', effective: { value: 'loop', origins: ['project'] } },
+      'loop_analysis.enabled': { global: false, project: true, effective: { value: true, origins: ['project'] } },
+    } });
+    expect(await readFile(path, 'utf8')).toBe(source);
+    expect(await readFile(join(directory, 'runtime.yaml'), 'utf8')).toBe(globalRuntime);
+  } finally { agent.mockRestore(); }
+});
+
+it('previews a missing project runtime file and rejects a revision changed during Settings chat', async () => {
+  await writeFile(join(directory, 'config.yaml'), 'provider: mock\n');
+  const projectDirectory = join(directory, 'sample-project');
+  await mkdir(join(projectDirectory, '.takt'), { recursive: true });
+  const project = await registerProject({ globalConfigDirectory: directory, projectDirectory, command: 'ui' });
+  const path = join(projectDirectory, '.takt', 'runtime.yaml');
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const query = new URLSearchParams({ scope: 'project', file: 'runtime.yaml', project: project.id });
+  const send = (content = '---\n# Runtime note\n... # End note\n') => fetch(`${origin}/api/settings/chat?${query}`, { method: 'POST', headers, body: JSON.stringify({
+    content, revision: 'missing', message: '反復ループの分析を有効にして', history: [],
+  }) });
+  const answer = { persona: 'settings-editor', content: '', status: 'done' as const, timestamp: new Date(),
+    structuredOutput: { message: '反復ループの分析を有効にします。',
+      changes: [{ scope: 'project', file: 'runtime.yaml', key: 'loop_analysis.enabled', value: true }] } };
+  const external = 'version: 1\nloop_analysis:\n  enabled: false\n';
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent').mockResolvedValueOnce(answer).mockResolvedValueOnce(answer)
+    .mockImplementationOnce(async () => { await writeFile(path, external); return answer; });
+  try {
+    const response = await send();
+    expect(response.status).toBe(200);
+    const reply = z.object({ proposal: z.object({ content: z.string(), changes: z.array(z.unknown()) }) }).parse(await response.json());
+    expect(parseDocument(reply.proposal.content).toJS()).toEqual({ version: 1, loop_analysis: { enabled: true } });
+    expect(reply.proposal.content).toContain('# Runtime note');
+    expect(reply.proposal.content).toContain('# End note');
+    expect(reply.proposal.changes).toEqual([{ key: 'version', before: null, after: 1 }, { key: 'loop_analysis.enabled', before: null, after: true }]);
+
+    const inline = '\uFEFFversion: 1\r\nloop_analysis: { output: file } # Note\r\n';
+    const nested = await send(inline);
+    expect(nested.status).toBe(200);
+    await expect(nested.json()).resolves.toMatchObject({ proposal: {
+      content: inline.replace('{ output:', '{ enabled: true, output:'),
+      changes: [{ key: 'loop_analysis.enabled', before: null, after: true }],
+    } });
+    await expect(readFile(path, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await send()).status).toBe(409);
+    expect(await readFile(path, 'utf8')).toBe(external);
+  } finally { agent.mockRestore(); }
+});
+
+it('aborts the Settings provider when the HTTP client cancels a conversation turn', async () => {
+  const path = join(directory, 'config.yaml');
+  const source = 'provider: mock\nconcurrency: 2\n';
+  await writeFile(path, source);
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const query = '?scope=global&file=config.yaml';
+  const snapshot = z.object({ content: z.string(), revision: z.string() }).parse(await (await fetch(`${origin}/api/settings/yaml${query}`, { headers })).json());
+  const started = deferred<string>();
+  const aborted = deferred<void>();
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent').mockImplementationOnce(async (_system, _prompt, _schema, options) => {
+    const signal = options.abortSignal;
+    if (signal === undefined) throw new Error('Missing Settings chat cancellation signal');
+    const result = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { aborted.resolve(); reject(signal.reason); }, { once: true });
+    });
+    started.resolve(options.cwd);
+    return result;
+  });
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3_000)]);
+  const response = fetch(`${origin}/api/settings/chat${query}`, { method: 'POST', headers, signal, body: JSON.stringify({
+    ...snapshot, message: '並列実行数は？', history: [],
+  }) }).catch((error: unknown) => error);
+  try {
+    const cwd = await Promise.race([started.promise, response.then(() => { throw new Error('The provider did not start'); })]);
+    controller.abort();
+    expect(await response).toMatchObject({ name: 'AbortError' });
+    await aborted.promise;
+    await vi.waitFor(async () => { await expect(readdir(cwd)).rejects.toMatchObject({ code: 'ENOENT' }); });
+    expect(await readFile(path, 'utf8')).toBe(source);
+  } finally {
+    controller.abort();
+    agent.mockRestore();
+  }
+});
+
+it('reports inherited YAML merge values without allowing a Settings chat proposal to edit them', async () => {
+  await writeFile(join(directory, 'config.yaml'), 'provider: mock\n');
+  const path = join(directory, 'runtime.yaml');
+  const source = '%YAML 1.1\n---\nversion: 1\ncompanion:\n  <<: {enabled: false, review_mode: completion}\n';
+  await writeFile(path, source);
+  expect(parseDocument(source).toJS()).toMatchObject({ companion: { enabled: false, review_mode: 'completion' } });
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const query = '?scope=global&file=runtime.yaml';
+  const snapshot = z.object({ content: z.string(), revision: z.string() }).parse(await (await fetch(`${origin}/api/settings/yaml${query}`, { headers })).json());
+  const send = () => fetch(`${origin}/api/settings/chat${query}`, { method: 'POST', headers, body: JSON.stringify({
+    ...snapshot, message: 'コンパニオンレビューを有効にして', history: [],
+  }) });
+  const answer = { persona: 'settings-editor', content: '', status: 'done' as const, timestamp: new Date() };
+  const agent = vi.spyOn(agentUsecases, 'executeIsolatedStructuredInternalAgent')
+    .mockResolvedValueOnce({ ...answer, structuredOutput: { message: 'コンパニオンレビューの設定について', changes: [] } })
+    .mockResolvedValueOnce({ ...answer, structuredOutput: { message: '設定の変更案',
+      changes: [{ scope: 'global', file: 'runtime.yaml', key: 'companion.enabled', value: true }] } });
+  try {
+    const response = await send();
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ proposal: null });
+    const [, prompt] = agent.mock.calls[0]!;
+    const input = JSON.parse(prompt);
+    expect(input.editableFields).toEqual([expect.objectContaining({ key: 'loop_analysis.enabled', draftValue: null })]);
+    expect(input.savedSettings['runtime.yaml'].fields['companion.enabled'].effective).toEqual({ value: false, origins: ['global'] });
+
+    const rejected = await send();
+    expect(rejected.status).toBe(422);
+    await expect(rejected.json()).resolves.not.toHaveProperty('proposal');
+    expect(await readFile(path, 'utf8')).toBe(source);
+  } finally { agent.mockRestore(); }
+});
+
+it('keeps unsupported paths out of the editable Workflow list', async () => {
+  const headers = { 'X-TAKT-Web-Token': token };
+  const workflowDirectory = join(directory, 'workflows');
+  await mkdir(join(workflowDirectory, 'team'), { recursive: true });
+  await writeFile(join(workflowDirectory, 'team', 'review.yaml'), 'name: review\n');
+  if (process.platform !== 'win32') {
+    await mkdir(join(workflowDirectory, 'team:other'));
+    await writeFile(join(workflowDirectory, 'team:review.yaml'), 'name: review\n');
+    await writeFile(join(workflowDirectory, 'team:other', 'review.yaml'), 'name: review\n');
+  }
+  const base = `${origin}/api/workflow-editor?scope=global`;
+  await expect((await fetch(base, { headers })).json()).resolves.toEqual({ files: ['team/review.yaml'] });
+  expect((await fetch(base + '&file=team/review.yaml', { headers })).status).toBe(200);
+});
+
+it('returns the editor capacity error for an oversized existing Workflow', async () => {
+  const headers = { 'X-TAKT-Web-Token': token };
+  const workflowDirectory = join(directory, 'workflows');
+  await mkdir(workflowDirectory, { recursive: true });
+  await writeFile(join(workflowDirectory, 'large.yaml'), Buffer.alloc(256 * 1024 + 1));
+  const response = await fetch(`${origin}/api/workflow-editor?scope=global&file=large.yaml`, { headers });
+  expect(response.status).toBe(413);
+  await expect(response.json()).resolves.toEqual({ error: 'Workflow は 256 KiB まで編集できます。' });
+});
+
+it('validates callable return rules before saving a new Workflow', async () => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const url = `${origin}/api/workflow-editor?scope=global&file=returns.yaml`;
+  const save = (content: string) => fetch(url, { method: 'POST', headers, body: JSON.stringify({ content, revision: 'missing' }) });
+  const content = 'name: returns\nsteps:\n  - name: step1\n    rules:\n      - condition: done\n        return: ok\n';
+  const rejected = await save(content);
+  expect(rejected.status).toBe(422);
+  await expect(readFile(join(directory, 'workflows', 'returns.yaml'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  const callable = 'subworkflow:\n  callable: true\n  returns: [ok]\n' + content;
+  expect((await save(callable)).status).toBe(200);
+  expect(await readFile(join(directory, 'workflows', 'returns.yaml'), 'utf8')).toBe(callable);
+});
+
+it('creates and updates a Workflow with a long valid filename', async () => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const file = 'long-'.padEnd(232, 'a') + '.yaml';
+  const url = `${origin}/api/workflow-editor?scope=global&file=${file}`;
+  const save = (content: string, revision: string) => fetch(url,
+    { method: 'POST', headers, body: JSON.stringify({ content, revision }) });
+  const content = 'name: long\nsteps:\n  - name: step1\n    rules:\n      - condition: done\n        next: COMPLETE\n';
+  const created = await save(content, 'missing');
+  expect(created.status).toBe(200);
+  const { revision } = z.object({ revision: z.string() }).parse(await created.json());
+  const updated = '# Updated\n' + content;
+  expect((await save(updated, revision)).status).toBe(200);
+  expect(await readFile(join(directory, 'workflows', file), 'utf8')).toBe(updated);
+});
+
+it.each([false, true])('reports a Workflow publication warning and returns the verified revision (existing: %s)', async (existing) => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const url = `${origin}/api/workflow-editor?scope=global&file=published.yaml`;
+  const path = join(directory, 'workflows', 'published.yaml');
+  const content = 'name: published\nsteps:\n  - name: step1\n    rules:\n      - condition: done\n        next: COMPLETE\n';
+  const save = (content: string, revision: string) => fetch(url,
+    { method: 'POST', headers, body: JSON.stringify({ content, revision }) });
+  const originalRevision = existing ? createHash('sha256').update(content).digest('hex') : 'missing';
+  if (existing) {
+    await mkdir(join(directory, 'workflows'), { recursive: true });
+    await writeFile(path, content);
+  }
+  const write = privateFiles.writePrivateFile;
+  const publish = vi.spyOn(privateFiles, 'writePrivateFile').mockImplementationOnce(async (...args) => {
+    await write(...args);
+    throw new privateFiles.PrivateFileWriteError(true, new Error('Directory synchronization failed'));
+  });
+  try {
+    const edited = '# Edited\n' + content;
+    const response = await save(edited, originalRevision);
+    expect(response.status).toBe(200);
+    const result = z.object({ content: z.string(), revision: z.string(), warning: z.string() }).parse(await response.json());
+    expect(result.content).toBe(edited);
+    expect(result.revision).toBe(createHash('sha256').update(edited).digest('hex'));
+    expect(await readFile(path, 'utf8')).toBe(edited);
+    const next = '# Next\n' + edited;
+    expect((await save(next, result.revision)).status).toBe(200);
+    expect(await readFile(path, 'utf8')).toBe(next);
+  } finally { publish.mockRestore(); }
+});
+
+it.each([1, 2])('keeps a published Workflow editable after %s failed lock release attempts', async (failures) => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const url = `${origin}/api/workflow-editor?scope=global&file=locked.yaml`;
+  const path = join(directory, 'workflows', 'locked.yaml');
+  const lockPath = join(directory, 'web-ui', 'workflow-editor.lock');
+  const content = 'name: locked\nsteps:\n  - name: step1\n    rules:\n      - condition: done\n        next: COMPLETE\n';
+  const save = (content: string, revision: string) => fetch(url,
+    { method: 'POST', headers, body: JSON.stringify({ content, revision }) });
+  const resultSchema = z.object({ content: z.string(), revision: z.string(), warning: z.string().optional() });
+  const fault = { path: lockPath, failures };
+  doubles.workflowLockRelease = fault;
+  try {
+    const response = await save(content, 'missing');
+    expect(response.status).toBe(200);
+    const result = resultSchema.parse(await response.json());
+    expect(result.content).toBe(content);
+    expect(result.revision).toBe(createHash('sha256').update(content).digest('hex'));
+    expect(await readFile(path, 'utf8')).toBe(content);
+    expect(fault.failures).toBe(0);
+    if (failures === 1) {
+      expect(result.warning).toBeUndefined();
+      await expect(readFile(lockPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    } else {
+      expect(result.warning).toMatch(/Workflow の内容は反映されました/u);
+      await expect(readFile(lockPath)).resolves.toBeDefined();
+    }
+
+    const next = '# Next\n' + content;
+    const nextResponse = await save(next, result.revision);
+    expect(nextResponse.status).toBe(200);
+    expect(resultSchema.parse(await nextResponse.json())).toEqual({
+      content: next, revision: createHash('sha256').update(next).digest('hex'),
+    });
+    expect(await readFile(path, 'utf8')).toBe(next);
+    await expect(readFile(lockPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { doubles.workflowLockRelease = undefined; }
+});
+
+it('requires reloading a Workflow when it cannot verify a reported publication', async () => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const url = `${origin}/api/workflow-editor?scope=global&file=unknown-publication.yaml`;
+  const path = join(directory, 'workflows', 'unknown-publication.yaml');
+  const content = 'name: publication\nsteps:\n  - name: step1\n    rules:\n      - condition: done\n        next: COMPLETE\n';
+  const external = '# Different persisted content\n' + content;
+  await mkdir(join(directory, 'workflows'), { recursive: true });
+  await writeFile(path, external);
+  const publish = vi.spyOn(privateFiles, 'writePrivateFile')
+    .mockRejectedValueOnce(new privateFiles.PrivateFileWriteError(true, new Error('Directory synchronization failed')));
+  try {
+    const revision = createHash('sha256').update(external).digest('hex');
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ content, revision }) });
+    expect(response.status).toBe(409);
+    expect(await readFile(path, 'utf8')).toBe(external);
+  } finally { publish.mockRestore(); }
+});
+
+it('preserves a Workflow file created externally during new file publication', async () => {
+  const headers = { 'Content-Type': 'application/json', 'X-TAKT-Web-Token': token };
+  const url = `${origin}/api/workflow-editor?scope=global&file=concurrent.yaml`;
+  const draft = z.object({ content: z.string(), revision: z.string() })
+    .parse(await (await fetch(`${url}&draft=1`, { headers })).json());
+  const target = join(await realpath(directory), 'workflows', 'concurrent.yaml');
+  const external = '# Created externally\n' + draft.content;
+  const write = privateFiles.writePrivateFile;
+  const publication = vi.spyOn(privateFiles, 'writePrivateFile').mockImplementation((path, content, signal, options) => {
+    if (path !== target || options === undefined) return write(path, content, signal, options);
+    return write(path, content, signal, { ...options, async beforePublish() {
+      await options.beforePublish?.();
+      await writeFile(target, external, { flag: 'wx' });
+    } });
+  });
+  try {
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(draft) });
+    expect(response.status).toBe(409);
+    expect(await readFile(target, 'utf8')).toBe(external);
+    expect(await readdir(join(directory, 'workflows'))).toEqual(['concurrent.yaml']);
+  } finally { publication.mockRestore(); }
+});
+
 it('invalidates settings caches when a write fails after publishing new YAML', async () => {
   const path = join(await realpath(directory), 'config.yaml');
   await writeFile(path, 'concurrency: 2\n');
   invalidateGlobalConfigCache();
   expect(loadGlobalConfig().concurrency).toBe(2);
-  const write = settingsPrivateFiles.writePrivateFile;
-  const publish = vi.spyOn(settingsPrivateFiles, 'writePrivateFile').mockImplementation(async (...args) => {
+  const write = privateFiles.writePrivateFile;
+  const publish = vi.spyOn(privateFiles, 'writePrivateFile').mockImplementation(async (...args) => {
     await write(...args);
     if (args[0] === path) throw new Error('Storage reported an error after publication');
   });
@@ -456,7 +1147,7 @@ function changeAfterDirectorSnapshot(change: () => Promise<unknown>) {
   }));
 }
 
-it('projects selected Board runs without reading logs or exposing task instructions or workflow paths', async () => {
+it('projects Board tasks without reading logs or exposing task instructions or workflow paths', async () => {
   const store = new GoalStore(repository);
   const base = goalRecord();
   const completion = {
@@ -496,11 +1187,13 @@ it('projects selected Board runs without reading logs or exposing task instructi
   expect((await json('state')).inventory.goals.every(({ activity }) => activity === undefined)).toBe(true);
   const board = await json('state?board=1');
   const byGoal = new Map(board.inventory.goals.filter(({ repository }) => repository === 'project').map((goal) => [goal.goalId, goal]));
-  expect(byGoal.get(running.id)).toMatchObject({ lane: 'work', activity: { status: 'running', taskCount: 2,
-    task: { name: 'merge-named-task', workflow: 'frontend/build' } } });
+  expect(byGoal.get(running.id)).toMatchObject({ lane: 'work', activity: { status: 'running',
+    tasks: [{ name: 'merge-named-task', workflow: 'frontend/build' }, { name: 'second-in-queue' }] } });
   expect(byGoal.get(finishing.id)?.lane).toBe('work');
-  expect(byGoal.get(finishing.id)?.activity).toEqual({ status: 'finishing', taskCount: 2, task: { name: 'push-branch' } });
-  expect(byGoal.get(queued.id)?.activity).toEqual({ status: 'queued', taskCount: 1, task: { name: 'queued-task' } });
+  expect(byGoal.get(finishing.id)?.activity).toEqual({ status: 'finishing', tasks: [
+    { id: expect.any(String), name: 'push-branch' }, { id: expect.any(String), name: 'ordinary-work' },
+  ] });
+  expect(byGoal.get(queued.id)?.activity).toEqual({ status: 'queued', tasks: [{ id: expect.any(String), name: 'queued-task' }] });
   expect(byGoal.get(waiting.id)?.activity).toEqual({ status: 'waiting' });
   expect(byGoal.get(merging.id)).toMatchObject({ lane: 'merge' });
   expect(byGoal.get(merging.id)?.activity).toBeUndefined();
@@ -520,14 +1213,16 @@ it('projects selected Board runs without reading logs or exposing task instructi
     await saveBoardRun(clone, 'running-fixture', workflow);
     const current = await json('state?board=1');
     const activity = current.inventory.goals.find(({ goalId, repository }) => goalId === running.id && repository === 'project')?.activity;
-    expect(activity && 'task' in activity ? activity.task.workflow : null).toBe(shown);
+    expect(activity && 'tasks' in activity ? activity.tasks[0]?.workflow : null).toBe(shown);
   }
 
   await writeFile(filename, stringify({ tasks: tasks.map((item) => item.goal_id === running.id
     ? { ...item, worktree: true, worktree_path: alternateRepository } : item) }));
   const wrongClone = await json('state?board=1');
   expect(wrongClone.inventory.goals.find(({ goalId, repository }) => goalId === running.id && repository === 'project')?.activity)
-    .toEqual({ status: 'running', taskCount: 2, task: { name: 'merge-named-task' } });
+    .toEqual({ status: 'running', tasks: [
+      { id: expect.any(String), name: 'merge-named-task' }, { id: expect.any(String), name: 'second-in-queue' },
+    ] });
 
   await writeFile(filename, 'tasks: [invalid');
   const failed = await json('state?board=1');
@@ -608,18 +1303,18 @@ it('updates Board lanes from the same tasks as activity when work changes after 
   await writeFile(file, stringify({ tasks: [preparingTask, preparedTask, malformedTask, failedTask, answeringTask] }));
   const before = await json('state?board=1');
   expect(before.inventory.goals).toEqual(expect.arrayContaining([
-    expect.objectContaining({ goalId: preparing.id, lane: 'work', activity: { status: 'finishing', task: { name: 'preparing' }, taskCount: 1 } }),
+    expect.objectContaining({ goalId: preparing.id, lane: 'work', activity: { status: 'finishing', tasks: [{ id: expect.any(String), name: 'preparing' }] } }),
     expect.objectContaining({ goalId: prepared.id, lane: 'merge', attentionReasons: ['paused'] }),
     expect.objectContaining({ goalId: malformed.id, lane: 'merge', preparedPrNumber: 7 }),
     expect.objectContaining({ goalId: failed.id, lane: 'work', attentionReasons: ['failed'] }),
     expect.objectContaining({ goalId: answering.id, lane: 'work', attentionReasons: ['answer'], activity: expect.objectContaining({ status: 'running' }) }),
     expect.objectContaining({ goalId: paused.id, lane: 'work', attentionReasons: ['paused'] }),
-    expect.objectContaining({ goalId: reopened.id, lane: 'merge', title: 'A named goal' }),
+    expect.objectContaining({ goalId: reopened.id, lane: 'merge', title: 'A named goal', acceptanceCriteriaVersion: 1 }),
   ]));
   expect(before.inventory.inquiries.map(({ body }) => body)).toContain(registeredQuestion.body);
   expect(before.inventory.inquiries.map(({ body }) => body)).not.toContain(laterQuestion.body);
   const snapshot = changeAfterDirectorSnapshot(async () => {
-    await store.update(reopened.id, (goal) => ({ ...goal, status: 'created' }));
+    await store.update(reopened.id, (goal) => ({ ...goal, status: 'created', acceptanceCriteriaVersion: goal.acceptanceCriteriaVersion + 1 }));
     await store.update(answering.id, (goal) => ({ ...goal, questions: [answerInquiry(registeredQuestion, 'Confirmed', 'tui', 'human')] }));
     await store.update(failed.id, (goal) => ({ ...goal, questions: [laterQuestion] }));
     await writeFile(file, stringify({ tasks: [
@@ -637,13 +1332,13 @@ it('updates Board lanes from the same tasks as activity when work changes after 
     const byId = new Map(inventory.goals.map((item) => [item.goalId, item]));
     expect(byId.get(preparing.id)?.lane).toBe('merge');
     expect(byId.get(preparing.id)?.activity).toBeUndefined();
-    expect(byId.get(prepared.id)).toMatchObject({ lane: 'work', activity: { status: 'finishing', task: { name: 'new-finish' } } });
+    expect(byId.get(prepared.id)).toMatchObject({ lane: 'work', activity: { status: 'finishing', tasks: [{ name: 'new-finish' }] } });
     expect(byId.get(prepared.id)?.preparedPrNumber).toBeUndefined();
     expect(byId.get(malformed.id)).toMatchObject({ lane: 'merge' });
     expect(byId.get(malformed.id)?.preparedPrNumber).toBeUndefined();
     expect(byId.get(failed.id)).toMatchObject({ lane: 'work', attentionReasons: ['answer'], activity: { status: 'queued' } });
-    expect(byId.get(reopened.id)).toMatchObject({ lane: 'work', title: 'A named goal',
-      activity: { status: 'queued', task: { name: 'reopened-work' } } });
+    expect(byId.get(reopened.id)).toMatchObject({ lane: 'work', title: 'A named goal', acceptanceCriteriaVersion: 2,
+      activity: { status: 'queued', tasks: [{ name: 'reopened-work' }] } });
     expect(byId.get(answering.id)).toMatchObject({ lane: 'work', activity: { status: 'queued' } });
     expect(byId.get(answering.id)?.attentionReasons).toBeUndefined();
     expect(inventory.inquiries.map(({ body }) => body).sort()).toEqual([laterQuestion.body, 'Unrelated standalone question'].sort());
@@ -2428,6 +3123,119 @@ it('preserves a reserved attachment header pasted as an ordinary TUI or Slack me
   } finally { fixture.input.detach(opened.attachmentId); }
 });
 
+it('serves the selected registered goal specifications without including them in the inventory', async () => {
+  const accountInput = 'fixture-password';
+  const saved = { ...goalRecord(), specifications: {
+    gherkin: `Feature: Delivery\n  Given password="${accountInput}"`,
+    quint: 'module Delivery { val ready = true }',
+    quintTrace: 'private trace',
+    alloy: 'sig Delivery {}',
+  } };
+  await new GoalStore(repository).create(saved);
+  await new GoalStore(alternateRepository).create({ ...saved, specifications: { gherkin: 'Feature: Alternate' } });
+  const tui = await openTui(director);
+  const tuiGoal = tui.getSnapshot().items.find((item) => item.kind === 'director_goal' && item.goal.id === saved.id);
+  if (tuiGoal?.kind !== 'director_goal') throw new Error('Expected a goal in the TUI snapshot');
+  expect(tuiGoal.goal).not.toHaveProperty('acceptanceCriteriaVersion');
+  const { inventory } = await json('state');
+  const project = inventory.goals.find(({ goalId, repository }) => goalId === saved.id && repository === 'project')!;
+  const alternate = inventory.goals.find(({ goalId, repository }) => goalId === saved.id && repository === 'alternate')!;
+  expect(project).not.toHaveProperty('specifications');
+  expect(project.acceptanceCriteriaVersion).toBe(saved.acceptanceCriteriaVersion);
+  expect((await json('state?board=1')).inventory.goals.some((goal) => 'specifications' in goal)).toBe(false);
+  expect((await fetch(`${origin}/api/director/goal-specifications?goal=${project.id}`)).status).toBe(403);
+  expect((await api(`goal-specifications?goal=${project.id}&acceptanceCriteriaVersion=1.5`)).status).toBe(400);
+  const response = await api(`goal-specifications?goal=${project.id}&acceptanceCriteriaVersion=${saved.acceptanceCriteriaVersion}`);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ specifications: {
+    gherkin: saved.specifications.gherkin.replace(accountInput, '[REDACTED]'),
+    quint: saved.specifications.quint, alloy: saved.specifications.alloy,
+  } });
+  const other = await api(`goal-specifications?goal=${alternate.id}`);
+  expect(await other.json()).toEqual({ specifications: { gherkin: 'Feature: Alternate' } });
+  expect((await api(`goal-specifications?goal=${'0'.repeat(64)}`)).status).toBe(404);
+  const snapshot = changeAfterDirectorSnapshot(() => createWorkspace({ globalConfigDirectory: directory,
+    name: 'New specifications owner', repositoryDirectories: [repository] }));
+  try {
+    expect((await api(`goal-specifications?goal=${project.id}`)).status).toBe(409);
+  } finally { snapshot.mockRestore(); }
+});
+
+it('serves saved pull request and issue links for active and completed goals without adding them to the inventory', async () => {
+  const store = new GoalStore(repository);
+  const pullRequest = { number: 42, url: 'https://github.example.test/team/project/pull/42' };
+  const trackingIssue = { number: 7, url: 'http://github.example.test/team/project/issues/7' };
+  const active = await store.create({ ...goalRecord(), pullRequest, trackingIssue });
+  const completed = await store.create({ ...goalRecord(), id: randomUUID(), status: 'completed', pullRequest,
+    completion: { goalBranch: goalRecord().branch, goalSha: 'a'.repeat(40), targetBranch: 'main', targetSha: 'b'.repeat(40),
+      summary: 'Delivered the agreement', instructions: [],
+      changeSummary: { filesChanged: 0, additions: 0, deletions: 0, files: [], truncated: false, totalsTruncated: false } },
+  });
+  const issueOnly = await store.create({ ...goalRecord(), id: randomUUID(), trackingIssue,
+    pullRequest: { number: 42, url: 'ftp://github.example.test/team/project/pull/42' } });
+  const noLinks = await store.create({ ...goalRecord(), id: randomUUID(), objective: `Review ${trackingIssue.url}`,
+    pullRequest: { number: 42, url: `${pullRequest.url}?token=test-secret` } });
+
+  const { inventory } = await json('state?board=1');
+  for (const [record, lane, links] of [
+    [active, 'work', { pullRequest, trackingIssue }],
+    [completed, 'done', { pullRequest }],
+    [issueOnly, 'work', { trackingIssue }],
+    [noLinks, 'work', {}],
+  ] as const) {
+    const entry = inventory.goals.find(({ goalId }) => goalId === record.id);
+    expect(entry).toMatchObject({ lane });
+    expect(entry).not.toHaveProperty('pullRequest');
+    expect(entry).not.toHaveProperty('trackingIssue');
+    expect(entry).not.toHaveProperty('preparedPrNumber');
+    const response = await api(`goal-specifications?goal=${entry?.id}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(links);
+  }
+});
+
+it('serves goal specifications with a daemon that omits agreement versions from its IPC snapshots', async () => {
+  const legacy = useLegacyHello();
+  try {
+    const specifications = { gherkin: 'Feature: Saved legacy agreement' };
+    const saved = await new GoalStore(repository).create({ ...goalRecord(), specifications });
+    const { inventory } = await json('state');
+    const goal = inventory.goals.find(({ goalId }) => goalId === saved.id);
+    expect(goal).toBeDefined();
+    expect(goal?.acceptanceCriteriaVersion).toBeUndefined();
+    expect(await (await api(`goal-specifications?goal=${goal?.id}`)).json()).toEqual({ specifications });
+  } finally { legacy.mockRestore(); }
+});
+
+it('serves saved specifications for new Director proposals with sensitive text redacted', async () => {
+  const client = await openTui(director);
+  const objective = 'Show the delivery agreement';
+  const credential = 'fixture-credential-value';
+  const gherkin = `Feature: Delivery\n  Scenario: Approved delivery\n    Given password="${credential}"`;
+  const quint = 'module Delivery { val accepted = true }';
+  const alloy = 'sig Delivery {}';
+  const specifications = { gherkin, quint, alloy };
+  const managerId = conversationId(manager(repository));
+  const summary = { objective, repositoryDirectory: repository, managerId,
+    acceptanceCriteria: ['The delivery result is observable'], constraints: [], outOfScope: [], specifications };
+  proposalResponses.set(objective, { summary, proposalAction: { kind: 'create' } });
+  expect(await client.submit({ kind: 'message', text: objective, requestProposal: true })).toMatchObject({ kind: 'accepted' });
+  await fixture.settled();
+
+  const saved = (await fixture.store.read(conversationId(director)))!.record.proposals;
+  expect(saved[0]?.summary.specifications).toEqual(specifications);
+  const state = await json('state?target=director');
+  expect(state.conversation.proposals).toEqual([expect.objectContaining({
+    proposalId: saved[0]?.proposalId,
+    specifications: { gherkin: gherkin.replace(credential, '[REDACTED]'), quint, alloy },
+  })]);
+  expect(JSON.stringify(state)).not.toContain(credential);
+  expect(state.boardProposals).toEqual([{
+    proposalId: saved[0]?.proposalId, revision: saved[0]?.revision, title: objective, repository: 'project', managerId,
+    repositoryId: createHash('sha256').update(repository).digest('hex'),
+  }]);
+});
+
 it('shows the saved agreement and proposed changes before applying a Director revision through Web', async () => {
   const store = new GoalStore(repository);
   const previousQuint = 'module PreviousAgreement { val endOfPreviousModel = true }';
@@ -2444,9 +3252,13 @@ it('shows the saved agreement and proposed changes before applying a Director re
   const creation = await api('commands', { kind: 'create-proposal' });
   expect(creation.status, await creation.clone().text()).toBe(202);
   await fixture.settled();
-  const { conversation } = await json('state?target=director');
+  const { conversation, inventory } = await json('state?target=director');
   const [proposal] = conversation.proposals;
   if (proposal?.goalRevisionDetails === undefined) throw new Error('Expected a saved revision with details');
+  const original = inventory.goals.find(({ goalId }) => goalId === goal.id);
+  if (original === undefined) throw new Error('Expected an existing goal in the Director inventory');
+  expect(original.acceptanceCriteriaVersion).toBe(1);
+  expect(proposal.specifications).toBeUndefined();
   expect(conversation.proposalIssueChoice).toBe(true);
   const [proposed, previous] = proposal.goalRevisionDetails.split('変更前の合意');
   for (const value of [goal.id, 'v1 → v2', reason, summary.objective, summary.acceptanceCriteria[0], proposedGherkin]) {
@@ -2462,7 +3274,17 @@ it('shows the saved agreement and proposed changes before applying a Director re
   const receipt = receiptSchema.parse(await approved.json());
   await fixture.settled();
   expect(await json(operationPath(receipt))).toMatchObject({ status: 'completed' });
-  expect((await json('state?target=director')).conversation.proposals).toEqual([]);
+  const specificationsPath = `goal-specifications?goal=${original.id}`;
+  const stale = await api(`${specificationsPath}&acceptanceCriteriaVersion=${original.acceptanceCriteriaVersion}`);
+  expect(stale.status).toBe(412);
+  expect(await stale.json()).toEqual({ error: expect.any(String) });
+  const updated = await json('state?target=director');
+  expect(updated.conversation.proposals).toEqual([]);
+  const current = updated.inventory.goals.find(({ id }) => id === original.id);
+  expect(current?.acceptanceCriteriaVersion).toBe(2);
+  const fresh = await api(`${specificationsPath}&acceptanceCriteriaVersion=${current?.acceptanceCriteriaVersion}`);
+  expect(fresh.status).toBe(200);
+  expect(await fresh.json()).toEqual({ specifications: { gherkin: proposedGherkin } });
   expect(await store.get(goal.id)).toMatchObject({ id: goal.id, objective: summary.objective,
     acceptanceCriteriaVersion: 2, specifications: { gherkin: proposedGherkin },
     definitionHistory: [{ previousVersion: 1, version: 2, reason, previous: { specifications: { quint: previousQuint } } }],
@@ -2549,7 +3371,8 @@ it('verifies only the selected Director proposal revision and exposes its durabl
 
     expect(await json(operationPath(receipt))).toMatchObject({ status: 'completed', message: expect.stringContaining('Quint checks passed') });
     const updated = (await json('state?target=director')).conversation;
-    expect(updated.proposals).toEqual([other, { ...selected, revision: command.revision + 1, quintVerified: true }]);
+    expect(updated.proposals).toEqual([other, { ...selected, revision: command.revision + 1, quintVerified: true,
+      specifications: { quint: 'module example {}' } }]);
     expect(updated.verifyingProposal).toBeUndefined();
     const saved = (await fixture.store.read(conversationId(director)))!.record;
     expect(saved.approvals).toEqual([]);
@@ -2711,67 +3534,61 @@ it('pauses, resumes and pauses an authorized goal using a distinct durable recei
   expect((await store.get(goal.id)).executionStatus).toBe('paused');
 });
 
-it('shows two recent Director actions during the same response, with no raw tool data', async () => {
+it.each(['Director', 'Manager'])('shows recent %s tools during the active response using safe previews', async (role) => {
   const gate = deferred<void>();
   executionGate = gate.promise;
-  const path = 'state?target=director';
+  const id = conversationId(role === 'Director' ? director : manager(repository));
+  const target = role === 'Director' ? 'director' : id;
+  const path = `state?target=${target}` as const;
   try {
-    const accepted = await api('commands', { kind: 'message', target: 'director', text: 'What is happening?' });
+    const accepted = await api('commands', { kind: 'message', target, text: 'What is happening?' });
     expect(accepted.status).toBe(202);
     await fixture.executing(1);
     const turn = await vi.waitFor(async () => {
       const { conversation } = await json(path);
       expect(conversation.runningResponse).toBeDefined();
-      return { conversationId: conversationId(director), ...conversation.runningResponse! };
+      return { conversationId: id, ...conversation.runningResponse! };
     });
     const signal = new AbortController().signal;
     const context = { operationId: turn.operationId, generation: turn.generation, callId: randomUUID() };
-    const tell = 'takt_tell_manager';
-    const start = (id: string, tool: string) => fixture.conversations.progress(turn, { kind: 'tool_event', eventId: `${id}-start`, event: {
-      type: 'tool_use', data: { id, tool, input: { private: 'tool input is private' } }, toolActivity: context,
+    const start = (id: string, tool: string, input: Record<string, unknown>, transcriptSummaryOnly?: true) =>
+      fixture.conversations.progress(turn, { kind: 'tool_event', eventId: `${id}-start`, transcriptSummaryOnly, event: {
+      type: 'tool_use', data: { id, tool, input }, toolActivity: context,
     } }, signal);
-    const finish = (id: string, content: string) => fixture.conversations.progress(turn, { kind: 'tool_event', eventId: `${id}-end`, event: {
-      type: 'tool_result', data: { id, content, isError: false }, toolActivity: context,
+    const finish = (id: string, content: string, isError = false) => fixture.conversations.progress(turn, { kind: 'tool_event', eventId: `${id}-end`, event: {
+      type: 'tool_result', data: { id, content, isError }, toolActivity: context,
     } }, signal);
-    const at = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(at);
-    try {
-      await start('goals', 'mcp__takt_director__takt_list_goals');
-      await start('github', 'takt_get_github_item');
-      await finish('github', '{"kind":"assigned","managerIds":["private-manager"]}');
-    } finally {
-      clock.mockRestore();
-    }
-    await vi.waitFor(async () => expect((await json(path)).conversation.responseActivity?.events).toEqual([
-      { at, label: 'GitHubの状況を確認中' },
-      { at, label: 'GitHubの確認処理が終了' },
-    ]));
-
-    await start('notice', 'takt_notify_human');
-    await finish('notice', '{"saved":false,"message":"tool result is private"}');
-    await start('manager', tell);
-    await fixture.conversations.progress(turn, { kind: 'tool', tool: tell }, signal);
-
-    await vi.waitFor(async () => {
+    await fixture.conversations.progress(turn, { kind: 'thinking' }, signal);
+    await vi.waitFor(async () => expect((await json(path)).conversation.responseProgress).toEqual({ label: '内容を検討中', tools: [] }));
+    await start('shell', 'Bash', { command: 'printf ready', api_key: 'fixture-secret-value' });
+    await start('older', 'Glob', { pattern: '*.md' });
+    await finish('older', 'older output');
+    await start('read', 'Read', { file_path: 'draft.md', private: 'fixture private input' });
+    await finish('read', '\nfile is unavailable\n', true);
+    await start('summary', 'Edit', { file_path: 'private-path' }, true);
+    await finish('summary', 'private-summary');
+    await start('response', 'StructuredOutput', { input: 'private-answer' });
+    await fixture.conversations.progress(turn, { kind: 'tool', tool: 'StructuredOutput' }, signal);
+    await finish('response', 'private-answer');
+    const read = { id: expect.stringMatching(/^[a-f0-9]{64}$/u), tool: 'Read', operation: 'draft.md', status: 'failure',
+      durationMs: expect.any(Number), preview: 'file is unavailable' };
+    const summary = { id: expect.stringMatching(/^[a-f0-9]{64}$/u), tool: 'Edit', status: 'success', durationMs: expect.any(Number) };
+    const shell = { id: expect.stringMatching(/^[a-f0-9]{64}$/u), tool: 'Bash', operation: 'printf ready', status: 'running' };
+    const active = await vi.waitFor(async () => {
       const { conversation } = await json(path);
-      expect(conversation.responseActivity).toEqual({ label: '担当Managerに依頼中', events: [
-        { at: expect.any(Number), label: 'お知らせの処理が終了' },
-        { at: expect.any(Number), label: '担当Managerに依頼中' },
-      ] });
+      expect(conversation).not.toHaveProperty('responseActivity');
+      expect(conversation.responseProgress).toEqual({ label: '返答を作成中', tools: [shell, read, summary] });
+      return conversation.responseProgress!;
     });
-    await finish('manager', '{"kind":"accepted"}');
-    await finish('unknown', 'result arrived without start');
-    await fixture.conversations.progress(turn, { kind: 'responding' }, signal);
-    await vi.waitFor(async () => expect((await json(path)).conversation.responseActivity).toEqual({
-      label: '返答を作成中', events: [
-        { at: expect.any(Number), label: '担当Managerへの依頼の受付結果が返りました' },
-        { at: expect.any(Number), label: '処理が終了' },
-      ],
+    await finish('shell', JSON.stringify({ stdout: 'ready fixture-secret-value\nprivate-second-line', api_key: 'fixture-secret-value' }));
+    await vi.waitFor(async () => expect((await json(path)).conversation.responseProgress).toEqual({
+      label: '返答を作成中', tools: [read, summary, { ...shell, id: active.tools[0]!.id, status: 'success',
+        durationMs: expect.any(Number), preview: 'ready [REDACTED]' }],
     }));
-    expect((await json(`${path}&beforeSequence=1&beforeRole=user`)).conversation.responseActivity).toBeUndefined();
+    expect((await json(`${path}&beforeSequence=1&beforeRole=user`)).conversation.responseProgress).toBeUndefined();
     gate.resolve();
     await fixture.settled();
-    expect((await json(path)).conversation.responseActivity).toBeUndefined();
+    expect((await json(path)).conversation.responseProgress).toBeUndefined();
   } finally {
     gate.resolve();
   }
@@ -2865,6 +3682,15 @@ it('shows the Worker assignment and its validated live log, then releases the re
     { name: 'remote', kind: 'remote', status: 'disconnected', tasks: [] },
   ]);
   const selected = workers[0]!.tasks[0]!.id;
+  const goal = await new GoalStore(repository).create(goalRecord());
+  const enqueue = { name: 'Waiting for a worker', goal_id: goal.id, status: 'pending',
+    created_at: taskRecord.created_at, started_at: null, completed_at: null };
+  await writeFile(taskFile, stringify({ tasks: [{ ...taskRecord, goal_id: goal.id }, enqueue] }));
+  const board = (await json('state?board=1')).inventory.goals.find(({ goalId }) => goalId === goal.id);
+  expect(board?.activity).toMatchObject({ status: 'running', tasks: [
+    { name: taskRecord.name, run: { taskId: selected, workerName: 'builtin' } }, { name: enqueue.name },
+  ] });
+  expect(board?.activity && 'tasks' in board.activity ? board.activity.tasks[1]?.run : null).toBeUndefined();
   expect(await json(`log?task=${selected}`)).toEqual({
     status: 'available', run: { workflow: 'test-workflow', currentStep: 'build', phase: 1 },
     events: [
@@ -2939,7 +3765,7 @@ it('shows the Worker assignment and its validated live log, then releases the re
   expect(currentOwner.lastTask?.id).not.toBe(last);
 });
 
-it('reads state-relative merge logs for the current and most recent Local Worker task', async () => {
+it('reads state-relative merge logs and the frozen workflow for the Local Worker task', async () => {
   await dispatcher.restore();
   const task = dispatcher.pull('builtin')!;
   const runSlug = 'merge-worker-run';
@@ -2950,7 +3776,10 @@ it('reads state-relative merge logs for the current and most recent Local Worker
   await mkdir(paths.logsAbs, { recursive: true });
   const startedAt = '2026-11-02T10:00:00Z';
   const completedAt = '2026-11-02T10:05:00.000Z';
+  const before = 'token=first-fixture';
+  const current = 'token=second-fixture';
   const meta = new RunMetaManager(paths, 'Merge instructions', 'merge-workflow', undefined, { startTime: startedAt });
+  meta.updateStep(current, 1);
   await writeFile(join(paths.logsAbs, 'session.jsonl'), JSON.stringify({
     type: 'step_complete', content: 'Merge result',
   }) + '\n');
@@ -2965,10 +3794,84 @@ it('reads state-relative merge logs for the current and most recent Local Worker
   const active = (await json('workers')).workers.find(({ name }) => name === 'builtin')!;
   const activeId = active.tasks[0]!.id;
   const expected = {
-    status: 'available', run: { workflow: 'merge-workflow' },
+    status: 'available', run: { workflow: 'merge-workflow', currentStep: 'token=[REDACTED]' },
     events: [{ type: 'step_complete', message: 'Merge result' }],
   };
   expect(await json(`log?task=${activeId}`)).toEqual(expected);
+  const diagram = `worker-workflow?task=${activeId}`;
+  expect((await api(diagram)).status).toBe(404);
+
+  publishWorkflowExecutionBundle(paths, prepareWorkflowExecutionBundle({
+    rootWorkflow: { name: 'merge-workflow', initialStep: before, maxSteps: 4, steps: [
+      { name: before, kind: 'agent', persona: 'prompt', personaDisplayName: 'sync', instruction: 'Internal instructions',
+        rules: [{ condition: { kind: 'semantic', label: 'Ready' }, next: current }] },
+      { name: current, kind: 'agent', persona: 'prompt', personaDisplayName: 'wait', instruction: 'Internal instructions',
+        rules: [{ condition: { kind: 'semantic', label: 'CI passed' }, next: 'COMPLETE' }] },
+    ] },
+    workflowCallResolver: () => null,
+    projectCwd: repository,
+    lookupCwd: repository,
+  }));
+  const response = await api(diagram);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    name: 'merge-workflow', initialStep: 'step:0', currentStep: 1,
+    steps: [
+      { name: 'step:0', title: 'token=[REDACTED]', rules: [{ condition: 'Ready', next: 'step:1' }] },
+      { name: 'step:1', title: 'token=[REDACTED]', rules: [{ condition: 'CI passed', next: 'COMPLETE' }] },
+    ],
+  });
+  expect((await fetch(`${origin}/api/director/${diagram}`)).status).toBe(403);
+  expect((await api(`worker-workflow?task=${'a'.repeat(64)}`)).status).toBe(404);
+
+  const manifestHash = await readFile(paths.workflowBundleManifestHashAbs);
+  await writeFile(paths.workflowBundleManifestHashAbs, '0'.repeat(64));
+  expect((await api(diagram)).status).toBe(404);
+  await writeFile(paths.workflowBundleManifestHashAbs, manifestHash);
+
+  const firstStarted = deferred<ThreadWorker>();
+  const secondStarted = deferred<ThreadWorker>();
+  const client = new AbortController();
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout;
+  const mockTimeout = vi.spyOn(AbortSignal, 'timeout')
+    .mockImplementation((milliseconds) => milliseconds === 30_000 ? deadline.signal : timeout(milliseconds));
+  doubles.pauseWorkflowReader = firstStarted.resolve;
+  const first = api(diagram, undefined, client.signal).catch((error: unknown) => error);
+  try {
+    const firstWorker = await firstStarted.promise;
+    const firstExit = once(firstWorker, 'exit');
+    expect(firstWorker.resourceLimits).toMatchObject({ maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 16 });
+    doubles.pauseWorkflowReader = secondStarted.resolve;
+    const second = api(diagram);
+    const secondWorker = await secondStarted.promise;
+    const secondExit = once(secondWorker, 'exit');
+    doubles.pauseWorkflowReader = undefined;
+
+    expect((await api('workers')).status).toBe(200);
+    expect((await api(diagram)).status).toBe(503);
+    client.abort();
+    expect(await first).toMatchObject({ name: 'AbortError' });
+    await firstExit;
+
+    doubles.pauseWorkflowReader = (worker) => worker.postMessage('ERR_WORKER_OUT_OF_MEMORY');
+    const failedDiagram = await api(diagram);
+    expect(failedDiagram.status).toBe(404);
+    expect(await failedDiagram.json()).toEqual({ error: 'このrunのWorkflow定義を取得できません。' });
+    doubles.pauseWorkflowReader = undefined;
+    expect((await api(diagram)).status).toBe(200);
+
+    deadline.abort(new DOMException('Workflow read timed out', 'TimeoutError'));
+    expect((await second).status).toBe(503);
+    await secondExit;
+    mockTimeout.mockRestore();
+    expect((await api(diagram)).status).toBe(200);
+  } finally {
+    doubles.pauseWorkflowReader = undefined;
+    client.abort();
+    deadline.abort();
+    mockTimeout.mockRestore();
+  }
 
   const otherRun = buildRunPathsFromRunsDirectory(runsDirectory, 'unrelated-run');
   await mkdir(otherRun.logsAbs, { recursive: true });
@@ -2988,7 +3891,7 @@ it('reads state-relative merge logs for the current and most recent Local Worker
   expect(await json(`log?task=${idle.lastTask!.id}`)).toEqual(expected);
 });
 
-it('reads terminal remote Worker logs only for the current registration and recorded execution', async () => {
+it('links the active remote Board run and reads Worker logs only for the recorded execution', async () => {
   const runSlug = 'remote-completed';
   const runDirectory = join(repository, '.takt', 'runs', runSlug);
   await mkdir(join(runDirectory, 'logs'), { recursive: true });
@@ -3010,6 +3913,27 @@ it('reads terminal remote Worker logs only for the current registration and reco
     completed_at: completedAt, created_at: completedAt, started_at: completedAt, remote_assignment: assignment,
   };
   const taskFile = join(repository, '.takt', 'tasks.yaml');
+  const goal = await new GoalStore(repository).create(goalRecord());
+  const remoteWorker = { name: 'remote', kind: 'remote', status: 'connected', registrationGeneration: remoteGeneration } as const;
+  const running = { ...task, goal_id: goal.id, status: 'running', completed_at: null,
+    remote_assignment: { ...assignment, leaseExpiresAt: Date.now() + 3_600_000 } };
+  const inspection = vi.spyOn(dispatcher, 'inspectWorkers').mockReturnValue({ workers: [remoteWorker],
+    assignments: [{ projectId: repository, taskName, workerName: remoteWorker.name, registrationGeneration: remoteGeneration }] });
+  try {
+    await writeFile(taskFile, stringify({ tasks: [running] }));
+    const { workers } = await json('workers');
+    const workerTask = workers[0]?.tasks[0];
+    expect(workerTask).toMatchObject({ name: taskName, status: 'running' });
+    const board = (await json('state?board=1')).inventory.goals.find(({ goalId }) => goalId === goal.id);
+    expect(board?.activity).toMatchObject({ status: 'running', tasks: [{ name: taskName, run: { taskId: workerTask?.id, workerName: 'remote' } }] });
+    expect(await json(`log?task=${workerTask?.id}`)).toMatchObject({ status: 'available',
+      events: [{ type: 'step_complete', message: 'Remote work result' }],
+    });
+    await writeFile(taskFile, stringify({ tasks: [{ ...running, remote_assignment: { ...assignment, leaseExpiresAt: 1 } }] }));
+    const expired = (await json('state?board=1')).inventory.goals.find(({ goalId }) => goalId === goal.id)?.activity;
+    expect(expired && 'tasks' in expired ? expired.tasks[0]?.run : null).toBeUndefined();
+    expect(await json(`log?task=${workerTask?.id}`)).toEqual({ status: 'unavailable' });
+  } finally { inspection.mockRestore(); }
   await writeFile(taskFile, stringify({ tasks: [task] }));
   const current = (await json('workers')).workers.find(({ name }) => name === 'remote')!;
   expect(current.lastTask).toMatchObject({ name: taskName, completedAt, repository: 'project' });
