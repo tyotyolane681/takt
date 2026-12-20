@@ -641,6 +641,8 @@
     "src/__tests__/manager-image-task.test.ts",
     "src/__tests__/manager-inbox-event.test.ts",
     "src/__tests__/manager-inquiry-answer.test.ts",
+    "src/__tests__/manager-knowledge-policy.test.ts",
+    "src/__tests__/manager-knowledge-tools.test.ts",
     "src/__tests__/manager-lifecycle-lock.test.ts",
     "src/__tests__/manager-mcp-connection.test.ts",
     "src/__tests__/manager-mcp-lifecycle.test.ts",

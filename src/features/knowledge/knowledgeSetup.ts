@@ -115,11 +115,17 @@ export function setupKnowledge(params: KnowledgeSetupParams): KnowledgeSetupResu
   const projectConfigPath = getProjectConfigPath(params.projectDir);
   const runtimePath = join(getProjectConfigDir(params.projectDir), RUNTIME_PROVIDER_FILENAME);
 
+  const globalKeys = params.tokenEnv === undefined ? ['knowledge.url'] : ['knowledge.url', 'knowledge.token_env'];
   const planned: PlannedFile[] = [
-    planFile(params.globalConfigPath, params.tokenEnv === undefined ? ['knowledge.url'] : ['knowledge.url', 'knowledge.token_env'], (doc) => {
+    planFile(params.globalConfigPath, globalKeys, (doc) => {
       doc.setIn(['knowledge', 'url'], params.url);
       if (params.tokenEnv === undefined) doc.deleteIn(['knowledge', 'token_env']);
       else doc.setIn(['knowledge', 'token_env'], params.tokenEnv);
+      // An existing capture value (including enabled: false) is the user's choice and is never overwritten.
+      if (doc.getIn(['knowledge', 'capture']) == null) {
+        doc.setIn(['knowledge', 'capture', 'enabled'], true);
+        globalKeys.push('knowledge.capture.enabled');
+      }
     }),
   ];
   if (params.scope !== undefined) {

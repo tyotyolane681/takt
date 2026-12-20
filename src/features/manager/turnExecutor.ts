@@ -70,6 +70,7 @@ export function createManagerTurnExecutor(cwd: string, plan: ManagerConversation
           Object.entries(plan.ctx.mcpServers).map(([name, config]) => [name,
             assignment === undefined || name !== TAKT_MANAGER_MCP_SERVER_NAME ? config : withManagerAssignment(config, assignment)]),
         );
+        const knowledgeApproval = plan.ctx.knowledgeToolApproval;
         let prepared: Awaited<ReturnType<ReturnType<typeof createMcpAdapter>['prepare']>> | undefined;
         try {
           if (servers !== undefined) {
@@ -79,7 +80,10 @@ export function createManagerTurnExecutor(cwd: string, plan: ManagerConversation
             prepared = await adapter.prepare(resolved, {
               cwd, abortSignal: signal, permissionMode: 'full',
               ...(plan.ctx.providerType === 'codex'
-                ? { toolApprovalAllowlist: { [TAKT_MANAGER_MCP_SERVER_NAME]: managerToolNames } } : {}),
+                ? { toolApprovalAllowlist: {
+                  [TAKT_MANAGER_MCP_SERVER_NAME]: managerToolNames,
+                  ...(knowledgeApproval === undefined ? {} : { [knowledgeApproval.serverName]: knowledgeApproval.tools }),
+                } } : {}),
             });
           }
           signal.throwIfAborted();
@@ -90,6 +94,12 @@ export function createManagerTurnExecutor(cwd: string, plan: ManagerConversation
           const prompt = plan.ctx.providerType === 'opencode' && input.openCodeWorkspaceAccess !== undefined
             ? `${basePrompt}\n\n${getLabel('manager.workspaceAccessTiming', plan.ctx.lang)}` : basePrompt;
           if (!native && input.imageAttachments?.length) input.onText?.(`Provider "${plan.ctx.providerType}" does not support native image input; image paths were added to the prompt.`);
+          const claudeFamily = plan.ctx.providerType === 'claude' || plan.ctx.providerType === 'claude-sdk';
+          const approvedTools = !claudeFamily ? [] : [
+            ...(servers?.[TAKT_MANAGER_MCP_SERVER_NAME] === undefined ? []
+              : managerToolNames.map((name) => `mcp__${TAKT_MANAGER_MCP_SERVER_NAME}__${name}`)),
+            ...(knowledgeApproval?.tools.map((name) => `mcp__${knowledgeApproval.serverName}__${name}`) ?? []),
+          ];
           const response = await callWithManagerSessionRecovery(agent, {
             resume: prompt,
             fresh: input.recovery === undefined || input.recovery.context.length === 0
@@ -101,10 +111,7 @@ export function createManagerTurnExecutor(cwd: string, plan: ManagerConversation
               ? { openCodeWorkspaceAccess: input.openCodeWorkspaceAccess } : {}),
             aiReviewPermissions: plan.ctx.aiReviewPermissions,
             ...(native && input.imageAttachments?.length ? { imageAttachments: input.imageAttachments } : {}),
-            ...(servers?.[TAKT_MANAGER_MCP_SERVER_NAME] !== undefined
-              && (plan.ctx.providerType === 'claude' || plan.ctx.providerType === 'claude-sdk')
-              ? { allowedTools: managerToolNames.map((name) => `mcp__${TAKT_MANAGER_MCP_SERVER_NAME}__${name}`) }
-              : {}),
+            ...(approvedTools.length > 0 ? { allowedTools: approvedTools } : {}),
             outputSchema: getManagerOutputSchema(plan.ctx.providerType), language: plan.ctx.lang,
             ...(input.recovery === undefined ? {} : { callerManagedSession: true as const }),
             mcpServers: servers, preparedMcp: prepared, callerManagedMcp: true,

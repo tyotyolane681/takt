@@ -2480,7 +2480,7 @@ How the approval reaches each provider:
 
 ### Knowledge capture (`knowledge.capture`)
 
-By default an agent saves knowledge only when it decides to. With `knowledge.capture.enabled: true`, TAKT runs one extra AI call after a run **completes successfully**: the capture agent reads the run's reports (adjudication, fix reports, final summaries, plan, then the rest) up to `max_report_chars`, checks the knowledge base with `search_knowledge`, and saves at most `max_entries` new entries with `propose_knowledge`. Zero entries is a normal result (nothing new, or everything already known). It works with every workflow; no workflow changes are needed.
+By default an agent saves knowledge only when it decides to. `takt knowledge setup` writes `knowledge.capture.enabled: true` to the global config when `knowledge.capture` has no value there; an existing value (including `enabled: false`) is never overwritten, and the code default stays off. To disable capture, set `knowledge.capture.enabled: false`. The manager conversation is outside capture (capture covers runs only); manager saves knowledge itself under its own rules, see [Managing goals with manager](./goal-management.md#saving-knowledge). With `knowledge.capture.enabled: true`, TAKT runs one extra AI call after a run **completes successfully**: the capture agent reads the run's reports (adjudication, fix reports, final summaries, plan, then the rest) up to `max_report_chars`, checks the knowledge base with `search_knowledge`, and saves at most `max_entries` new entries with `propose_knowledge`. Zero entries is a normal result (nothing new, or everything already known). It works with every workflow; no workflow changes are needed.
 
 | Key | Default | Meaning |
 |-----|---------|---------|

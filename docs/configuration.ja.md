@@ -2443,7 +2443,7 @@ provider ごとの許可の渡し方は次のとおりです。
 
 ### Knowledge capture（`knowledge.capture`）
 
-既定では、agent が自分で判断したときだけナレッジを保存します。`knowledge.capture.enabled: true` にすると、run が**成功で完了した後**に TAKT が AI 呼び出しを 1 回追加します。capture agent は run のレポート（裁定、fix レポート、最終確認の要約、plan、その他の順）を `max_report_chars` まで読み、`search_knowledge` で既存のナレッジを確認し、新しい知見だけを最大 `max_entries` 件 `propose_knowledge` で保存します。0 件（新しい知見がない、またはすべて既知）は正常な結果です。すべての workflow で動き、workflow の変更は不要です。
+既定では、agent が自分で判断したときだけナレッジを保存します。`takt knowledge setup` は、グローバル設定の `knowledge.capture` に値がないときだけ `knowledge.capture.enabled: true` を書きます。`enabled: false` を含む既存の値は上書きしません。コード上の既定は無効のままで、承認済みの `knowledge.url` がなければ capture は動きません。無効にするには `knowledge.capture.enabled: false` を設定します。manager の会話は capture の対象外（capture は run だけが対象）で、manager は独自の規則で保存します（[manager でゴールを進める](./goal-management.ja.md#ナレッジの保存)）。`knowledge.capture.enabled: true` にすると、run が**成功で完了した後**に TAKT が AI 呼び出しを 1 回追加します。capture agent は run のレポート（裁定、fix レポート、最終確認の要約、plan、その他の順）を `max_report_chars` まで読み、`search_knowledge` で既存のナレッジを確認し、新しい知見だけを最大 `max_entries` 件 `propose_knowledge` で保存します。0 件（新しい知見がない、またはすべて既知）は正常な結果です。すべての workflow で動き、workflow の変更は不要です。
 
 | キー | 既定 | 意味 |
 |-----|------|------|

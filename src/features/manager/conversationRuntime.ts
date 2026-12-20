@@ -54,7 +54,7 @@ export function createConversationRuntime(configDirectory: string): Conversation
       });
       const contextKey = createHash('sha256').update(JSON.stringify({
         provider: plan.ctx.providerType, model: plan.ctx.model, options: plan.ctx.providerOptions,
-        mcp: plan.ctx.mcpServers, prompt: plan.strategy.systemPrompt, assignment,
+        mcp: plan.ctx.mcpServers, knowledgeToolApproval: plan.ctx.knowledgeToolApproval, prompt: plan.strategy.systemPrompt, assignment,
         language: plan.ctx.lang,
         aiReviewPermissions: plan.ctx.aiReviewPermissions,
         ...(plan.ctx.providerType === 'codex' ? { sessionContract: CODEX_SESSION_CONTRACT } : {}),
