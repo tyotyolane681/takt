@@ -1,5 +1,5 @@
+import { basename, dirname, join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { join } from 'node:path';
 import { GoalStore } from '../infra/goals/store.js';
 import { GoalQuestionSchema } from '../infra/goals/schema.js';
 import {
@@ -9,7 +9,16 @@ import {
 import { goalId, goalRecord } from './helpers/goal-fixtures.js';
 
 const doubles = vi.hoisted(() => ({ read: vi.fn(), write: vi.fn(), lstat: vi.fn(), lock: vi.fn() }));
-vi.mock('node:fs', () => ({ readdirSync: vi.fn() }));
+vi.mock('node:fs', () => ({
+  mkdtempSync: (prefix: string) => `${prefix}fixture`,
+  renameSync: (source: string, target: string) => {
+    for (const [file, content] of files) {
+      if (dirname(file) !== source) continue;
+      files.delete(file);
+      files.set(join(target, basename(file)), content);
+    }
+  },
+}));
 vi.mock('../infra/fs/file-lock.js', () => ({ withFileLock: doubles.lock }));
 vi.mock('../infra/goals/execution-lock.js', () => ({ withGoalExecutionLock: (_cwd: string, action: () => unknown) => action() }));
 vi.mock('../shared/utils/private-file.js', () => ({
@@ -27,7 +36,8 @@ let files: Map<string, string>;
 beforeEach(() => {
   vi.resetAllMocks();
   files = new Map();
-  doubles.lstat.mockReturnValue({});
+  doubles.lstat.mockImplementation((directory: string) =>
+    [...files.keys()].some((file) => dirname(file) === directory) ? {} : undefined);
   doubles.lock.mockImplementation((_path: string, action: () => unknown) => action());
   doubles.read.mockImplementation((file: string) => {
     const content = files.get(file);
