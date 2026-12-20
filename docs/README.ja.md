@@ -400,7 +400,7 @@ PRの仕上げでは `merge.ci` でCI待機を選べます。`auto`（既定）�
 
 manager との会話は daemon で処理されるため、TUI を閉じても作業は続きます。同じリポジトリや workspace で開き直せば、同じ会話を続けられます。ゴールの登録、会話の再開、処理の中断については[ゴール管理](./goal-management.ja.md)を参照してください。daemon を止めるには `takt daemon stop` を使います。
 
-manager に画像を貼り付けると、参照した画像は会話とともに保存されます。manager が保存済み画像のパスをタスクの指示に含めた場合、TAKT は画像をタスクの添付ファイルへコピーし、workflow から読めるようにします。終了したゴールは manager の実行中ゴールの文脈から外れますが、`Ctrl+G` で見つけて削除できます。
+manager に画像を貼り付けると（`Ctrl+V`。端末で `Ctrl+V` が TUI に届かない場合は `/paste-image`）、参照した画像は会話とともに保存されます。manager が保存済み画像のパスをタスクの指示に含めた場合、TAKT は画像をタスクの添付ファイルへコピーし、workflow から読めるようにします。終了したゴールは manager の実行中ゴールの文脈から外れますが、`Ctrl+G` で見つけて削除できます。
 
 `config.yaml` の `manager.runtime_assignments` で、manager がタスクごとに選べる runtime assignment の候補を指定できます。名前は `runtime.yaml` の `provider.assignments` を参照し、リトライ・リキューでも選択を引き継ぎます。TUI の更新間隔は `manager.refresh_interval_ms` または `TAKT_MANAGER_REFRESH_INTERVAL_MS` で変更できます。詳しくは[ゴール管理](./goal-management.ja.md)と[設定ガイド](./configuration.ja.md)を参照してください。
 

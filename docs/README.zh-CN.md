@@ -372,7 +372,7 @@ steps:
 
 manager 对话由 daemon 处理，关闭 TUI 后工作仍会继续。为同一个仓库或 workspace 重新打开 TUI，即可继续同一对话。目标注册、恢复对话和中断处理的详情请参阅[目标管理（英文）](./goal-management.md)。使用 `takt daemon stop` 可停止 daemon。
 
-manager 支持粘贴图片，并随对话保存被引用的图片。如果 manager 在任务指令中引用已保存的图片路径，TAKT 会将图片复制到任务附件中，供 workflow 读取。已结束的目标不再加入活动目标上下文；可以使用 `Ctrl+G` 找到并删除它们。
+manager 支持粘贴图片（`Ctrl+V`；若终端中 `Ctrl+V` 无法传到 TUI，请使用 `/paste-image`），并随对话保存被引用的图片。如果 manager 在任务指令中引用已保存的图片路径，TAKT 会将图片复制到任务附件中，供 workflow 读取。已结束的目标不再加入活动目标上下文；可以使用 `Ctrl+G` 找到并删除它们。
 
 在 `config.yaml` 的 `manager.runtime_assignments` 中列出 manager 可为每个任务选择的 runtime assignment。名称对应 `runtime.yaml` 的 `provider.assignments`，重试或重新排队时保留任务的选择。使用 `manager.refresh_interval_ms` 或 `TAKT_MANAGER_REFRESH_INTERVAL_MS` 调整 TUI 刷新间隔。详情请参阅[目标管理（英文）](./goal-management.md)和[配置指南](./configuration.zh-CN.md)。
 

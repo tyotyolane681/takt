@@ -4,6 +4,7 @@ import { ConversationIdSchema, ManagerConversationAssignmentSchema } from '../..
 import { GoalSummaryInputSchema } from '../../infra/goals/schema.js';
 
 export const CLEAR_COMMAND = '/clear';
+export const PASTE_IMAGE_COMMAND = '/paste-image';
 export const MAKE_GOAL_COMMAND = '/make-goal';
 
 const id = z.uuid();

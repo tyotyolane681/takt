@@ -23,7 +23,7 @@ import { formatGoalName } from './goalDisplay.js';
 import type { ManagerExecutionContext } from './startupResolution.js';
 import type { ConversationClientSnapshot, ConversationIpcClient } from './conversationIpcClient.js';
 import type { ConversationCommand, ConversationState, OperationResult } from './conversationPort.js';
-import { CLEAR_COMMAND, MAKE_GOAL_COMMAND } from './conversationCommands.js';
+import { CLEAR_COMMAND, MAKE_GOAL_COMMAND, PASTE_IMAGE_COMMAND } from './conversationCommands.js';
 import { makeGoalRequest } from './goalProposalRequest.js';
 import type { ConversationActivity } from '../../shared/types/conversation-activity.js';
 import { MAX_VISIBLE_ROWS, PromptInput } from '../tui/PromptInput.js';
@@ -49,7 +49,8 @@ import type { ToolActivityEntry } from '../../shared/tool-activity/types.js';
 import { formatUnconfirmedIssue } from './registrationIssueOutcome.js';
 
 const MANAGER_COMMANDS = [{ command: MAKE_GOAL_COMMAND, labelKey: 'manager.makeGoalDescription' },
-  { command: '/verify', labelKey: 'interactive.commands.verify' }, { command: CLEAR_COMMAND, labelKey: 'manager.clearDescription' }];
+  { command: '/verify', labelKey: 'interactive.commands.verify' }, { command: CLEAR_COMMAND, labelKey: 'manager.clearDescription' },
+  { command: PASTE_IMAGE_COMMAND, labelKey: 'interactive.commands.pasteImage' }];
 const MIN_STATUS_HEADING_WIDTH = 12;
 /** 画面とスクロールバックを消し、カーソルを左上へ戻す。 */
 const CLEAR_TERMINAL = '\x1b[2J\x1b[3J\x1b[H';
