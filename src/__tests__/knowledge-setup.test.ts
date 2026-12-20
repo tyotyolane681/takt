@@ -51,7 +51,49 @@ describe('setupKnowledge', () => {
   it('writes the approved url and token_env to the global config', () => {
     run();
 
-    expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_HTTPS, token_env: TOKEN_ENV });
+    expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_HTTPS, token_env: TOKEN_ENV, capture: { enabled: true } });
+  });
+
+  describe('knowledge.capture', () => {
+    it('enables capture in the global config only, and reports the key as written', () => {
+      const result = run({ scope: 'proj-demo' });
+
+      expect(readYaml(globalConfigPath).knowledge.capture).toEqual({ enabled: true });
+      expect(readYaml(projectConfigPath()).knowledge).not.toHaveProperty('capture');
+      expect(result.changes.find((change) => change.file === globalConfigPath)?.keys).toContain('knowledge.capture.enabled');
+    });
+
+    it('keeps capture.enabled: false untouched, also when setup runs again', () => {
+      writeFileSync(globalConfigPath, 'knowledge:\n  capture:\n    enabled: false\n', 'utf-8');
+
+      const result = run();
+      run();
+
+      expect(readYaml(globalConfigPath).knowledge.capture).toEqual({ enabled: false });
+      expect(result.changes.find((change) => change.file === globalConfigPath)?.keys).not.toContain('knowledge.capture.enabled');
+    });
+
+    it('keeps an existing capture mapping as it is, even when it has no enabled key', () => {
+      writeFileSync(globalConfigPath, 'knowledge:\n  capture:\n    max_entries: 2\n', 'utf-8');
+
+      run();
+
+      expect(readYaml(globalConfigPath).knowledge.capture).toEqual({ max_entries: 2 });
+    });
+
+    it('does not overwrite capture.enabled: true and stays idempotent', () => {
+      run();
+      const first = readFileSync(globalConfigPath, 'utf-8');
+      run();
+
+      expect(readFileSync(globalConfigPath, 'utf-8')).toBe(first);
+    });
+
+    it('does not write capture on --dry-run', () => {
+      run({ dryRun: true });
+
+      expect(existsSync(globalConfigPath)).toBe(false);
+    });
   });
 
   it('does not create the project config when --scope is omitted', () => {
@@ -184,14 +226,14 @@ describe('setupKnowledge', () => {
       runStandalone({ url });
 
       const knowledge = readYaml(globalConfigPath).knowledge;
-      expect(knowledge).toEqual({ url });
+      expect(knowledge).toEqual({ url, capture: { enabled: true } });
       expect(knowledge).not.toHaveProperty('token_env');
     });
 
     it('reports only knowledge.url as written for the global config', () => {
       const result = runStandalone();
 
-      expect(result.changes.find((change) => change.file === globalConfigPath)?.keys).toEqual(['knowledge.url']);
+      expect(result.changes.find((change) => change.file === globalConfigPath)?.keys).toEqual(['knowledge.url', 'knowledge.capture.enabled']);
     });
 
     it('registers git-knowledge in runtime.yaml without an Authorization header', () => {
@@ -245,7 +287,7 @@ describe('setupKnowledge', () => {
 
       runStandalone();
 
-      expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_LOOPBACK });
+      expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_LOOPBACK, capture: { enabled: true } });
       expect(readYaml(runtimePath()).mcp.servers['git-knowledge']).not.toHaveProperty('headers');
     });
 
@@ -253,7 +295,7 @@ describe('setupKnowledge', () => {
       runStandalone();
       run({ url: URL_LOOPBACK, tokenEnv: TOKEN_ENV });
 
-      expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_LOOPBACK, token_env: TOKEN_ENV });
+      expect(readYaml(globalConfigPath).knowledge).toEqual({ url: URL_LOOPBACK, token_env: TOKEN_ENV, capture: { enabled: true } });
       expect(readYaml(runtimePath()).mcp.servers['git-knowledge'].headers).toEqual({
         Authorization: `Bearer \${${TOKEN_ENV}}`,
       });

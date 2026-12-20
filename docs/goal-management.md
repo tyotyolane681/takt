@@ -128,6 +128,18 @@ mcp:
 
 Replace `command` with your server executable. No browser MCP server is bundled or enabled by default. Manager receives `defaults.servers` and its persona assignments, with persona exclusions and `internal_agents.selector.exclude` applied. Its own TAKT MCP server is always added and takes precedence over a user server with the same name.
 
+## Saving knowledge
+
+When the shared knowledge base (`git-knowledge`) is set up with `takt knowledge setup` and enabled, manager saves knowledge at only two moments: when it records a goal's completion, and when it records a recovery from a failed run whose cause is confirmed by evidence. The manager conversation is not covered by `knowledge.capture`, which reads runs only.
+
+- Before saving, manager checks duplicates with `search_knowledge`.
+- It saves only confirmed, reusable decisions with `propose_knowledge`, and includes the rationale (which report, test result, diff or log the decision comes from).
+- It does not save guesses, secrets or environment-specific values, nor decisions changed by review findings (the run's report is captured instead).
+- `search_knowledge` and `propose_knowledge` need no extra permission settings in the manager conversation. `deprecate_knowledge` and `review_knowledge` are not available to manager.
+- When knowledge is not configured or is disabled, manager does not try to save and completion proceeds as usual.
+
+To stop run capture, set `knowledge.capture.enabled: false` (see [Knowledge capture](./configuration.md#knowledge-capture-knowledgecapture)). Manager's saving follows the knowledge configuration: set `knowledge.disabled: true` to turn it off.
+
 ## Events and watchers
 
 Code watchers observe process loss and PR state changes and emit events only for changes or anomalies. Manager patrols run once per repository at the interval described above. Director is never called by a clock. Unknown process liveness or start time is not treated as proof of death. A persistent child process per conversation owns turn preparation, AI, MCP, and business operations. The daemon owns admission, persistence, routing, and observation. A child crash records the current turn as failed without automatically retrying it.
