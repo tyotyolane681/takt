@@ -14,7 +14,7 @@ import { resolveDaemonConfigDirectory } from '../../infra/daemon/ipcEndpoint.js'
 import { connectConversationIpc } from './conversationReadiness.js';
 import type { Socket } from 'node:net';
 
-const PROCESS_WAIT_MS = 5_000;
+const PROCESS_WAIT_MS = 30_000; // 子プロセスの起動待機時間（30秒）. Powershell起動が大変遅いため、5秒から30秒に延長
 // 子の終了猶予（5秒）に加え、強制終了・保存・watcher/IPC の後片付けを待つ。
 const STOP_WAIT_MS = 30_000;
 const PROCESS_POLL_MS = 50;
