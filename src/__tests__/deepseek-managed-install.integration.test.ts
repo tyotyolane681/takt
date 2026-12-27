@@ -630,11 +630,11 @@ if (Object.keys(sdk).length === 0) process.exit(2);`], { cwd: directory, stdio: 
       const manifest = JSON.parse(await readFile(join(directory, 'node_modules', packageName, 'package.json'), 'utf8')) as { version: string };
       return manifest.version;
     }));
-    expect(installedPiPackageVersions).toEqual(['1.10.0', '1.10.0']);
+    expect(installedPiPackageVersions).toEqual(['1.11.0', '1.11.0']);
     expect(JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))).toMatchObject({
       dependencies: {
-        '@earendil-works/pi-ai': '1.10.0',
-        '@earendil-works/pi-coding-agent': '1.10.0',
+        '@earendil-works/pi-ai': '1.11.0',
+        '@earendil-works/pi-coding-agent': '1.11.0',
       },
     });
     const [piAgent] = loaded.modules;
@@ -1891,7 +1891,7 @@ steps:
     await installDeepSeekHarness({ npmPath: fakeNpmPath });
     const first = await getReadyDeepSeekHarnessPackageDirectory();
     expect((await loadManagedDeepSeekHarnessModules()).directory).toBe(first);
-    expect((await readFile(join(first, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), 'utf8'))).toContain('0.3.0-rc.2');
+    expect((await readFile(join(first, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), 'utf8'))).toContain('0.3.0-rc.4');
 
     vi.stubEnv('TAKT_TEST_NPM_FAIL', '1');
     await installDeepSeekHarness({ npmPath: fakeNpmPath });
