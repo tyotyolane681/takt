@@ -1,3 +1,5 @@
+import { createCredentialFileResolver } from '../credentials-file-sync.js';
+import { getGlobalConfigDir, getProjectConfigDir } from '../paths.js';
 /**
  * MCP assignment resolution (issue #1137).
  *
@@ -151,6 +153,7 @@ function matchInternalAgentsExclude(
 export function resolveMcpAssignment(
   section: McpAssignmentSection,
   context: AgentExecutionContext,
+  projectCwd?: string,
 ): ResolvedMcpServers {
   validateMcpSectionReferences(section);
   const additions = new Set<string>();
@@ -214,10 +217,19 @@ export function resolveMcpAssignment(
   const resolvedServers: Record<string, McpServerConfig> = {};
   const guidance: McpServerGuidance[] = [];
   const serverDefinitions = section.servers ?? {};
+  let resolveCredential: ReturnType<typeof createCredentialFileResolver> | undefined;
   for (const name of serverNames) {
     // validateMcpSectionReferences above guarantees every effective name is defined.
     const definition = serverDefinitions[name]!;
-    resolvedServers[name] = interpolateMcpEnv(definition);
+    resolvedServers[name] = interpolateMcpEnv(definition, undefined, {
+      serverName: name,
+      resolve: (key) => {
+        resolveCredential ??= createCredentialFileResolver(
+          getGlobalConfigDir(), projectCwd === undefined ? undefined : getProjectConfigDir(projectCwd),
+        );
+        return resolveCredential(['mcp', 'servers', name, key]);
+      },
+    });
     // The loader resolves file references to text, so only text reaches this point.
     if (typeof definition.guidance === 'string') {
       guidance.push({ name, text: definition.guidance });
@@ -249,6 +261,7 @@ export interface ResolvedInternalAgentMcpServers {
 export function resolveInternalAgentMcpServers(
   section: McpAssignmentSection | undefined,
   persona?: string,
+  projectCwd?: string,
 ): ResolvedInternalAgentMcpServers {
   if (section === undefined) {
     return { servers: {}, identity: undefined, guidance: [] };
@@ -260,7 +273,7 @@ export function resolveInternalAgentMcpServers(
     stepQualifiedName: undefined,
     isWorkflowCallNode: false,
     isInternalAgent: true,
-  });
+  }, projectCwd);
   if (!resolved.enabled) {
     return { servers: {}, identity: undefined, guidance: [] };
   }

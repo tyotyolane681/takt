@@ -568,7 +568,9 @@ callable workflow をネストする場合、pool を選ぶのは、その pool 
 
 #### external pool
 
-workflow は inline 定義の代わりに `uses` で名前付き外部 pool resource を参照できます。外部 pool は自己完結しており、候補の facet 参照は pool ファイル自身の `policies` / `knowledge` section map のみで解決し、相対 path は pool ファイル基準です。外部 pool は caller workflow の同名 alias を暗黙に capture せず、caller から pool の候補や section map を merge/override できません。
+workflow は inline 定義の代わりに `uses` で名前付き外部 pool を参照できます。候補のファセット参照には pool 自身の `policies` / `knowledge` マッピングを優先します。マッピングや候補に記述した相対パスは pool ファイルのディレクトリを基準に解決します。マッピングのない名前は `facet-pools/` を含むリソースルートの `facets/policies/<name>.md` または `facets/knowledge/<name>.md` を参照します。たとえば `.takt/facet-pools/` 内の pool で policy の名前だけを指定すると `.takt/facets/policies/` を参照します。
+
+該当するファイルが見つからなければ読み込みに失敗します。探索は選択した pool のリソースルート内に限られます。呼び出し元のエイリアスや候補、マッピングは引き継ぎません。ファセットの `{extends:...}` は同じディレクトリの親ファイルを参照します。`{{include:...}}` は同じ pool のリソースルートから部分ファイルを読み込みます。
 
 ```yaml
 facet_pools:
@@ -593,14 +595,6 @@ steps:
 参照先 `facet-pools/implementation-fix.yaml` は1つの pool resource を定義します。
 
 ```yaml
-policies:
-  transaction-correctness: ../facets/policies/transaction-correctness.md
-  backward-compatibility: ../facets/policies/backward-compatibility.md
-
-knowledge:
-  backend-api: ../facets/knowledge/backend-api.md
-  database-transaction: ../facets/knowledge/database-transaction.md
-
 candidates:
   - id: backend
     description: API、repository、server-side 実装を扱う
@@ -1029,6 +1023,10 @@ agent step、`workflow_call`、parallel の親・子 step は同じ workflow 内
 `reports: all` は指定した step の完了済み実行から全レポートを選びます。選択された並列レビュアーや入れ子の呼び出しで作成された報告も対象です。ファイル名を列挙した場合は一致する公開レポートだけを選び、欠落や重複があれば失敗します。`{report:filename}` は選択した本文をその位置に展開します。入力側や祖先に同名のレポートがあっても宣言した生成元の本文を使います。`reports: all` が同名の報告を複数選ぶ場合、その名前の `{report:filename}` は曖昧として失敗します。構文で参照しなかった選択済みの報告は agent の Phase 1 指示の末尾へ追加します。選択名は宣言した生成元をまたいで一意でなければなりません。`reports: all` と任意の未実行生成元も含め、placeholder がなくても doctor とランタイムは曖昧な宣言を拒否します。`workflow_call` は入れ子の呼び出し先まで同じ入力を渡します。parallel の親にある宣言は子にも適用されますが、子自身の宣言があればそちらを使います。報告がない場合や呼び出しが未完了の場合、近隣のディレクトリから探さずに失敗します。実行前の経路から入力側へ進む場合に限り `optional_if_unrun: true` を指定してください。入力元の実行前も出力契約にある報告名は予約され、同名の無関係なローカル・祖先の報告にはフォールバックしません。入力元が開始した後は報告が必須です。
 
 `fallback_from_step` は `from_step` が未実行の場合だけ、同じ報告契約を持つ別の step の完了版を選びます。主生成元が開始した後の未完了や欠落は失敗として扱います。`previous_only: true` と自己 step の `from_step` を組み合わせると、今回の実行前に完了した最新のレポートを選びます。前回版がなければ未供給と表示します。`previous_only` には報告名を列挙し、`fallback_from_step` と `optional_if_unrun` は併用しません。
+
+`select_latest: true` を指定すると、`from_step` と `fallback_from_step` のうち最後に開始したステップのレポートを使います。その実行が未完了ならエラーになります。両ステップが直接出力するレポート名を明示してください。`optional_if_unrun` と `previous_only` は併用できません。 後から実行した `fallback_from_step` のレポートを選んだ場合も、`from_step` の直近の実行が完了していれば、その判断を `生成元名/レポート名` で併記します。
+
+実行順の記録がない旧版のrunは元の定義で再開するか、レポートを生成するステップからやり直してください。
 
 複数の生成元は空でない配列で宣言できます。既存の単一オブジェクト形も使用できます。`optional_if_unrun` と `history` は要素ごとに適用します。
 

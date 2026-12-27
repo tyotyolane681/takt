@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { WorkflowStep } from '../core/models/types.js';
+import type { StructuredCaller } from '../agents/structured-caller.js';
 import { normalizeRule } from '../infra/config/loaders/workflowRuleNormalizer.js';
 
 const { mockRunWithPhaseSpan, phaseOutcomes } = vi.hoisted(() => ({
@@ -38,12 +39,14 @@ describe('runStatusJudgmentPhase', () => {
     };
 
     await expect(runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 1,
       resolveStepProviderModel,
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
     })).rejects.toThrow('Status judgment requires multiple semantic rules for step "review"');
 
     expect(resolveStepProviderModel).not.toHaveBeenCalled();
@@ -92,12 +95,14 @@ describe('runStatusJudgmentPhase', () => {
     const onJudgeStage = vi.fn();
 
     const result = await runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
       onPhaseStart,
       onPhaseComplete,
       onJudgeStage,
@@ -158,11 +163,13 @@ describe('runStatusJudgmentPhase', () => {
     };
 
     const result = await runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/runs/run/reports',
       iteration: 1,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
     });
 
     expect(result.label).toBe('approved');
@@ -200,12 +207,14 @@ describe('runStatusJudgmentPhase', () => {
     };
 
     const result = await runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/runs/run/reports',
       lastResponse,
       iteration: 1,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
     });
 
     expect(result.label).toBe('needs_fix');
@@ -235,13 +244,15 @@ describe('runStatusJudgmentPhase', () => {
     };
 
     await runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       abortSignal: abortController.signal,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
     });
 
     expect(structuredCaller.judgeStatus).toHaveBeenCalledWith(
@@ -275,13 +286,15 @@ describe('runStatusJudgmentPhase', () => {
       ],
     };
     const run = (interactive: boolean) => runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       interactive,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
     });
 
     await run(false);
@@ -321,11 +334,13 @@ describe('runStatusJudgmentPhase', () => {
     };
 
     await expect(runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
     })).rejects.toThrow('Status judgment requires iteration for step "review"');
   });
 
@@ -344,6 +359,7 @@ describe('runStatusJudgmentPhase', () => {
     };
 
     await expect(runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
@@ -351,7 +367,8 @@ describe('runStatusJudgmentPhase', () => {
       resolveStepProviderModel: vi.fn(() => {
         throw providerError;
       }),
-      structuredCaller: { judgeStatus: vi.fn() },
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: { judgeStatus: vi.fn() } as unknown as StructuredCaller,
       onPhaseComplete: vi.fn(() => {
         throw new Error('Phase completion has no originating workflow stack: review:3');
       }),
@@ -380,12 +397,14 @@ describe('runStatusJudgmentPhase', () => {
     });
 
     await expect(runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       resolveStepProviderModel,
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
       onPhaseComplete,
     })).rejects.toThrow(providerError);
 
@@ -427,13 +446,15 @@ describe('runStatusJudgmentPhase', () => {
     const onPhaseComplete = vi.fn();
 
     await expect(runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       observabilityEnabled: true,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
       onPhaseComplete,
     })).rejects.toBeInstanceOf(RuleDetectionExhaustedError);
 
@@ -468,13 +489,15 @@ describe('runStatusJudgmentPhase', () => {
     const onPhaseComplete = vi.fn();
 
     await expect(runStatusJudgmentPhase(step, {
+      workflowName: 'test',
       cwd: '/tmp/project',
       reportDir: '/tmp/project/.takt/reports',
       lastResponse: 'response body',
       iteration: 4,
       observabilityEnabled: true,
       resolveStepProviderModel: vi.fn().mockReturnValue({ provider: 'cursor', model: undefined }),
-      structuredCaller,
+      resolveStatusPhaseConstraints: (_step, permissionMode) => ({ permissionMode, allowedToolsSource: 'explicit' as const }),
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
       onPhaseComplete,
     })).rejects.toThrow('Missing prompt parts for phase start: review:3');
 
@@ -488,6 +511,63 @@ describe('runStatusJudgmentPhase', () => {
       'Missing prompt parts for phase start: review:3',
       'review:4:3:1',
       4,
+    );
+  });
+
+  it('uses the status-phase permission resolver for DeepSeek Harness', async () => {
+    const structuredCaller = {
+      judgeStatus: vi.fn(async (
+        _structured: string,
+        _tag: string,
+        _rules: unknown[],
+        options: { onStructuredPromptResolved?: (parts: { systemPrompt: string; userInstruction: string }) => void },
+      ) => {
+        options.onStructuredPromptResolved?.({ systemPrompt: 'sys', userInstruction: 'user' });
+        return { candidateIndex: 0, method: 'structured_output' as const };
+      }),
+    };
+    const step: WorkflowStep = {
+      name: 'review',
+      persona: 'reviewer',
+      personaDisplayName: 'reviewer',
+      instruction: 'Review',
+      rules: [
+        normalizeRule({ condition: 'approved', next: 'COMPLETE' }),
+        normalizeRule({ condition: 'needs_fix', next: 'fix' }),
+      ],
+    };
+    const resolveStatusPhaseConstraints = vi.fn(
+      (_step: WorkflowStep, mode: 'readonly' | 'edit' | 'full' | undefined) => ({
+        permissionMode: mode === 'edit' ? 'readonly' as const : mode,
+        allowedToolsSource: 'synthetic' as const,
+      }),
+    );
+
+    await runStatusJudgmentPhase(step, {
+      workflowName: 'test',
+      cwd: '/tmp/project',
+      reportDir: '/tmp/project/.takt/reports',
+      lastResponse: 'response body',
+      iteration: 1,
+      resolveStepProviderModel: vi.fn().mockReturnValue({
+        provider: 'deepseek-harness',
+        model: 'deepseek-v4-flash',
+        permissionMode: 'edit',
+      }),
+      resolveStatusPhaseConstraints,
+      structuredCaller: structuredCaller as unknown as StructuredCaller,
+    });
+
+    expect(resolveStatusPhaseConstraints).toHaveBeenCalledWith(step, 'edit');
+    expect(structuredCaller.judgeStatus).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.any(Array),
+      expect.objectContaining({
+        permissionMode: 'readonly',
+        allowedToolsSource: 'synthetic',
+        resolvedProvider: 'deepseek-harness',
+      }),
     );
   });
 });

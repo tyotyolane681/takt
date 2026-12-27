@@ -562,7 +562,9 @@ For nested callable workflows, keep pool selection at the owning top-level workf
 
 #### External pool
 
-A workflow can reference a named external pool resource with `uses` instead of defining the pool inline. External pools are self-contained: candidate facet references resolve only against the pool file's own `policies` / `knowledge` section maps, resolved relative to the pool file's directory. An external pool never captures the caller workflow's same-named aliases, and the caller cannot merge or override the pool's candidates or section maps.
+A workflow can reference a named external pool resource with `uses` instead of defining the pool inline. Candidate references first use the pool's own `policies` / `knowledge` mappings. Relative paths in those mappings or in candidates resolve from the pool file's directory. An unmapped bare name resolves to `facets/policies/<name>.md` or `facets/knowledge/<name>.md` under the resource root that contains `facet-pools/`. For example, a pool in `.takt/facet-pools/` resolves a bare policy name under `.takt/facets/policies/`.
+
+If the matching file is missing, loading fails. Lookup stays within the selected pool's resource root, and the caller cannot supply aliases or override the pool's candidates or mappings. A facet's `{extends:...}` parent must be beside that facet file. `{{include:...}}` partials come from the same pool resource root.
 
 ```yaml
 facet_pools:
@@ -587,14 +589,6 @@ steps:
 The referenced `facet-pools/implementation-fix.yaml` defines exactly one pool resource:
 
 ```yaml
-policies:
-  transaction-correctness: ../facets/policies/transaction-correctness.md
-  backward-compatibility: ../facets/policies/backward-compatibility.md
-
-knowledge:
-  backend-api: ../facets/knowledge/backend-api.md
-  database-transaction: ../facets/knowledge/database-transaction.md
-
 candidates:
   - id: backend
     description: Handle API, repository, and server-side implementation
@@ -1026,6 +1020,10 @@ An agent step, `workflow_call`, or parallel parent/sub-step can declare report i
 `reports: all` selects all reports produced by the source's completed execution, including selected parallel reviewers and nested calls. An explicit list selects those public report file names and rejects missing or ambiguous matches. `{report:filename}` inserts a selected report's body at that position, even when another report with the same name exists in the consumer's local or ancestor scope. If `reports: all` selects several reports with that name, a single `{report:filename}` is ambiguous and fails. Selected reports without a placeholder are appended to the agent's Phase 1 instruction. Names selected across declared producers must be unique, including `reports: all` and optional unrun sources; doctor and runtime reject ambiguous declarations even without a placeholder. A `workflow_call` passes the same selected inputs to its child agents, including through nested calls. A parallel parent's declaration applies to its children unless a child declares its own inputs. A missing, incomplete, or unrelated report fails the step; TAKT does not search neighboring report directories. Use `optional_if_unrun: true` only when a valid route reaches the consumer before its source has executed. Before the source runs, its contracted report names are reserved, so `{report:filename}` cannot fall back to an unrelated local or ancestor report of the same name. Once the source starts, its reports are required.
 
 `fallback_from_step` selects a completed report from another step with the same report contract only while `from_step` has not run. An incomplete or missing report after the primary source starts still fails. `previous_only: true` with the consumer's own step as `from_step` selects the latest completed report before the current execution. It marks an absent previous version as unavailable. `previous_only` requires explicit report names and cannot be combined with `fallback_from_step` or `optional_if_unrun`.
+
+With `select_latest: true`, TAKT selects whichever of `from_step` and `fallback_from_step` started last. An incomplete latest execution fails resolution. List explicit report names produced directly by both steps. This option excludes `optional_if_unrun` and `previous_only`. When the alternate ran last, TAKT also supplies the primary decision as `producer/report-name` if the most recent primary execution completed.
+
+For older runs without execution order records, resume with the original definition or rerun the report producers.
 
 Multiple producers can be declared as a nonempty array. The single-object form remains supported. Each entry independently applies `optional_if_unrun` and `history`:
 
